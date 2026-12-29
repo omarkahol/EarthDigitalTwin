@@ -114,6 +114,7 @@ struct InspectorState {
     std::string refineStatus;
     bool refinedHighPrecision{false};
     bool requestOpenSolarAnalysis{false};
+    bool requestOpenExportWindow{false};
 };
 
 struct SolarAnalysisState {
@@ -219,6 +220,44 @@ struct SolarAnalysisState {
     float houseDrawCurY{0.0f};
 };
 
+struct ExportWindowState {
+    bool open{false};
+    double latDeg{0.0};
+    double lonDeg{0.0};
+    double elevationM{0.0};
+
+    int timePresetIndex{1}; // 0=Last 24h, 1=Last 7d, 2=Last 30d, 3=Custom
+    char startDate[16]{"2026-12-22"};
+    char endDate[16]{"2026-12-29"};
+    int stepIndex{2}; // 0=15m, 1=30m, 2=1h, 3=6h, 4=1d
+    char timezone[64]{"Local"};
+
+    bool includeTemp{true};
+    bool includeSolar{true};
+    bool includeWind{true};
+    bool includePressure{true};
+    bool includeHumidity{true};
+    bool includePrecip{true};
+    bool includeClouds{false};
+
+    bool exportCsv{true};
+    bool exportXlsx{true};
+    bool exportPdf{true};
+    char outputDir[256]{"exports"};
+    bool autoOpenOutput{true};
+
+    bool requestBrowseOutputDir{false};
+    bool requestResetDefaults{false};
+    bool requestExport{false};
+    bool requestCancel{false};
+    bool requestOpenLastOutput{false};
+
+    bool running{false};
+    float progress{0.0f};
+    std::string status;
+    std::string lastOutputPath;
+};
+
 struct ClosePromptState {
     bool open{false};
     bool waitingToClose{false};
@@ -244,7 +283,7 @@ class UiOverlay {
     bool wantCaptureKeyboard() const;
 
     void buildFrame(UiControlState &controls, InspectorState &inspector,
-                    SolarAnalysisState &solar,
+                    SolarAnalysisState &solar, ExportWindowState &exportWin,
                     ClosePromptState *closePrompt = nullptr);
     void prepareDrawData(SDL_GPUCommandBuffer *cmd);
     void renderDrawData(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass);

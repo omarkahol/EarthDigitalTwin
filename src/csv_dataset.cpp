@@ -223,8 +223,16 @@ bool exportUnifiedSiteCsv(
     double solarSill, const std::string &tempKernel, double tempRangeKm,
     double tempTimeRangeHours, double tempNugget, double tempSill,
     const std::vector<UnifiedExportRow> &rows,
-    const std::string &solarBaselineName) {
-    if (outPath.empty() || (!includeSolar && !includeTemp)) return false;
+    const std::string &solarBaselineName, const UnifiedExportExtra *extra) {
+    const bool incWind = extra && extra->includeWind;
+    const bool incPress = extra && extra->includePressure;
+    const bool incHum = extra && extra->includeHumidity;
+    const bool incPrecip = extra && extra->includePrecip;
+    const bool incClouds = extra && extra->includeClouds;
+    if (outPath.empty() || (!includeSolar && !includeTemp && !incWind &&
+                            !incPress && !incHum && !incPrecip && !incClouds)) {
+        return false;
+    }
 
     const fs::path path(outPath);
     if (path.has_parent_path()) {
@@ -241,7 +249,19 @@ bool exportUnifiedSiteCsv(
         << ", query_elev_m=" << elevM << ", svf=" << svf << "\n";
     out << "# include_solar=" << (includeSolar ? 1 : 0)
         << ", include_temp=" << (includeTemp ? 1 : 0)
+        << ", include_wind=" << (incWind ? 1 : 0)
+        << ", include_pressure=" << (incPress ? 1 : 0)
+        << ", include_humidity=" << (incHum ? 1 : 0)
+        << ", include_precip=" << (incPrecip ? 1 : 0)
+        << ", include_clouds=" << (incClouds ? 1 : 0)
         << ", use_ground_sensors=" << (useGroundSensors ? 1 : 0) << "\n";
+    if (extra) {
+        out << "# timezone=" << extra->timezone
+            << ", step_sec=" << extra->stepSec
+            << ", start_date=" << extra->startDate
+            << ", end_date=" << extra->endDate
+            << ", generated_utc=" << extra->generatedUtc << "\n";
+    }
     if (includeSolar) {
         out << "# solar_kernel=" << solarKernel
             << ", solar_range_km=" << solarRangeKm
@@ -265,6 +285,34 @@ bool exportUnifiedSiteCsv(
             << ", temp_nugget=" << tempNugget
             << ", temp_sill=" << tempSill << "\n";
     }
+    if (incWind) {
+        out << "# wind_kernel=" << extra->windKernel
+            << ", wind_range_km=" << extra->windRangeKm
+            << ", wind_time_range_hours=" << extra->windTimeRangeHours
+            << ", wind_nugget=" << extra->windNugget
+            << ", wind_sill=" << extra->windSill << "\n";
+    }
+    if (incPress) {
+        out << "# pressure_kernel=" << extra->pressureKernel
+            << ", pressure_range_km=" << extra->pressureRangeKm
+            << ", pressure_time_range_hours=" << extra->pressureTimeRangeHours
+            << ", pressure_nugget=" << extra->pressureNugget
+            << ", pressure_sill=" << extra->pressureSill << "\n";
+    }
+    if (incHum) {
+        out << "# humidity_kernel=" << extra->humidityKernel
+            << ", humidity_range_km=" << extra->humidityRangeKm
+            << ", humidity_time_range_hours=" << extra->humidityTimeRangeHours
+            << ", humidity_nugget=" << extra->humidityNugget
+            << ", humidity_sill=" << extra->humiditySill << "\n";
+    }
+    if (incPrecip) {
+        out << "# precip_kernel=" << extra->precipKernel
+            << ", precip_range_km=" << extra->precipRangeKm
+            << ", precip_time_range_hours=" << extra->precipTimeRangeHours
+            << ", precip_nugget=" << extra->precipNugget
+            << ", precip_sill=" << extra->precipSill << "\n";
+    }
 
     out << "timestamp_utc,timestamp_sec";
     if (includeSolar) {
@@ -277,6 +325,28 @@ bool exportUnifiedSiteCsv(
     if (includeTemp) {
         out << ",temp_c,temp_std_c,temp_ci95_low,temp_ci95_high,"
                "temp_baseline_c,temp_n_stations,temp_nearest_km";
+    }
+    if (incWind) {
+        out << ",wind_ms,wind_std_ms,wind_ci95_low,wind_ci95_high,"
+               "wind_baseline_ms,wind_n_stations,wind_nearest_km";
+    }
+    if (incPress) {
+        out << ",pressure_mslp_hpa,pressure_station_hpa,pressure_std_hpa,"
+               "pressure_ci95_low,pressure_ci95_high,pressure_baseline_hpa,"
+               "pressure_n_stations,pressure_nearest_km";
+    }
+    if (incHum) {
+        out << ",rh_pct,rh_std_pct,rh_ci95_low,rh_ci95_high,"
+               "dew_point_c,vpd_hpa,humidity_baseline_rh,"
+               "humidity_n_stations,humidity_nearest_km";
+    }
+    if (incPrecip) {
+        out << ",precip_mmh,precip_std_mmh,precip_ci95_low,precip_ci95_high,"
+               "precip_pop,precip_baseline_mmh,"
+               "precip_n_stations,precip_nearest_km";
+    }
+    if (incClouds) {
+        out << ",cloud_total_pct,cloud_low_pct,cloud_mid_pct,cloud_high_pct";
     }
     out << "\n";
 
@@ -297,6 +367,35 @@ bool exportUnifiedSiteCsv(
                 << r.tempCi95Low << ',' << r.tempCi95High << ','
                 << r.tempBaselineC << ',' << r.tempNStations << ','
                 << r.tempNearestKm;
+        }
+        if (incWind) {
+            out << ',' << r.windMs << ',' << r.windStdMs << ','
+                << r.windCi95Low << ',' << r.windCi95High << ','
+                << r.windBaselineMs << ',' << r.windNStations << ','
+                << r.windNearestKm;
+        }
+        if (incPress) {
+            out << ',' << r.pressureMslpHpa << ',' << r.pressureStationHpa << ','
+                << r.pressureStdHpa << ',' << r.pressureCi95Low << ','
+                << r.pressureCi95High << ',' << r.pressureBaselineHpa << ','
+                << r.pressureNStations << ',' << r.pressureNearestKm;
+        }
+        if (incHum) {
+            out << ',' << r.rhPct << ',' << r.rhStdPct << ','
+                << r.rhCi95Low << ',' << r.rhCi95High << ','
+                << r.dewPointC << ',' << r.vpdHpa << ','
+                << r.humidityBaselineRh << ',' << r.humidityNStations << ','
+                << r.humidityNearestKm;
+        }
+        if (incPrecip) {
+            out << ',' << r.precipMmH << ',' << r.precipStdMmH << ','
+                << r.precipCi95Low << ',' << r.precipCi95High << ','
+                << r.precipPop << ',' << r.precipBaselineMmH << ','
+                << r.precipNStations << ',' << r.precipNearestKm;
+        }
+        if (incClouds) {
+            out << ',' << r.cloudTotalPct << ',' << r.cloudLowPct << ','
+                << r.cloudMidPct << ',' << r.cloudHighPct;
         }
         out << '\n';
     }

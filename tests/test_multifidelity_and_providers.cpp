@@ -1230,6 +1230,19 @@ void testCoverageAndIngestionFixes() {
         CHECK(aemetObs[0].tempC.has_value() && std::abs(*aemetObs[0].tempC - 11.4) < 1e-6);
         CHECK(aemetObs[0].windSpeedMs.has_value() && std::abs(*aemetObs[0].windSpeedMs - 4.2) < 1e-6);
 
+        // Regression: AEMET Latin-1 accent (M\xe1laga) + prec + pres_nmar
+        const std::string aemetLatin1Fixture =
+            "[{\"idema\":\"6155A\",\"ubi\":\"M\xe1laga Aeropuerto\","
+            "\"lat\":36.666,\"lon\":-4.488,\"alt\":7.0,"
+            "\"fint\":\"2026-12-29T16:00:00+0000\",\"ta\":18.2,"
+            "\"vv\":3.1,\"prec\":0.6,\"pres_nmar\":1019.4}]";
+        std::vector<StationObs> aemetLatin1Obs;
+        CHECK(parseAemetConventionalJson(aemetLatin1Fixture, aemetLatin1Obs));
+        CHECK(aemetLatin1Obs.size() == 1);
+        CHECK(aemetLatin1Obs[0].precipMmH.has_value() &&
+              std::abs(*aemetLatin1Obs[0].precipMmH - 0.6) < 1e-6);
+        CHECK(aemetLatin1Obs[0].pressureRef == 1);
+
         // Spain Catalunya Meteocat XEMA (decimeter altitud + garbage artifact guard)
         const std::string xemaMetaFixture = R"([
             {"codi_estacio":"Z8","latitud":"42.18254","longitud":"1.52407","altitud":"23160"},

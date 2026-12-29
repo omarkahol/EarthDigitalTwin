@@ -240,6 +240,7 @@ bool UiOverlay::wantCaptureKeyboard() const {
 
 void UiOverlay::buildFrame(UiControlState &controls, InspectorState &inspector,
                            SolarAnalysisState &solar,
+                           ExportWindowState &exportWin,
                            ClosePromptState *closePrompt) {
     if (!initialized_) {
         return;
@@ -502,30 +503,31 @@ void UiOverlay::buildFrame(UiControlState &controls, InspectorState &inspector,
             const int count = static_cast<int>(controls.datasetNames.size());
             controls.activeDatasetIndex = std::clamp(controls.activeDatasetIndex, 0, count - 1);
             const float availW = ImGui::GetContentRegionAvail().x;
-            const float spacing = ImGui::GetStyle().ItemSpacing.x;
-            const float btnW = std::max(60.0f, (availW - spacing * (count - 1)) / count);
-            for (int i = 0; i < count; ++i) {
-                if (i > 0) {
-                    ImGui::SameLine();
-                }
-                const bool isSelected = (i == controls.activeDatasetIndex);
-                const char *label =
-                    (i < static_cast<int>(controls.datasetShortLabels.size()))
-                        ? controls.datasetShortLabels[i].c_str()
-                        : controls.datasetNames[i].c_str();
-                if (isSelected) {
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.86f, 1.0f));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.58f, 0.92f, 1.0f));
-                }
-                if (ImGui::Button(label, ImVec2(btnW, 0.0f))) {
-                    if (!isSelected) {
-                        controls.activeDatasetIndex = i;
-                        controls.datasetChanged = true;
+            const int activeIdx =
+                std::clamp(controls.activeDatasetIndex, 0, count - 1);
+            const char *previewLabel =
+                (activeIdx < static_cast<int>(controls.datasetNames.size()))
+                    ? controls.datasetNames[activeIdx].c_str()
+                    : "Select Dataset";
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::BeginCombo("##DatasetCombo", previewLabel)) {
+                for (int i = 0; i < count; ++i) {
+                    const bool isSelected = (i == activeIdx);
+                    const char *itemLabel = controls.datasetNames[i].c_str();
+                    if (ImGui::Selectable(itemLabel, isSelected)) {
+                        if (!isSelected) {
+                            controls.activeDatasetIndex = i;
+                            controls.datasetChanged = true;
+                        }
+                    }
+                    if (isSelected) {
+                        ImGui::SetItemDefaultFocus();
                     }
                 }
-                if (isSelected) {
-                    ImGui::PopStyleColor(2);
-                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("Switch active layer ([V] to cycle)");
             }
             if (!controls.useSensorData) {
                 ImGui::TextColored(ImVec4(0.68f, 0.78f, 0.88f, 0.95f),
@@ -722,8 +724,7 @@ void UiOverlay::buildFrame(UiControlState &controls, InspectorState &inspector,
                                             ImVec2(440.0f, std::max(260.0f, displayH - 185.0f)));
         ImGui::SetNextWindowBgAlpha(0.88f);
 
-        if (ImGui::Begin("Point Inspector & Spatio-Temporal Export", &inspector.open,
-                         kPanelFlags)) {
+        if (ImGui::Begin("Point Inspector", &inspector.open, kPanelFlags)) {
             const char latHem = inspector.latDeg >= 0.0 ? 'N' : 'S';
             const char lonHem = inspector.lonDeg >= 0.0 ? 'E' : 'W';
             ImGui::Text("Location: %.4f%c, %.4f%c", std::fabs(inspector.latDeg), latHem,
@@ -790,76 +791,34 @@ void UiOverlay::buildFrame(UiControlState &controls, InspectorState &inspector,
             }
 
             ImGui::Separator();
-            ImGui::TextUnformatted("Spatio-Temporal Export");
-
-            ImGui::PushItemWidth(160.0f);
-            ImGui::InputText("Start Date", inspector.startDate, sizeof(inspector.startDate));
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Format: YYYY-MM-DD");
-            }
-            ImGui::InputText("End Date", inspector.endDate, sizeof(inspector.endDate));
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Format: YYYY-MM-DD");
-            }
-
-            static constexpr const char *kStepLabels[] = {"15 min", "30 min", "1 hour", "6 hours",
-                                                          "1 day"};
-            inspector.stepIndex = std::clamp(inspector.stepIndex, 0, 4);
-            ImGui::Combo("Step", &inspector.stepIndex, kStepLabels, 5);
-            ImGui::PopItemWidth();
-
-            ImGui::Spacing();
-            ImGui::TextUnformatted("Export Folder");
-            const float browseW =
-                ImGui::CalcTextSize("Browse...").x + ImGui::GetStyle().FramePadding.x * 2.0f;
-            const float availW = ImGui::GetContentRegionAvail().x;
-            const float inputW =
-                std::max(120.0f, availW - browseW - ImGui::GetStyle().ItemSpacing.x);
-            ImGui::BeginDisabled(inspector.exporting);
-            ImGui::SetNextItemWidth(inputW);
-            ImGui::InputText("##ExportFolder", inspector.exportDir, sizeof(inspector.exportDir));
-            ImGui::SameLine();
-            if (ImGui::Button("Browse...")) {
-                inspector.requestBrowseExportDir = true;
-            }
-            ImGui::EndDisabled();
-
-            ImGui::Checkbox("Export Solar", &inspector.exportIncludeSolar);
-            ImGui::SameLine();
-            ImGui::Checkbox("Export Temp", &inspector.exportIncludeTemp);
-
-            ImGui::Spacing();
-            ImGui::BeginDisabled(inspector.exporting ||
-                                 (!inspector.exportIncludeSolar &&
-                                  !inspector.exportIncludeTemp));
-            if (ImGui::Button("Export CSV", ImVec2(-1.0f, 0.0f))) {
-                inspector.requestExport = true;
-            }
-            ImGui::EndDisabled();
-
-            if (inspector.exporting) {
-                ImGui::ProgressBar(std::clamp(inspector.exportProgress, 0.0f, 1.0f),
-                                   ImVec2(-1.0f, 0.0f));
-                const bool cancelling =
-                    (inspector.exportStatus == "Cancelling...");
-                ImGui::BeginDisabled(cancelling);
-                if (ImGui::Button(cancelling ? "Cancelling..." : "Cancel",
-                                  ImVec2(-1.0f, 0.0f))) {
-                    inspector.requestCancelExport = true;
-                }
-                ImGui::EndDisabled();
-            }
-            if (!inspector.exportStatus.empty()) {
-                ImGui::TextWrapped("%s", inspector.exportStatus.c_str());
+            if (exportWin.running) {
+                ImGui::TextColored(ImVec4(0.45f, 0.84f, 1.00f, 0.95f),
+                                   "Export running: %.0f%%",
+                                   std::clamp(exportWin.progress, 0.0f, 1.0f) *
+                                       100.0f);
+            } else if (solar.running) {
+                ImGui::TextColored(ImVec4(0.96f, 0.76f, 0.28f, 0.95f),
+                                   "Solar Analysis running: %.0f%%",
+                                   std::clamp(solar.progress, 0.0f, 1.0f) *
+                                       100.0f);
             }
 
-            ImGui::Separator();
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.47f, 0.02f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.55f, 0.05f, 1.0f));
-            if (ImGui::Button("Start Solar Analysis...", ImVec2(-1.0f, 32.0f))) {
-                inspector.requestOpenSolarAnalysis = true;
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.45f, 0.85f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.54f, 0.95f, 1.0f));
+            if (ImGui::Button("Analysis...", ImVec2(-1.0f, 32.0f))) {
+                ImGui::OpenPopup("##InspectorAnalysisPopup");
             }
             ImGui::PopStyleColor(2);
+
+            if (ImGui::BeginPopup("##InspectorAnalysisPopup")) {
+                if (ImGui::MenuItem("Solar Analysis...")) {
+                    inspector.requestOpenSolarAnalysis = true;
+                }
+                if (ImGui::MenuItem("Export Data & Report...")) {
+                    inspector.requestOpenExportWindow = true;
+                }
+                ImGui::EndPopup();
+            }
         }
         ImGui::End();
     }
@@ -1330,6 +1289,153 @@ void UiOverlay::buildFrame(UiControlState &controls, InspectorState &inspector,
                               IM_COL32(15, 23, 42, 225), 6.0f);
             bg->AddText(ImVec2(hx, hy), IM_COL32(226, 232, 240, 255), hint);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Data Export & Report Floating Window (Symmetric with Solar Analysis)
+    // -------------------------------------------------------------------------
+    if (exportWin.open) {
+        ImGui::SetNextWindowSize(ImVec2(460.0f, 540.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowBgAlpha(0.92f);
+        if (ImGui::Begin("Data Export & Report", &exportWin.open,
+                         ImGuiWindowFlags_NoSavedSettings)) {
+            const char latHem = exportWin.latDeg >= 0.0 ? 'N' : 'S';
+            const char lonHem = exportWin.lonDeg >= 0.0 ? 'E' : 'W';
+            ImGui::Text("Site: %.4f%c, %.4f%c  (Elev: %.0f m)",
+                        std::fabs(exportWin.latDeg), latHem,
+                        std::fabs(exportWin.lonDeg), lonHem,
+                        exportWin.elevationM);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(exportWin.running);
+            if (ImGui::SmallButton("Reset")) {
+                exportWin.requestResetDefaults = true;
+            }
+            ImGui::EndDisabled();
+            ImGui::Separator();
+
+            ImGui::BeginDisabled(exportWin.running);
+
+            if (ImGui::CollapsingHeader("Time Window & Resolution",
+                                        ImGuiTreeNodeFlags_DefaultOpen)) {
+                static constexpr const char *kPresets[] = {
+                    "Last 24 hours", "Last 7 days", "Last 30 days", "Custom"};
+                exportWin.timePresetIndex =
+                    std::clamp(exportWin.timePresetIndex, 0, 3);
+                ImGui::PushItemWidth(180.0f);
+                ImGui::Combo("Preset", &exportWin.timePresetIndex, kPresets, 4);
+                if (exportWin.timePresetIndex == 3) {
+                    ImGui::InputText("Start Date", exportWin.startDate,
+                                     sizeof(exportWin.startDate));
+                    ImGui::InputText("End Date", exportWin.endDate,
+                                     sizeof(exportWin.endDate));
+                }
+                static constexpr const char *kSteps[] = {
+                    "15 min", "30 min", "1 hour", "6 hours", "1 day"};
+                exportWin.stepIndex = std::clamp(exportWin.stepIndex, 0, 4);
+                ImGui::Combo("Step", &exportWin.stepIndex, kSteps, 5);
+                ImGui::InputText("Timezone", exportWin.timezone,
+                                 sizeof(exportWin.timezone));
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "e.g. Local, UTC, Europe/Rome, America/Los_Angeles");
+                }
+                ImGui::PopItemWidth();
+            }
+
+            if (ImGui::CollapsingHeader("Variables to Export",
+                                        ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::Checkbox("Temperature (C)", &exportWin.includeTemp);
+                ImGui::SameLine(220.0f);
+                ImGui::Checkbox("Solar Irradiance (W/m2)",
+                                &exportWin.includeSolar);
+
+                ImGui::Checkbox("Wind Speed (m/s)", &exportWin.includeWind);
+                ImGui::SameLine(220.0f);
+                ImGui::Checkbox("Pressure (hPa)", &exportWin.includePressure);
+
+                ImGui::Checkbox("Humidity & VPD (%)",
+                                &exportWin.includeHumidity);
+                ImGui::SameLine(220.0f);
+                ImGui::Checkbox("Precipitation (mm/h)",
+                                &exportWin.includePrecip);
+
+                ImGui::Checkbox("Cloud Cover (%)", &exportWin.includeClouds);
+            }
+
+            if (ImGui::CollapsingHeader("Output Formats & Folder",
+                                        ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::Checkbox("CSV (.csv)", &exportWin.exportCsv);
+                ImGui::SameLine();
+                ImGui::Checkbox("Excel (.xlsx)", &exportWin.exportXlsx);
+                ImGui::SameLine();
+                ImGui::Checkbox("PDF Report (.pdf)", &exportWin.exportPdf);
+
+                const float browseW =
+                    ImGui::CalcTextSize("Browse...").x +
+                    ImGui::GetStyle().FramePadding.x * 2.0f;
+                const float availW = ImGui::GetContentRegionAvail().x;
+                const float inputW = std::max(
+                    120.0f, availW - browseW - ImGui::GetStyle().ItemSpacing.x);
+                ImGui::SetNextItemWidth(inputW);
+                ImGui::InputText("##ExportWinDir", exportWin.outputDir,
+                                 sizeof(exportWin.outputDir));
+                ImGui::SameLine();
+                if (ImGui::Button("Browse...##ExportWin")) {
+                    exportWin.requestBrowseOutputDir = true;
+                }
+                ImGui::Checkbox("Auto-open generated report / workbook",
+                                &exportWin.autoOpenOutput);
+            }
+
+            ImGui::EndDisabled();
+            ImGui::Separator();
+
+            const bool anyVar = exportWin.includeTemp || exportWin.includeSolar ||
+                                exportWin.includeWind ||
+                                exportWin.includePressure ||
+                                exportWin.includeHumidity ||
+                                exportWin.includePrecip ||
+                                exportWin.includeClouds;
+            const bool anyFmt = exportWin.exportCsv || exportWin.exportXlsx ||
+                                exportWin.exportPdf;
+
+            if (!exportWin.running) {
+                ImGui::BeginDisabled(!anyVar || !anyFmt);
+                ImGui::PushStyleColor(ImGuiCol_Button,
+                                      ImVec4(0.02f, 0.59f, 0.41f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                      ImVec4(0.04f, 0.70f, 0.49f, 1.0f));
+                if (ImGui::Button("Generate Export / Report",
+                                  ImVec2(-1.0f, 34.0f))) {
+                    exportWin.requestExport = true;
+                }
+                ImGui::PopStyleColor(2);
+                ImGui::EndDisabled();
+            } else {
+                ImGui::ProgressBar(
+                    std::clamp(exportWin.progress, 0.0f, 1.0f),
+                    ImVec2(-1.0f, 0.0f));
+                const bool cancelling =
+                    (exportWin.status == "Cancelling...");
+                ImGui::BeginDisabled(cancelling);
+                if (ImGui::Button(cancelling ? "Cancelling..." : "Cancel Export",
+                                  ImVec2(-1.0f, 0.0f))) {
+                    exportWin.requestCancel = true;
+                }
+                ImGui::EndDisabled();
+            }
+
+            if (!exportWin.status.empty()) {
+                ImGui::TextWrapped("%s", exportWin.status.c_str());
+            }
+            if (!exportWin.lastOutputPath.empty() && !exportWin.running) {
+                if (ImGui::Button("Open Generated Output",
+                                  ImVec2(-1.0f, 30.0f))) {
+                    exportWin.requestOpenLastOutput = true;
+                }
+            }
+        }
+        ImGui::End();
     }
 
     // -------------------------------------------------------------------------

@@ -242,7 +242,40 @@ int cmdBatch(int argc, char *argv[]) {
 
 } // namespace
 
+void loadDotEnvFile(const std::string &path) {
+    std::ifstream in(path);
+    if (!in) return;
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') continue;
+        const size_t eq = line.find('=', first);
+        if (eq == std::string::npos || eq == first) continue;
+        std::string key = line.substr(first, eq - first);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) {
+            key.pop_back();
+        }
+        std::string val = line.substr(eq + 1);
+        const size_t v0 = val.find_first_not_of(" \t");
+        if (v0 == std::string::npos) continue;
+        val = val.substr(v0);
+        while (!val.empty() &&
+               (val.back() == ' ' || val.back() == '\t' || val.back() == '\r')) {
+            val.pop_back();
+        }
+        if (val.size() >= 2 &&
+            ((val.front() == '"' && val.back() == '"') ||
+             (val.front() == '\'' && val.back() == '\''))) {
+            val = val.substr(1, val.size() - 2);
+        }
+        if (!key.empty() && !val.empty()) {
+            setenv(key.c_str(), val.c_str(), 0);
+        }
+    }
+}
+
 int main(int argc, char *argv[]) {
+    loadDotEnvFile(".env");
     http_utils::HttpRuntime httpRuntime;
     if (argc < 2) {
         printUsage();

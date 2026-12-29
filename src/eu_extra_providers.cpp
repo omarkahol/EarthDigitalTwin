@@ -555,7 +555,7 @@ class RomaniaAnmProvider final : public IStationProvider {
     GeoBounds bounds() const override { return {43.5, 48.4, 20.1, 29.8}; }
     VarMask supportedVars() const override {
         return VarMask::Temp | VarMask::Wind | VarMask::Humidity |
-               VarMask::Pressure;
+               VarMask::Pressure | VarMask::Precip;
     }
     ProviderTier providerTier() const override {
         return ProviderTier::RegionalLazy;
@@ -811,7 +811,7 @@ class CroatiaDhmzProvider final : public IStationProvider {
     GeoBounds bounds() const override { return {42.3, 46.6, 13.4, 19.5}; }
     VarMask supportedVars() const override {
         return VarMask::Temp | VarMask::Wind | VarMask::Humidity |
-               VarMask::Pressure;
+               VarMask::Pressure | VarMask::Precip;
     }
     ProviderTier providerTier() const override {
         return ProviderTier::RegionalLazy;
@@ -1846,7 +1846,7 @@ class MeteoFranceSynopProvider final : public IStationProvider {
     }
     VarMask supportedVars() const override {
         return VarMask::Temp | VarMask::Wind | VarMask::Humidity |
-               VarMask::Pressure;
+               VarMask::Pressure | VarMask::Precip;
     }
 
     bool fetchLatest(const std::string &cacheDir,
@@ -1914,7 +1914,7 @@ class AemetSpainProvider final : public IStationProvider {
     }
     VarMask supportedVars() const override {
         return VarMask::Temp | VarMask::Wind | VarMask::Humidity |
-               VarMask::Pressure;
+               VarMask::Pressure | VarMask::Precip;
     }
 
     bool fetchLatest(const std::string &cacheDir,
@@ -2222,8 +2222,38 @@ bool parseMeteoFrancePortailJson(const std::string &jsonBody,
 bool parseAemetConventionalJson(const std::string &jsonBody,
                                 std::vector<StationObs> &out) {
     out.clear();
+    // AEMET OpenData returns ISO-8859-1 (Latin-1) JSON; transcode any
+    // non-UTF-8 high bytes to UTF-8 so strict mini_json accepts Spanish names.
+    std::string utf8Body;
+    utf8Body.reserve(jsonBody.size() + 64);
+    const size_t len = jsonBody.size();
+    for (size_t i = 0; i < len;) {
+        const unsigned char c = static_cast<unsigned char>(jsonBody[i]);
+        if (c < 0x80) {
+            utf8Body.push_back(static_cast<char>(c));
+            ++i;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < len &&
+                   (static_cast<unsigned char>(jsonBody[i + 1]) & 0xC0) == 0x80) {
+            utf8Body.push_back(jsonBody[i]);
+            utf8Body.push_back(jsonBody[i + 1]);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len &&
+                   (static_cast<unsigned char>(jsonBody[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(jsonBody[i + 2]) & 0xC0) == 0x80) {
+            utf8Body.push_back(jsonBody[i]);
+            utf8Body.push_back(jsonBody[i + 1]);
+            utf8Body.push_back(jsonBody[i + 2]);
+            i += 3;
+        } else {
+            // Latin-1 byte -> 2-byte UTF-8
+            utf8Body.push_back(static_cast<char>(0xC0 | (c >> 6)));
+            utf8Body.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+            ++i;
+        }
+    }
+
     mini_json::JsonValue root;
-    if (!mini_json::parseJson(jsonBody, root)) return false;
+    if (!mini_json::parseJson(utf8Body, root)) return false;
     const auto *arr = root.asArray();
     if (!arr) return false;
 
@@ -2273,12 +2303,23 @@ bool parseAemetConventionalJson(const std::string &jsonBody,
         if (parseJsonDouble(item.field("hr"), v) && v >= 0.0 && v <= 100.0) {
             obs.humidityPct = v;
         }
-        if (parseJsonDouble(item.field("pres"), v) && v >= 600.0 &&
+        if (parseJsonDouble(item.field("pres_nmar"), v) && v >= 850.0 &&
             v <= 1100.0) {
             obs.pressureHpa = v;
+            obs.pressureRef = 1; // PressureRef::Mslp
+        } else if (parseJsonDouble(item.field("pres"), v) && v >= 600.0 &&
+                   v <= 1100.0) {
+            obs.pressureHpa = v;
+            obs.pressureRef = 2; // PressureRef::Station
+        }
+        if (parseJsonDouble(item.field("prec"), v) && v >= 0.0 && v <= 300.0) {
+            obs.precipMmH = v;
         }
 
-        if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value()) continue;
+        if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value() &&
+            !obs.precipMmH.has_value()) {
+            continue;
+        }
 
         auto it = byStation.find(obs.stationId);
         if (it == byStation.end() || ts > it->second.timestampSec) {

@@ -603,6 +603,13 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                     obsTs + 6 * 3600 < dstTs) {
                     return false;
                 }
+                // Conversely, a fresh official station (>6h newer) should
+                // always replace a significantly stale official one.
+                if (qTier >= QualityTier::OfficialAviation &&
+                    obsTs >= kRealEpochMin && dstTs >= kRealEpochMin &&
+                    dstTs + 6 * 3600 < obsTs) {
+                    return true;
+                }
                 if (qTier > existingQ) return true;
                 if (qTier < existingQ) return false;
                 return obsTs > dstTs + 600;

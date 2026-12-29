@@ -1,0 +1,155 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[scaled]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage[a4paper,margin=14mm,top=17mm,bottom=15mm]{geometry}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage[most]{tcolorbox}
+\usepackage{lastpage}
+\usepackage{hyperref}
+
+\definecolor{Navy}{HTML}{0F2942}
+\definecolor{Amber}{HTML}{D97706}
+\definecolor{Emerald}{HTML}{059669}
+\definecolor{Sky}{HTML}{0284C7}
+\definecolor{Slate}{HTML}{475569}
+\definecolor{Ice}{HTML}{F4F7FA}
+\definecolor{BorderGray}{HTML}{CBD5E1}
+
+\hypersetup{colorlinks=true,linkcolor=Navy,urlcolor=Sky}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{Slate}\textbf{EARTH} \,|\, Site Environmental Data \& Reproducibility Report}
+\fancyhead[R]{\footnotesize\color{Slate}@@SITE_COORDS@@}
+\fancyfoot[L]{\footnotesize\color{Slate}Generated @@GENERATED_UTC@@}
+\fancyfoot[R]{\footnotesize\color{Slate}Page \thepage\ of \pageref{LastPage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{BorderGray}\leaders\hrule height \headrulewidth\hfill}}
+\renewcommand{\footrule}{\hbox to\headwidth{\color{BorderGray}\leaders\hrule height \footrulewidth\hfill}}
+
+\titleformat{\section}{\large\bfseries\color{Navy}}{}{0pt}{}[\vspace{-3pt}\color{Amber}\rule{\textwidth}{1.2pt}\vspace{3pt}]
+\titlespacing*{\section}{0pt}{10pt}{5pt}
+
+\newtcolorbox{kpicard}[2][]{
+  enhanced, colback=Ice, colframe=BorderGray, boxrule=0.6pt, arc=3pt,
+  left=6pt, right=6pt, top=5pt, bottom=5pt,
+  borderline north={2.2pt}{0pt}{#2},
+  #1
+}
+
+\newtcolorbox{callout}[1][Navy]{
+  enhanced, colback=Ice, colframe=BorderGray, boxrule=0.5pt, arc=3pt,
+  borderline west={3pt}{0pt}{#1}, left=8pt, right=8pt, top=6pt, bottom=6pt
+}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+
+\begin{document}
+\thispagestyle{empty}
+
+% ==================== PAGE 1: BANNER + MAP + REPRODUCIBILITY ====================
+\begin{tcolorbox}[enhanced, colback=Navy, colframe=Navy, arc=4pt, left=12pt, right=12pt, top=10pt, bottom=10pt]
+  \begin{minipage}[c]{0.68\textwidth}
+    {\fontsize{16}{19}\selectfont\bfseries\color{white}Site Environmental Data Report}\\[3pt]
+    {\small\color{Ice}@@SITE_COORDS@@ \;\textbullet\; Elev. @@SITE_ELEV@@\,m \;\textbullet\; @@PERIOD_STR@@ (@@TIMEZONE@@)}
+  \end{minipage}\hfill
+  \begin{minipage}[c]{0.30\textwidth}
+    \raggedleft
+    {\footnotesize\bfseries\color{Amber}REPRODUCIBLE EXPORT}\\[2pt]
+    {\scriptsize\color{Ice}@@STEP_STR@@ \;\textbullet\; @@N_ROWS@@ steps}
+  \end{minipage}
+\end{tcolorbox}
+
+\vspace{5pt}
+\begin{minipage}[t]{0.242\textwidth}
+  \begin{kpicard}{Amber}
+    {\scriptsize\color{Slate}\textbf{@@KPI_1_LABEL@@}}\\[2pt]
+    {\Large\bfseries\color{Navy}@@KPI_1_VAL@@}\\[1pt]
+    {\scriptsize\color{Slate}@@KPI_1_SUB@@}
+  \end{kpicard}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.242\textwidth}
+  \begin{kpicard}{Sky}
+    {\scriptsize\color{Slate}\textbf{@@KPI_2_LABEL@@}}\\[2pt]
+    {\Large\bfseries\color{Navy}@@KPI_2_VAL@@}\\[1pt]
+    {\scriptsize\color{Slate}@@KPI_2_SUB@@}
+  \end{kpicard}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.242\textwidth}
+  \begin{kpicard}{Emerald}
+    {\scriptsize\color{Slate}\textbf{@@KPI_3_LABEL@@}}\\[2pt]
+    {\Large\bfseries\color{Navy}@@KPI_3_VAL@@}\\[1pt]
+    {\scriptsize\color{Slate}@@KPI_3_SUB@@}
+  \end{kpicard}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.242\textwidth}
+  \begin{kpicard}{Navy}
+    {\scriptsize\color{Slate}\textbf{@@KPI_4_LABEL@@}}\\[2pt]
+    {\Large\bfseries\color{Navy}@@KPI_4_VAL@@}\\[1pt]
+    {\scriptsize\color{Slate}@@KPI_4_SUB@@}
+  \end{kpicard}
+\end{minipage}
+
+\section{Site Context \& Reproducibility Metadata}
+\begin{minipage}[t]{0.49\textwidth}
+  \vspace{0pt}
+  \includegraphics[width=\textwidth]{@@FIG_SITE_MAP@@}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.49\textwidth}
+  \vspace{0pt}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{@{}l X@{}}
+    \toprule
+    \textbf{Parameter} & \textbf{Value / Provenance} \\
+    \midrule
+    Coordinates & @@SITE_COORDS@@ \\
+    Elevation / SVF & @@SITE_ELEV@@\,m \;\textbullet\; SVF @@SITE_SVF@@ \\
+    Time Window & @@PERIOD_STR@@ \\
+    Step / Timezone & @@STEP_STR@@ \;\textbullet\; @@TIMEZONE@@ \\
+    Ground Sensors & @@SENSORS_ENABLED@@ \\
+    Generated UTC & @@GENERATED_UTC@@ \\
+    \bottomrule
+  \end{tabularx}
+  \vspace{6pt}
+  {\footnotesize\bfseries\color{Navy}Kriging \& Baseline Configuration}\\[2pt]
+  \scriptsize
+  \begin{tabularx}{\textwidth}{@{}l l r r@{}}
+    \toprule
+    \textbf{Variable} & \textbf{Kernel} & \textbf{Range} & \textbf{Nugget} \\
+    \midrule
+    @@KRIGING_META_ROWS@@
+    \bottomrule
+  \end{tabularx}
+\end{minipage}
+
+\section{Variable Summary Statistics}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l r r r r r r r@{}}
+  \toprule
+  \textbf{Variable (Unit)} & \textbf{Min} & \textbf{P10} & \textbf{Median} & \textbf{Mean} & \textbf{P90} & \textbf{Max} & \textbf{Baseline} \\
+  \midrule
+  @@SUMMARY_STAT_ROWS@@
+  \bottomrule
+\end{tabularx}
+
+\vspace{6pt}
+\begin{callout}[Emerald]
+  \footnotesize\textbf{Methodology Note:} Ground observations are detrended against 1\,km CHELSA v2.1 / Global Wind / WMO hypsometric / Ineichen-Perez DEM-horizon baselines, quality-controlled via CrowdQC and Spatial-MAD filtering, and interpolated via spatio-temporal Universal/Hurdle Kriging with calibrated 95\% confidence intervals.
+\end{callout}
+
+% ==================== PAGE 2+: VECTOR DATA FIGURES ====================
+\clearpage
+\section{High-Resolution Time Series \& Diagnostics}
+@@VARIABLE_FIGURES@@
+
+\end{document}

@@ -1137,9 +1137,43 @@ KrigingResult queryModelOrBaseline(
     return res;
 }
 
+void loadDotEnvFile(const std::string &path) {
+    std::ifstream in(path);
+    if (!in) return;
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') continue;
+        const size_t eq = line.find('=', first);
+        if (eq == std::string::npos || eq == first) continue;
+        std::string key = line.substr(first, eq - first);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) {
+            key.pop_back();
+        }
+        std::string val = line.substr(eq + 1);
+        const size_t v0 = val.find_first_not_of(" \t");
+        if (v0 == std::string::npos) continue;
+        val = val.substr(v0);
+        while (!val.empty() &&
+               (val.back() == ' ' || val.back() == '\t' || val.back() == '\r')) {
+            val.pop_back();
+        }
+        if (val.size() >= 2 &&
+            ((val.front() == '"' && val.back() == '"') ||
+             (val.front() == '\'' && val.back() == '\''))) {
+            val = val.substr(1, val.size() - 2);
+        }
+        if (!key.empty() && !val.empty()) {
+            setenv(key.c_str(), val.c_str(), 0);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
+    loadDotEnvFile(".env");
+    loadDotEnvFile(resolveResourcePath(".env"));
     http_utils::HttpRuntime httpRuntime;
 
     std::string pmtilesPath;
@@ -1584,8 +1618,8 @@ int main(int argc, char *argv[]) {
     std::vector<CachedDatasetModel> datasetCache(datasetRegistry.size());
 
     std::atomic<double> activeSolarCloudRho{1.0};
-    auto makeBaselineConfig = [&](BaselineMode mode,
-                                  int64_t tsSec) -> OverlayBaselineConfig {
+    auto makeBaselineConfigLocked = [&](BaselineMode mode,
+                                        int64_t tsSec) -> OverlayBaselineConfig {
         OverlayBaselineConfig cfg{};
         cfg.mode = mode;
         cfg.chelsa = chelsaBaseline;
@@ -1594,12 +1628,9 @@ int main(int argc, char *argv[]) {
         cfg.pressure = pressureBaseline;
         cfg.humidity = humidityBaseline;
         cfg.precip = precipBaseline;
-        {
-            std::lock_guard<std::mutex> lock(modelMutex);
-            cfg.precipHurdle = activePrecipHurdle;
-            if (!datasetCache.empty() && datasetCache[0].valid) {
-                cfg.tempModel = datasetCache[0].model;
-            }
+        cfg.precipHurdle = activePrecipHurdle;
+        if (!datasetCache.empty() && datasetCache[0].valid) {
+            cfg.tempModel = datasetCache[0].model;
         }
         cfg.timestampSec = tsSec;
         cfg.solarTerrainTilted = controls.solarTerrainTilted;
@@ -1609,6 +1640,11 @@ int main(int argc, char *argv[]) {
         cfg.windHubHeight100m = controls.windHubHeight100m;
         cfg.useSensorData = controls.useSensorData;
         return cfg;
+    };
+    auto makeBaselineConfig = [&](BaselineMode mode,
+                                  int64_t tsSec) -> OverlayBaselineConfig {
+        std::lock_guard<std::mutex> lock(modelMutex);
+        return makeBaselineConfigLocked(mode, tsSec);
     };
 
     std::mutex loaderCvMutex;
@@ -1849,7 +1885,8 @@ int main(int argc, char *argv[]) {
                                 : "No valid samples";
                         pendingModelReady = true;
                         ++modelVersion;
-                        baseCfg = makeBaselineConfig(entry.baselineMode, nowTs);
+                        baseCfg = makeBaselineConfigLocked(entry.baselineMode,
+                                                           nowTs);
                     }
                     loaderDoneGen.store(gen, std::memory_order_release);
                 }
@@ -1911,7 +1948,7 @@ int main(int argc, char *argv[]) {
                 pendingStatus = "Ready";
                 pendingModelReady = true;
                 ++modelVersion;
-                baseCfg = makeBaselineConfig(entry.baselineMode, nowTs);
+                baseCfg = makeBaselineConfigLocked(entry.baselineMode, nowTs);
                 baseCfg.precipHurdle = hurdleModel;
                 if (targetIdx >= 0 &&
                     static_cast<size_t>(targetIdx) < datasetCache.size()) {
@@ -2775,8 +2812,8 @@ int main(int argc, char *argv[]) {
                 pendingStatus = "Ready";
                 pendingModelReady = true;
                 ++modelVersion;
-                baseCfg = makeBaselineConfig(BaselineMode::SolarClearSky,
-                                             req.snapshotTs);
+                baseCfg = makeBaselineConfigLocked(BaselineMode::SolarClearSky,
+                                                   req.snapshotTs);
             }
             dataOverlay.triggerGlobalRebuild(reModel, elevationService,
                                              baseCfg);
@@ -2792,9 +2829,12 @@ int main(int argc, char *argv[]) {
         std::string status;
         std::vector<float> previewValues;
         std::string previewLabel;
+        std::string lastOutputPath;
+        bool autoOpenOnFinish{false};
         bool finished{false};
     } exportSync;
     std::thread exportThread;
+    ExportWindowState exportWin;
     SolarAnalysisState solarState;
     std::thread solarThread;
     std::atomic<bool> solarCancelFlag{false};
@@ -3059,7 +3099,7 @@ int main(int argc, char *argv[]) {
             std::lock_guard<std::mutex> lock(folderDialog.mutex);
             if (folderDialog.hasSelection) {
                 folderDialog.hasSelection = false;
-                std::snprintf(inspector.exportDir, sizeof(inspector.exportDir),
+                std::snprintf(exportWin.outputDir, sizeof(exportWin.outputDir),
                               "%s", folderDialog.selectedDir.c_str());
             }
         }
@@ -3116,6 +3156,50 @@ int main(int argc, char *argv[]) {
                 inspector.refineStatus = "Done";
                 inspector.refinedHighPrecision = true;
             }
+        }
+
+        if (inspector.requestOpenExportWindow) {
+            inspector.requestOpenExportWindow = false;
+            exportWin.latDeg = inspector.latDeg;
+            exportWin.lonDeg = inspector.lonDeg;
+            exportWin.elevationM = inspector.elevationM;
+            std::snprintf(exportWin.startDate, sizeof(exportWin.startDate), "%s",
+                          inspector.startDate);
+            std::snprintf(exportWin.endDate, sizeof(exportWin.endDate), "%s",
+                          inspector.endDate);
+            exportWin.stepIndex = inspector.stepIndex;
+            exportWin.open = true;
+        }
+
+        if (exportWin.requestResetDefaults) {
+            exportWin.requestResetDefaults = false;
+            exportWin.timePresetIndex = 1;
+            exportWin.stepIndex = 2;
+            std::snprintf(exportWin.timezone, sizeof(exportWin.timezone), "%s",
+                          "Local");
+            exportWin.includeTemp = true;
+            exportWin.includeSolar = true;
+            exportWin.includeWind = true;
+            exportWin.includePressure = true;
+            exportWin.includeHumidity = true;
+            exportWin.includePrecip = true;
+            exportWin.includeClouds = false;
+            exportWin.exportCsv = true;
+            exportWin.exportXlsx = true;
+            exportWin.exportPdf = true;
+            exportWin.autoOpenOutput = true;
+            exportWin.status = "Reset export options to defaults.";
+        }
+
+        if (exportWin.requestOpenLastOutput && !exportWin.lastOutputPath.empty()) {
+            exportWin.requestOpenLastOutput = false;
+            std::error_code ec;
+            const auto absOut =
+                std::filesystem::absolute(exportWin.lastOutputPath, ec);
+            const std::string uri =
+                "file://" +
+                (ec ? exportWin.lastOutputPath : absOut.string());
+            SDL_OpenURL(uri.c_str());
         }
 
         // Pull async CSV export progress & completion
@@ -3719,28 +3803,45 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        if (inspector.requestCancelExport) {
+        if (exportWin.requestCancel || inspector.requestCancelExport) {
+            exportWin.requestCancel = false;
             inspector.requestCancelExport = false;
             exportSync.cancelRequested.store(true, std::memory_order_release);
             std::lock_guard<std::mutex> lock(exportSync.mutex);
             exportSync.status = "Cancelling...";
         }
         if (exportSync.active.load(std::memory_order_acquire)) {
-            inspector.exporting = true;
-            inspector.exportProgress =
+            exportWin.running = true;
+            exportWin.progress =
                 exportSync.progress.load(std::memory_order_acquire);
+            inspector.exporting = true;
+            inspector.exportProgress = exportWin.progress;
             std::lock_guard<std::mutex> lock(exportSync.mutex);
+            exportWin.status = exportSync.status;
             inspector.exportStatus = exportSync.status;
         } else {
-            std::lock_guard<std::mutex> lock(exportSync.mutex);
-            if (exportSync.finished) {
-                exportSync.finished = false;
-                inspector.exporting = false;
-                inspector.exportProgress =
-                    exportSync.progress.load(std::memory_order_acquire);
-                inspector.exportStatus = exportSync.status;
-                inspector.previewValues = exportSync.previewValues;
-                inspector.previewLabel = exportSync.previewLabel;
+            bool shouldAutoOpen = false;
+            {
+                std::lock_guard<std::mutex> lock(exportSync.mutex);
+                if (exportSync.finished) {
+                    exportSync.finished = false;
+                    exportWin.running = false;
+                    exportWin.progress =
+                        exportSync.progress.load(std::memory_order_acquire);
+                    exportWin.status = exportSync.status;
+                    exportWin.lastOutputPath = exportSync.lastOutputPath;
+                    shouldAutoOpen = exportSync.autoOpenOnFinish &&
+                                     !exportWin.lastOutputPath.empty();
+                    exportSync.autoOpenOnFinish = false;
+                    inspector.exporting = false;
+                    inspector.exportProgress = exportWin.progress;
+                    inspector.exportStatus = exportSync.status;
+                    inspector.previewValues = exportSync.previewValues;
+                    inspector.previewLabel = exportSync.previewLabel;
+                }
+            }
+            if (shouldAutoOpen) {
+                exportWin.requestOpenLastOutput = true;
             }
         }
 
@@ -3764,6 +3865,8 @@ int main(int argc, char *argv[]) {
                         solarState.houseDragMode = 0;
                     } else if (solarState.open && !solarState.running) {
                         solarState.open = false;
+                    } else if (exportWin.open && !exportWin.running) {
+                        exportWin.open = false;
                     } else if (inspector.open) {
                         inspector.open = false;
                     } else if (exportSync.active.load(
@@ -3865,6 +3968,10 @@ int main(int argc, char *argv[]) {
                         solarState.lonDeg = hitLon;
                         solarState.houseCenterLatDeg = hitLat;
                         solarState.houseCenterLonDeg = hitLon;
+                    }
+                    if (exportWin.open) {
+                        exportWin.latDeg = hitLat;
+                        exportWin.lonDeg = hitLon;
                     }
                     inspector.valid = false;
                     inspector.selectedStationInfo.clear();
@@ -4080,8 +4187,8 @@ int main(int argc, char *argv[]) {
                 exportSync.active.load(std::memory_order_acquire) ||
                 solarState.running;
             if (exportSync.active.load(std::memory_order_acquire)) {
-                closePrompt.progress = inspector.exportProgress;
-                closePrompt.status = inspector.exportStatus;
+                closePrompt.progress = exportWin.progress;
+                closePrompt.status = exportWin.status;
             } else if (solarState.running) {
                 closePrompt.progress = solarState.progress;
                 closePrompt.status = solarState.status;
@@ -4099,7 +4206,7 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        ui.buildFrame(controls, inspector, solarState, &closePrompt);
+        ui.buildFrame(controls, inspector, solarState, exportWin, &closePrompt);
 
         if (controls.requestResetCamera) {
             controls.requestResetCamera = false;
@@ -4311,51 +4418,105 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        if (inspector.requestBrowseExportDir) {
+        if (exportWin.requestBrowseOutputDir || inspector.requestBrowseExportDir) {
+            exportWin.requestBrowseOutputDir = false;
             inspector.requestBrowseExportDir = false;
             const char *defaultLoc =
-                (inspector.exportDir[0] != '\0') ? inspector.exportDir : nullptr;
+                (exportWin.outputDir[0] != '\0') ? exportWin.outputDir : nullptr;
             SDL_ShowOpenFolderDialog(onFolderDialogComplete, &folderDialog,
                                      window, defaultLoc, false);
         }
 
-        if (inspector.requestExport &&
+        if ((exportWin.requestExport || inspector.requestExport) &&
             !exportSync.active.load(std::memory_order_acquire)) {
+            const bool fromWin = exportWin.requestExport;
+            exportWin.requestExport = false;
             inspector.requestExport = false;
             int64_t startUtc = 0;
             int64_t endUtc = 0;
-            const bool canExport =
-                (inspector.exportIncludeSolar || inspector.exportIncludeTemp) ||
-                (!controls.useSensorData &&
-                 currentBaselineMode != BaselineMode::None) ||
-                (currentModel && currentModel->isBuilt()) ||
-                (currentBaselineMode == BaselineMode::SolarClearSky &&
-                 currentRawPoints && !currentRawPoints->empty());
-            if (!canExport) {
-                inspector.exportStatus = "Model not ready yet";
-            } else if (!parseUtcDateYmd(inspector.startDate, false, startUtc) ||
-                       !parseUtcDateYmd(inspector.endDate, true, endUtc) ||
-                       endUtc <= startUtc) {
-                inspector.exportStatus = "Invalid date range (YYYY-MM-DD)";
+            std::string startStr;
+            std::string endStr;
+            if (fromWin && exportWin.timePresetIndex != 3) {
+                const int64_t nowTs = static_cast<int64_t>(std::time(nullptr));
+                const int64_t spanSec =
+                    (exportWin.timePresetIndex == 0)
+                        ? 86400LL
+                        : ((exportWin.timePresetIndex == 2) ? 30LL * 86400LL
+                                                          : 7LL * 86400LL);
+                startUtc = nowTs - spanSec;
+                endUtc = nowTs;
+                auto fmtDate = [](int64_t ts) {
+                    std::time_t tt = static_cast<std::time_t>(ts);
+                    std::tm tm{};
+                    gmtime_r(&tt, &tm);
+                    char buf[16];
+                    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+                                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+                    return std::string(buf);
+                };
+                startStr = fmtDate(startUtc);
+                endStr = fmtDate(endUtc);
             } else {
+                const char *sd = fromWin ? exportWin.startDate
+                                         : inspector.startDate;
+                const char *ed = fromWin ? exportWin.endDate
+                                         : inspector.endDate;
+                if (!parseUtcDateYmd(sd, false, startUtc) ||
+                    !parseUtcDateYmd(ed, true, endUtc) || endUtc <= startUtc) {
+                    exportWin.status = "Invalid date range (YYYY-MM-DD)";
+                    inspector.exportStatus = exportWin.status;
+                    startUtc = endUtc = 0;
+                } else {
+                    startStr = sd;
+                    endStr = ed;
+                }
+            }
+
+            if (endUtc > startUtc) {
                 constexpr int64_t kStepsSec[5] = {900, 1800, 3600, 21600,
                                                   86400};
-                const int stepIdx = std::clamp(inspector.stepIndex, 0, 4);
+                const int stepIdx = std::clamp(
+                    fromWin ? exportWin.stepIndex : inspector.stepIndex, 0, 4);
                 const int64_t stepSec = kStepsSec[stepIdx];
 
-                const double latDeg = inspector.latDeg;
-                const double lonDeg = inspector.lonDeg;
-                const double elevM = inspector.elevationM;
-                const std::string startStr(inspector.startDate);
-                const std::string endStr(inspector.endDate);
+                const double latDeg =
+                    fromWin ? exportWin.latDeg : inspector.latDeg;
+                const double lonDeg =
+                    fromWin ? exportWin.lonDeg : inspector.lonDeg;
+                const double elevM =
+                    fromWin ? exportWin.elevationM : inspector.elevationM;
                 const std::string exportDirStr(
-                    inspector.exportDir[0] != '\0' ? inspector.exportDir
-                                                   : "exports");
+                    (fromWin ? exportWin.outputDir : inspector.exportDir)[0] !=
+                            '\0'
+                        ? (fromWin ? exportWin.outputDir : inspector.exportDir)
+                        : "exports");
+                const std::string tzStr(
+                    exportWin.timezone[0] != '\0' ? exportWin.timezone : "UTC");
                 const OverlayBaselineConfig exportBaseCfg =
                     makeBaselineConfig(currentBaselineMode, currentSnapshotTs);
-                const bool incSolar = inspector.exportIncludeSolar;
-                const bool incTemp = inspector.exportIncludeTemp;
-                const bool isUnifiedWeather = (incSolar || incTemp);
+                const bool incSolar =
+                    fromWin ? exportWin.includeSolar
+                            : inspector.exportIncludeSolar;
+                const bool incTemp =
+                    fromWin ? exportWin.includeTemp
+                            : inspector.exportIncludeTemp;
+                const bool incWind = fromWin ? exportWin.includeWind : false;
+                const bool incPressure =
+                    fromWin ? exportWin.includePressure : false;
+                const bool incHumidity =
+                    fromWin ? exportWin.includeHumidity : false;
+                const bool incPrecip =
+                    fromWin ? exportWin.includePrecip : false;
+                const bool incClouds =
+                    fromWin ? exportWin.includeClouds : false;
+                const bool wantCsv = fromWin ? exportWin.exportCsv : true;
+                const bool wantXlsx = fromWin ? exportWin.exportXlsx : false;
+                const bool wantPdf = fromWin ? exportWin.exportPdf : false;
+                const bool autoOpenOut =
+                    fromWin ? exportWin.autoOpenOutput : false;
+                const bool isUnifiedWeather =
+                    (incSolar || incTemp || incWind || incPressure ||
+                     incHumidity || incPrecip || incClouds);
 
                 if (exportThread.joinable()) {
                     exportThread.join();
@@ -4371,6 +4532,8 @@ int main(int argc, char *argv[]) {
                                             : (controls.useSensorData
                                                    ? "Fetching station history..."
                                                    : "Evaluating baseline model...");
+                    exportSync.lastOutputPath.clear();
+                    exportSync.autoOpenOnFinish = autoOpenOut;
                     exportSync.finished = false;
                 }
 
@@ -4378,7 +4541,9 @@ int main(int argc, char *argv[]) {
                     [&, model = currentModel, rawPts = currentRawPoints,
                      exportDataset = currentDataset, cfg = currentCfg,
                      exportBaseCfg, latDeg, lonDeg, elevM, startUtc, endUtc,
-                     stepSec, startStr, endStr, exportDirStr, incSolar, incTemp,
+                     stepSec, startStr, endStr, exportDirStr, tzStr, incSolar,
+                     incTemp, incWind, incPressure, incHumidity, incPrecip,
+                     incClouds, wantCsv, wantXlsx, wantPdf,
                      isUnifiedWeather]() {
                         if (isUnifiedWeather) {
                             const GeoBounds siteVp{
@@ -4396,12 +4561,40 @@ int main(int argc, char *argv[]) {
                                         siteVp, ".cache/data",
                                         WeatherVar::SolarGhi, tmpVpPts);
                                 }
-                                if (incTemp &&
+                                if ((incTemp || incHumidity) &&
                                     !exportSync.cancelRequested.load(
                                         std::memory_order_acquire)) {
                                     stationPool->fetchViewportFor(
                                         siteVp, ".cache/data",
                                         WeatherVar::Temperature, tmpVpPts);
+                                }
+                                if (incWind &&
+                                    !exportSync.cancelRequested.load(
+                                        std::memory_order_acquire)) {
+                                    stationPool->fetchViewportFor(
+                                        siteVp, ".cache/data",
+                                        WeatherVar::WindSpeed, tmpVpPts);
+                                }
+                                if (incPressure &&
+                                    !exportSync.cancelRequested.load(
+                                        std::memory_order_acquire)) {
+                                    stationPool->fetchViewportFor(
+                                        siteVp, ".cache/data",
+                                        WeatherVar::Pressure, tmpVpPts);
+                                }
+                                if (incHumidity &&
+                                    !exportSync.cancelRequested.load(
+                                        std::memory_order_acquire)) {
+                                    stationPool->fetchViewportFor(
+                                        siteVp, ".cache/data",
+                                        WeatherVar::Humidity, tmpVpPts);
+                                }
+                                if (incPrecip &&
+                                    !exportSync.cancelRequested.load(
+                                        std::memory_order_acquire)) {
+                                    stationPool->fetchViewportFor(
+                                        siteVp, ".cache/data",
+                                        WeatherVar::Precip, tmpVpPts);
                                 }
                             }
 
@@ -4479,12 +4672,7 @@ int main(int argc, char *argv[]) {
                                         !exportSync.cancelRequested.load(
                                             std::memory_order_acquire)) {
                                         const auto priors =
-                                            (bMode ==
-                                             BaselineMode::SolarClearSky)
-                                                ? LocalKriging::HyperparamPriors::
-                                                      forSolarKt()
-                                                : LocalKriging::HyperparamPriors::
-                                                      forTemperature();
+                                            hyperparamPriorsForMode(bMode);
                                         outVp = outModel.fitSpatioTemporalLOOCV(
                                             outSamples, priors);
                                     }
@@ -4502,20 +4690,90 @@ int main(int argc, char *argv[]) {
                                 }
                             };
 
-                            LocalKriging solarModel, tempModel;
-                            VariogramParams solarVp{}, tempVp{};
+                            LocalKriging solarModel, tempModel, windModel,
+                                pressModel, humModel, precipOccModel,
+                                precipRateModel;
+                            VariogramParams solarVp{}, tempVp{}, windVp{},
+                                pressVp{}, humVp{}, precipVp{};
                             std::vector<KrigingSample> solarSamples,
-                                tempSamples;
+                                tempSamples, windSamples, pressSamples,
+                                humSamples, precipSamples;
                             if (incSolar) {
                                 prepareVar(WeatherVar::SolarGhi,
                                            BaselineMode::SolarClearSky,
                                            solarModel, solarVp, solarSamples);
                             }
-                            if (incTemp && !exportSync.cancelRequested.load(
-                                               std::memory_order_acquire)) {
+                            if ((incTemp || incHumidity || incPressure) &&
+                                !exportSync.cancelRequested.load(
+                                    std::memory_order_acquire)) {
                                 prepareVar(WeatherVar::Temperature,
                                            BaselineMode::ChelsaTemp, tempModel,
                                            tempVp, tempSamples);
+                            }
+                            if (incWind && !exportSync.cancelRequested.load(
+                                               std::memory_order_acquire)) {
+                                prepareVar(WeatherVar::WindSpeed,
+                                           BaselineMode::WindLogRatio,
+                                           windModel, windVp, windSamples);
+                            }
+                            if (incPressure && !exportSync.cancelRequested.load(
+                                                   std::memory_order_acquire)) {
+                                prepareVar(WeatherVar::Pressure,
+                                           BaselineMode::PressureMslp,
+                                           pressModel, pressVp, pressSamples);
+                            }
+                            if (incHumidity && !exportSync.cancelRequested.load(
+                                                   std::memory_order_acquire)) {
+                                // Extract RH history and convert to Td residuals
+                                prepareVar(WeatherVar::Humidity,
+                                           BaselineMode::HumidityRh, humModel,
+                                           humVp, humSamples);
+                            }
+                            if (incPrecip && !exportSync.cancelRequested.load(
+                                                 std::memory_order_acquire)) {
+                                prepareVar(WeatherVar::Precip,
+                                           BaselineMode::Precipitation,
+                                           precipRateModel, precipVp,
+                                           precipSamples);
+                                // Build occurrence indicator samples from precipSamples
+                                if (!precipSamples.empty()) {
+                                    std::vector<KrigingSample> occSamples;
+                                    occSamples.reserve(precipSamples.size());
+                                    for (const auto &s : precipSamples) {
+                                        const double clim =
+                                            precipBaseline
+                                                ? precipBaseline->sampleClimatologyAtTimestamp(
+                                                      s.latDeg, s.lonDeg,
+                                                      s.timestampSec)
+                                                : PrecipBaseline::fallbackClimatologyMmH(
+                                                      s.latDeg);
+                                        const double wetBase =
+                                            PrecipBaseline::climatologicalWetRateMmH(
+                                                clim);
+                                        const double pClim =
+                                            PrecipBaseline::climatologicalPop(
+                                                clim);
+                                        const double rateMmH = std::max(
+                                            0.0,
+                                            (wetBase + PrecipBaseline::kLogRatioEpsMmH) *
+                                                    std::exp(s.value) -
+                                                PrecipBaseline::kLogRatioEpsMmH);
+                                        const double ind =
+                                            (rateMmH >
+                                             PrecipBaseline::kWetThresholdMmH)
+                                                ? 1.0
+                                                : 0.0;
+                                        occSamples.push_back(
+                                            {s.latDeg, s.lonDeg, s.elevationM,
+                                             ind - pClim, s.timestampSec,
+                                             s.stationId, 0.05});
+                                    }
+                                    auto occVp =
+                                        precipOccModel.variogramParams();
+                                    precipOccModel.build(
+                                        occSamples, occVp,
+                                        ElevationPrior{false, 0.0, 0.0, false});
+                                }
                             }
                             if (exportSync.cancelRequested.load(
                                     std::memory_order_acquire)) {
@@ -4564,12 +4822,22 @@ int main(int argc, char *argv[]) {
                                 !solarSamples.empty() && solarModel.isBuilt();
                             const bool hasTempSensors =
                                 !tempSamples.empty() && tempModel.isBuilt();
+                            const bool hasWindSensors =
+                                !windSamples.empty() && windModel.isBuilt();
+                            const bool hasPressSensors =
+                                !pressSamples.empty() && pressModel.isBuilt();
+                            const bool hasHumSensors =
+                                !humSamples.empty() && humModel.isBuilt();
+                            const bool hasPrecipSensors =
+                                !precipSamples.empty() &&
+                                precipRateModel.isBuilt();
 
                             const int64_t nowSec =
                                 static_cast<int64_t>(std::time(nullptr));
                             int64_t cloudHistStartUtc = 0;
                             std::vector<CloudSample> cloudHistHourly;
-                            if (incSolar && cloudBaseline && startUtc <= endUtc) {
+                            if ((incSolar || incClouds) && cloudBaseline &&
+                                startUtc <= endUtc) {
                                 cloudBaseline->fetchHistoricalSeries(
                                     latDeg, lonDeg, startUtc, endUtc,
                                     cloudHistStartUtc, cloudHistHourly);
@@ -4772,52 +5040,226 @@ int main(int argc, char *argv[]) {
                                     }
                                 }
 
-                                if (incTemp) {
-                                    ur.tempBaselineC = baseT;
-                                    KrigingResult rawT{};
-                                    if (!hasTempSensors) {
-                                        rawT.valid = true;
-                                        rawT.mean = 0.0;
-                                    } else {
-                                        auto itLo = std::lower_bound(
-                                            tempSamples.begin(),
-                                            tempSamples.end(), t - tempWinSec,
-                                            [](const KrigingSample &s,
-                                               int64_t v) {
-                                                return s.timestampSec < v;
-                                            });
-                                        auto itHi = std::upper_bound(
-                                            itLo, tempSamples.end(),
-                                            t + tempWinSec,
-                                            [](int64_t v,
-                                               const KrigingSample &s) {
-                                                return v < s.timestampSec;
-                                            });
-                                        winBuf.assign(itLo, itHi);
-                                        if (!winBuf.empty()) {
-                                            rawT =
-                                                tempModel.querySpatioTemporal(
-                                                    latDeg, lonDeg, exportElevM,
-                                                    t, winBuf);
-                                        } else {
-                                            rawT.valid = true;
-                                            rawT.mean = 0.0;
-                                            rawT.stdDev = std::sqrt(std::max(
-                                                tempVp.sill + tempVp.nugget,
-                                                1e-4));
-                                        }
+                                auto queryWindow =
+                                    [&](const std::vector<KrigingSample> &samps,
+                                        const LocalKriging &mdl,
+                                        const VariogramParams &vpVar,
+                                        int64_t winSec, bool hasSens,
+                                        double defaultMean) -> KrigingResult {
+                                    KrigingResult res{};
+                                    if (!hasSens) {
+                                        res.valid = true;
+                                        res.mean = defaultMean;
+                                        return res;
                                     }
-                                    ur.tempC = rawT.mean + baseT;
-                                    ur.tempStdC =
+                                    auto itLo = std::lower_bound(
+                                        samps.begin(), samps.end(), t - winSec,
+                                        [](const KrigingSample &s, int64_t v) {
+                                            return s.timestampSec < v;
+                                        });
+                                    auto itHi = std::upper_bound(
+                                        itLo, samps.end(), t + winSec,
+                                        [](int64_t v, const KrigingSample &s) {
+                                            return v < s.timestampSec;
+                                        });
+                                    winBuf.assign(itLo, itHi);
+                                    if (!winBuf.empty()) {
+                                        res = mdl.querySpatioTemporal(
+                                            latDeg, lonDeg, exportElevM, t,
+                                            winBuf);
+                                    } else {
+                                        res.valid = true;
+                                        res.mean = defaultMean;
+                                        res.stdDev = std::sqrt(std::max(
+                                            vpVar.sill + vpVar.nugget, 1e-4));
+                                    }
+                                    return res;
+                                };
+
+                                double curTempC = baseT;
+                                double curTempStdC = 0.0;
+                                if (incTemp || incHumidity || incPressure) {
+                                    const KrigingResult rawT = queryWindow(
+                                        tempSamples, tempModel, tempVp,
+                                        tempWinSec, hasTempSensors, 0.0);
+                                    curTempC = rawT.mean + baseT;
+                                    curTempStdC =
                                         hasTempSensors ? rawT.stdDev : 0.0;
-                                    ur.tempCi95Low =
-                                        ur.tempC - 1.96 * ur.tempStdC;
-                                    ur.tempCi95High =
-                                        ur.tempC + 1.96 * ur.tempStdC;
-                                    ur.tempNStations =
-                                        hasTempSensors ? rawT.stationsUsed : 0;
-                                    ur.tempNearestKm =
-                                        hasTempSensors ? rawT.nearestKm : -1.0;
+                                    if (incTemp) {
+                                        ur.tempBaselineC = baseT;
+                                        ur.tempC = curTempC;
+                                        ur.tempStdC = curTempStdC;
+                                        ur.tempCi95Low =
+                                            ur.tempC - 1.96 * ur.tempStdC;
+                                        ur.tempCi95High =
+                                            ur.tempC + 1.96 * ur.tempStdC;
+                                        ur.tempNStations = hasTempSensors
+                                                               ? rawT.stationsUsed
+                                                               : 0;
+                                        ur.tempNearestKm = hasTempSensors
+                                                               ? rawT.nearestKm
+                                                               : -1.0;
+                                    }
+                                }
+
+                                if (incWind) {
+                                    const double base10m =
+                                        windBaseline
+                                            ? windBaseline->sample10mAtTimestamp(
+                                                  latDeg, lonDeg, t, exportElevM)
+                                            : WindBaseline::fallbackWind10m(
+                                                  exportElevM);
+                                    const KrigingResult rawW = queryWindow(
+                                        windSamples, windModel, windVp,
+                                        static_cast<int64_t>(std::max(
+                                            2.5 * windVp.timeRangeHours * 3600.0,
+                                            6.0 * 3600.0)),
+                                        hasWindSensors, 0.0);
+                                    const WindReconstruction wRec =
+                                        WindBaseline::fromLogRatio(
+                                            rawW.mean, rawW.stdDev, base10m,
+                                            base10m, false);
+                                    ur.windBaselineMs = base10m;
+                                    ur.windMs = wRec.mean;
+                                    ur.windStdMs =
+                                        hasWindSensors ? wRec.stdDev : 0.0;
+                                    ur.windCi95Low =
+                                        hasWindSensors ? wRec.ci95Low : wRec.mean;
+                                    ur.windCi95High = hasWindSensors
+                                                          ? wRec.ci95High
+                                                          : wRec.mean;
+                                    ur.windNStations =
+                                        hasWindSensors ? rawW.stationsUsed : 0;
+                                    ur.windNearestKm =
+                                        hasWindSensors ? rawW.nearestKm : -1.0;
+                                }
+
+                                if (incPressure) {
+                                    const KrigingResult rawP = queryWindow(
+                                        pressSamples, pressModel, pressVp,
+                                        static_cast<int64_t>(std::max(
+                                            2.5 * pressVp.timeRangeHours *
+                                                3600.0,
+                                            12.0 * 3600.0)),
+                                        hasPressSensors, 0.0);
+                                    const PressureReconstruction pRec =
+                                        PressureBaseline::reconstruct(
+                                            rawP.mean, rawP.stdDev, latDeg,
+                                            lonDeg, exportElevM, t, curTempC,
+                                            50.0);
+                                    ur.pressureBaselineHpa =
+                                        PressureBaseline::baselineMslpHpa(
+                                            latDeg, lonDeg, t);
+                                    ur.pressureMslpHpa = pRec.mslpHpa;
+                                    ur.pressureStationHpa = pRec.stationHpa;
+                                    ur.pressureStdHpa =
+                                        hasPressSensors ? pRec.mslpStdHpa : 0.0;
+                                    ur.pressureCi95Low = hasPressSensors
+                                                             ? pRec.mslpCi95Low
+                                                             : pRec.mslpHpa;
+                                    ur.pressureCi95High = hasPressSensors
+                                                              ? pRec.mslpCi95High
+                                                              : pRec.mslpHpa;
+                                    ur.pressureNStations =
+                                        hasPressSensors ? rawP.stationsUsed : 0;
+                                    ur.pressureNearestKm =
+                                        hasPressSensors ? rawP.nearestKm : -1.0;
+                                }
+
+                                if (incHumidity) {
+                                    const double baseRh =
+                                        humidityBaseline
+                                            ? humidityBaseline->sampleRhPct(
+                                                  latDeg, lonDeg,
+                                                  ChelsaBaseline::
+                                                      dayOfYearFromTimestamp(t))
+                                            : HumidityBaseline::fallbackRhPct(
+                                                  latDeg);
+                                    const double baseTd =
+                                        humidityBaseline
+                                            ? humidityBaseline
+                                                  ->sampleDewPointCAtTimestamp(
+                                                      latDeg, lonDeg, t,
+                                                      exportElevM)
+                                            : HumidityBaseline::fallbackDewPointC(
+                                                  latDeg, exportElevM);
+                                    const KrigingResult rawH = queryWindow(
+                                        humSamples, humModel, humVp,
+                                        static_cast<int64_t>(std::max(
+                                            2.5 * humVp.timeRangeHours * 3600.0,
+                                            8.0 * 3600.0)),
+                                        hasHumSensors, 0.0);
+                                    const HumidityReconstruction hRec =
+                                        HumidityBaseline::reconstruct(
+                                            curTempC, curTempStdC,
+                                            baseTd + rawH.mean, rawH.stdDev);
+                                    ur.humidityBaselineRh = baseRh;
+                                    ur.rhPct = hRec.rhPct;
+                                    ur.rhStdPct =
+                                        hasHumSensors ? hRec.rhStdPct : 0.0;
+                                    ur.rhCi95Low = hasHumSensors
+                                                       ? hRec.ci95RhLow
+                                                       : hRec.rhPct;
+                                    ur.rhCi95High = hasHumSensors
+                                                        ? hRec.ci95RhHigh
+                                                        : hRec.rhPct;
+                                    ur.dewPointC = hRec.dewPointC;
+                                    ur.vpdHpa = hRec.vpdHpa;
+                                    ur.humidityNStations =
+                                        hasHumSensors ? rawH.stationsUsed : 0;
+                                    ur.humidityNearestKm =
+                                        hasHumSensors ? rawH.nearestKm : -1.0;
+                                }
+
+                                if (incPrecip) {
+                                    const double clim =
+                                        precipBaseline
+                                            ? precipBaseline
+                                                  ->sampleClimatologyAtTimestamp(
+                                                      latDeg, lonDeg, t)
+                                            : PrecipBaseline::
+                                                  fallbackClimatologyMmH(
+                                                      latDeg);
+                                    const double pClim =
+                                        PrecipBaseline::climatologicalPop(clim);
+                                    const double wetBase =
+                                        PrecipBaseline::climatologicalWetRateMmH(
+                                            clim);
+                                    const KrigingResult rawOcc = queryWindow(
+                                        precipSamples, precipOccModel, precipVp,
+                                        6 * 3600,
+                                        hasPrecipSensors &&
+                                            precipOccModel.isBuilt(),
+                                        0.0);
+                                    const KrigingResult rawR = queryWindow(
+                                        precipSamples, precipRateModel,
+                                        precipVp, 4 * 3600, hasPrecipSensors,
+                                        0.0);
+                                    const PrecipReconstruction rRec =
+                                        PrecipBaseline::reconstructHurdle(
+                                            rawOcc.mean, rawOcc.stdDev, pClim,
+                                            rawR.mean, rawR.stdDev, wetBase);
+                                    ur.precipBaselineMmH = clim;
+                                    ur.precipMmH = rRec.expectedMmH;
+                                    ur.precipStdMmH =
+                                        hasPrecipSensors ? rRec.stdDevMmH : 0.0;
+                                    ur.precipCi95Low = rRec.ci95LowMmH;
+                                    ur.precipCi95High = rRec.ci95HighMmH;
+                                    ur.precipPop = rRec.pop;
+                                    ur.precipNStations =
+                                        hasPrecipSensors ? rawR.stationsUsed : 0;
+                                    ur.precipNearestKm =
+                                        hasPrecipSensors ? rawR.nearestKm : -1.0;
+                                }
+
+                                if (incClouds) {
+                                    const CloudSample cs = sampleCloudAt(t);
+                                    if (cs.valid) {
+                                        ur.cloudTotalPct = cs.total * 100.0;
+                                        ur.cloudLowPct = cs.low * 100.0;
+                                        ur.cloudMidPct = cs.mid * 100.0;
+                                        ur.cloudHighPct = cs.high * 100.0;
+                                    }
                                 }
 
                                 uRows.push_back(ur);
@@ -4845,17 +5287,86 @@ int main(int argc, char *argv[]) {
                                 return;
                             }
 
-                            char fname[256];
-                            std::snprintf(fname, sizeof(fname),
-                                          "site_%.3f_%.3f_%s_%s.csv", latDeg,
+                            char baseStem[256];
+                            std::snprintf(baseStem, sizeof(baseStem),
+                                          "site_%.3f_%.3f_%s_%s", latDeg,
                                           lonDeg, startStr.c_str(),
                                           endStr.c_str());
-                            const std::filesystem::path outPath =
-                                std::filesystem::path(exportDirStr) / fname;
+                            const std::filesystem::path csvOutPath =
+                                std::filesystem::path(exportDirStr) /
+                                (std::string(baseStem) + ".csv");
+                            const std::filesystem::path xlsxOutPath =
+                                std::filesystem::path(exportDirStr) /
+                                (std::string(baseStem) + ".xlsx");
+                            const std::filesystem::path pdfOutPath =
+                                std::filesystem::path(exportDirStr) /
+                                (std::string(baseStem) + "_report.pdf");
+
+                            UnifiedExportExtra extra{};
+                            extra.includeWind = incWind;
+                            extra.includePressure = incPressure;
+                            extra.includeHumidity = incHumidity;
+                            extra.includePrecip = incPrecip;
+                            extra.includeClouds = incClouds;
+                            extra.timezone = tzStr;
+                            extra.stepSec = static_cast<int>(stepSec);
+                            extra.startDate = startStr;
+                            extra.endDate = endStr;
+                            {
+                                const std::time_t nowT = std::time(nullptr);
+                                std::tm tmG{};
+                                gmtime_r(&nowT, &tmG);
+                                char tbuf[32];
+                                std::snprintf(tbuf, sizeof(tbuf),
+                                              "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                                              tmG.tm_year + 1900,
+                                              tmG.tm_mon + 1, tmG.tm_mday,
+                                              tmG.tm_hour, tmG.tm_min,
+                                              tmG.tm_sec);
+                                extra.generatedUtc = tbuf;
+                            }
+                            if (hasWindSensors) {
+                                extra.windKernel = kernelName(windVp.kernel);
+                                extra.windRangeKm = windVp.rangeKm;
+                                extra.windTimeRangeHours =
+                                    windVp.timeRangeHours;
+                                extra.windNugget = windVp.nugget;
+                                extra.windSill = windVp.sill;
+                            }
+                            if (hasPressSensors) {
+                                extra.pressureKernel =
+                                    kernelName(pressVp.kernel);
+                                extra.pressureRangeKm = pressVp.rangeKm;
+                                extra.pressureTimeRangeHours =
+                                    pressVp.timeRangeHours;
+                                extra.pressureNugget = pressVp.nugget;
+                                extra.pressureSill = pressVp.sill;
+                            }
+                            if (hasHumSensors) {
+                                extra.humidityKernel = kernelName(humVp.kernel);
+                                extra.humidityRangeKm = humVp.rangeKm;
+                                extra.humidityTimeRangeHours =
+                                    humVp.timeRangeHours;
+                                extra.humidityNugget = humVp.nugget;
+                                extra.humiditySill = humVp.sill;
+                            }
+                            if (hasPrecipSensors) {
+                                extra.precipKernel =
+                                    kernelName(precipVp.kernel);
+                                extra.precipRangeKm = precipVp.rangeKm;
+                                extra.precipTimeRangeHours =
+                                    precipVp.timeRangeHours;
+                                extra.precipNugget = precipVp.nugget;
+                                extra.precipSill = precipVp.sill;
+                            }
+
                             const bool wrote = exportUnifiedSiteCsv(
-                                outPath.string(), latDeg, lonDeg, exportElevM,
-                                exportHp.svf, horizonDeg36, incSolar, incTemp,
-                                hasSolarSensors || hasTempSensors,
+                                csvOutPath.string(), latDeg, lonDeg,
+                                exportElevM, exportHp.svf, horizonDeg36,
+                                incSolar, incTemp,
+                                hasSolarSensors || hasTempSensors ||
+                                    hasWindSensors || hasPressSensors ||
+                                    hasHumSensors || hasPrecipSensors,
                                 hasSolarSensors ? kernelName(solarVp.kernel)
                                                 : "baseline_only",
                                 hasSolarSensors ? solarVp.rangeKm : 0.0,
@@ -4868,28 +5379,85 @@ int main(int argc, char *argv[]) {
                                 hasTempSensors ? tempVp.timeRangeHours : 0.0,
                                 hasTempSensors ? tempVp.nugget : 0.0,
                                 hasTempSensors ? tempVp.sill : 0.0, uRows,
-                                usedCloudBaseline ? "cloud_nwp" : "clear_sky");
+                                usedCloudBaseline ? "cloud_nwp" : "clear_sky",
+                                &extra);
+
+                            bool pyOk = true;
+                            std::string pyErr;
+                            if (wrote && (wantXlsx || wantPdf)) {
+                                {
+                                    std::lock_guard<std::mutex> lock(
+                                        exportSync.mutex);
+                                    exportSync.status =
+                                        "Generating Excel / PDF report...";
+                                }
+                                exportSync.progress.store(
+                                    0.92f, std::memory_order_release);
+                                const std::string pyBin =
+                                    std::filesystem::exists(
+                                        ".venv/bin/python3")
+                                        ? ".venv/bin/python3"
+                                        : "python3";
+                                std::vector<std::string> pyArgs{
+                                    pyBin,
+                                    resolveResourcePath(
+                                        "scripts/build_export_report.py"),
+                                    csvOutPath.string(), "--tz", tzStr};
+                                if (wantXlsx) {
+                                    pyArgs.push_back("--xlsx");
+                                    pyArgs.push_back(xlsxOutPath.string());
+                                }
+                                if (wantPdf) {
+                                    pyArgs.push_back("--pdf");
+                                    pyArgs.push_back(pdfOutPath.string());
+                                }
+                                const auto pyRes = earth::runProcess(
+                                    pyArgs, &exportSync.cancelRequested, 300);
+                                if (!pyRes.launched || pyRes.exitCode != 0) {
+                                    pyOk = false;
+                                    pyErr = pyRes.output;
+                                }
+                                if (!wantCsv) {
+                                    std::error_code rmEc;
+                                    std::filesystem::remove(csvOutPath, rmEc);
+                                }
+                            }
 
                             std::lock_guard<std::mutex> lock(exportSync.mutex);
-                            if (wrote) {
+                            if (wrote && pyOk) {
                                 exportSync.progress.store(
                                     1.0f, std::memory_order_release);
+                                std::string primaryOut =
+                                    wantPdf
+                                        ? pdfOutPath.string()
+                                        : (wantXlsx ? xlsxOutPath.string()
+                                                    : csvOutPath.string());
+                                exportSync.lastOutputPath = primaryOut;
                                 exportSync.status =
                                     "Exported " + std::to_string(uRows.size()) +
-                                    " rows -> " + outPath.string();
+                                    " rows -> " + primaryOut;
                                 exportSync.previewValues.clear();
                                 exportSync.previewValues.reserve(uRows.size());
                                 for (const auto &r : uRows) {
                                     exportSync.previewValues.push_back(
                                         static_cast<float>(
                                             incSolar ? r.solarPoaWm2
-                                                     : r.tempC));
+                                                     : (incTemp ? r.tempC
+                                                                : r.windMs)));
                                 }
                                 exportSync.previewLabel =
-                                    incSolar ? "Solar POA (W/m2)" : "Temp (C)";
-                            } else {
+                                    incSolar ? "Solar POA (W/m2)"
+                                             : (incTemp ? "Temp (C)"
+                                                        : "Wind (m/s)");
+                            } else if (!wrote) {
                                 exportSync.status =
-                                    "Failed to write " + outPath.string();
+                                    "Failed to write " + csvOutPath.string();
+                            } else {
+                                exportSync.lastOutputPath =
+                                    wantCsv ? csvOutPath.string() : "";
+                                exportSync.status =
+                                    "CSV written, but report failed: " +
+                                    pyErr.substr(0, 180);
                             }
                             exportSync.finished = true;
                             exportSync.active.store(false,

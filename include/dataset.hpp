@@ -136,6 +136,80 @@ struct UnifiedExportRow {
     double tempBaselineC{0.0};
     int tempNStations{0};
     double tempNearestKm{-1.0};
+    // Wind
+    double windMs{0.0};
+    double windStdMs{0.0};
+    double windCi95Low{0.0};
+    double windCi95High{0.0};
+    double windBaselineMs{0.0};
+    int windNStations{0};
+    double windNearestKm{-1.0};
+    // Pressure
+    double pressureMslpHpa{1013.25};
+    double pressureStationHpa{1013.25};
+    double pressureStdHpa{0.0};
+    double pressureCi95Low{1013.25};
+    double pressureCi95High{1013.25};
+    double pressureBaselineHpa{1013.25};
+    int pressureNStations{0};
+    double pressureNearestKm{-1.0};
+    // Humidity
+    double rhPct{50.0};
+    double rhStdPct{0.0};
+    double rhCi95Low{0.0};
+    double rhCi95High{100.0};
+    double dewPointC{0.0};
+    double vpdHpa{0.0};
+    double humidityBaselineRh{50.0};
+    int humidityNStations{0};
+    double humidityNearestKm{-1.0};
+    // Precipitation
+    double precipMmH{0.0};
+    double precipStdMmH{0.0};
+    double precipCi95Low{0.0};
+    double precipCi95High{0.0};
+    double precipPop{0.0};
+    double precipBaselineMmH{0.0};
+    int precipNStations{0};
+    double precipNearestKm{-1.0};
+    // Clouds
+    double cloudTotalPct{0.0};
+    double cloudLowPct{0.0};
+    double cloudMidPct{0.0};
+    double cloudHighPct{0.0};
+};
+
+struct UnifiedExportExtra {
+    bool includeWind{false};
+    bool includePressure{false};
+    bool includeHumidity{false};
+    bool includePrecip{false};
+    bool includeClouds{false};
+    std::string timezone{"UTC"};
+    int stepSec{3600};
+    std::string startDate;
+    std::string endDate;
+    std::string generatedUtc;
+    std::string windKernel{"Matern32"};
+    double windRangeKm{100.0};
+    double windTimeRangeHours{4.0};
+    double windNugget{0.08};
+    double windSill{0.5};
+    std::string pressureKernel{"Matern32"};
+    double pressureRangeKm{650.0};
+    double pressureTimeRangeHours{12.0};
+    double pressureNugget{0.25};
+    double pressureSill{80.0};
+    std::string humidityKernel{"Matern32"};
+    double humidityRangeKm{180.0};
+    double humidityTimeRangeHours{8.0};
+    double humidityNugget{0.6};
+    double humiditySill{12.0};
+    std::string precipKernel{"Exponential"};
+    double precipRangeKm{35.0};
+    double precipTimeRangeHours{1.0};
+    double precipNugget{0.15};
+    double precipSill{1.0};
 };
 
 bool exportUnifiedSiteCsv(
@@ -159,7 +233,8 @@ bool exportUnifiedSiteCsv(
     double tempNugget,
     double tempSill,
     const std::vector<UnifiedExportRow> &rows,
-    const std::string &solarBaselineName = "cloud_nwp");
+    const std::string &solarBaselineName = "cloud_nwp",
+    const UnifiedExportExtra *extra = nullptr);
 
 // Live global METAR surface air temperature dataset (Aviation Weather Center)
 // with historical station time-series via Iowa Environmental Mesonet (IEM).

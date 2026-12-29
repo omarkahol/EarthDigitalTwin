@@ -428,6 +428,52 @@ void testSpatioTemporalKrigingDiversityAndUnifiedExport() {
     std::cout << "[PASS] Spatio-temporal Kriging diversity & unified baseline CSV\n";
 }
 
+void testMultiVariableUnifiedCsvExport() {
+    UnifiedExportRow ur{};
+    ur.timestampSec = 1766966400;
+    ur.solarPoaWm2 = 420.0;
+    ur.tempC = 14.5;
+    ur.windMs = 5.2;
+    ur.pressureMslpHpa = 1016.2;
+    ur.pressureStationHpa = 998.1;
+    ur.rhPct = 68.0;
+    ur.dewPointC = 8.6;
+    ur.vpdHpa = 5.3;
+    ur.precipMmH = 0.4;
+    ur.precipPop = 0.65;
+    ur.cloudTotalPct = 42.0;
+
+    UnifiedExportExtra extra{};
+    extra.includeWind = true;
+    extra.includePressure = true;
+    extra.includeHumidity = true;
+    extra.includePrecip = true;
+    extra.includeClouds = true;
+    extra.timezone = "Europe/Rome";
+    extra.stepSec = 3600;
+    extra.startDate = "2026-12-28";
+    extra.endDate = "2026-12-29";
+    extra.generatedUtc = "2026-12-29T23:00:00Z";
+
+    const std::string tmpPath = "/tmp/test_multivar_unified.csv";
+    CHECK(exportUnifiedSiteCsv(tmpPath, 46.04, 12.53, 150.0, 0.98, {}, true,
+                               true, true, "Matern32", 45.0, 6.0, 0.01, 0.08,
+                               "Matern32", 60.0, 8.0, 0.2, 2.0, {ur},
+                               "cloud_nwp", &extra));
+    std::ifstream in(tmpPath);
+    std::string content((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+    CHECK(content.find("timezone=Europe/Rome") != std::string::npos);
+    CHECK(content.find("wind_ms") != std::string::npos);
+    CHECK(content.find("pressure_mslp_hpa") != std::string::npos);
+    CHECK(content.find("rh_pct") != std::string::npos);
+    CHECK(content.find("precip_mmh") != std::string::npos);
+    CHECK(content.find("cloud_total_pct") != std::string::npos);
+    std::remove(tmpPath.c_str());
+
+    std::cout << "[PASS] Multi-variable unified CSV export (all 7 variables + metadata)\n";
+}
+
 } // namespace
 
 int main() {
@@ -438,5 +484,6 @@ int main() {
     testSolarBaselinePhysics();
     testSolarPerezAsymmetricCiAndCsvExport();
     testSpatioTemporalKrigingDiversityAndUnifiedExport();
+    testMultiVariableUnifiedCsvExport();
     return 0;
 }
