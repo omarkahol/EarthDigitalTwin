@@ -221,12 +221,12 @@ void SphericalGP::evaluateEquirectangularGrid(int width, int height,
         return;
     }
 
-    // Precompute trig tables for rows (lat: +90 -> -90) and cols (lon: -180 -> +180)
+    // Precompute trig tables for pixel-center rows (lat: +90 -> -90) and cols (lon: -180 -> +180)
     std::vector<double> cosLat(h), sinLat(h);
     for (size_t r = 0; r < h; ++r) {
         const double latDeg =
-            (h > 1) ? (90.0 - 180.0 * static_cast<double>(r) /
-                                  static_cast<double>(h - 1))
+            (h > 0) ? (90.0 - 180.0 * (static_cast<double>(r) + 0.5) /
+                                  static_cast<double>(h))
                     : 0.0;
         const double latRad = latDeg * kDegToRad;
         cosLat[r] = std::cos(latRad);
@@ -236,8 +236,8 @@ void SphericalGP::evaluateEquirectangularGrid(int width, int height,
     std::vector<double> cosLon(w), sinLon(w);
     for (size_t c = 0; c < w; ++c) {
         const double lonDeg =
-            (w > 1) ? (-180.0 + 360.0 * static_cast<double>(c) /
-                                    static_cast<double>(w - 1))
+            (w > 0) ? (-180.0 + 360.0 * (static_cast<double>(c) + 0.5) /
+                                    static_cast<double>(w))
                     : 0.0;
         const double lonRad = lonDeg * kDegToRad;
         cosLon[c] = std::cos(lonRad);

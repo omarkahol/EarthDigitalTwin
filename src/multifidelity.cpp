@@ -268,9 +268,9 @@ double MultiFidelityEstimator::fitEmpiricalRho(
                                l1Weights.size()});
     if (n < 8) return 0.0;
 
-    // Regularized ridge regression toward rho_prior = 1.0
-    double num = 4.0 * 1.0;
-    double den = 4.0;
+    // Scale-invariant ridge regression toward rho_prior = 1.0
+    double sumXY = 0.0;
+    double sumXX = 0.0;
     size_t validCount = 0;
     for (size_t i = 0; i < n; ++i) {
         const double w = std::clamp(l1Weights[i], 0.0, 1.0);
@@ -278,12 +278,13 @@ double MultiFidelityEstimator::fitEmpiricalRho(
         const double x = w * l1Anomalies[i];
         const double y = l2Anomalies[i];
         if (!std::isfinite(x) || !std::isfinite(y)) continue;
-        num += x * y;
-        den += x * x;
+        sumXY += x * y;
+        sumXX += x * x;
         ++validCount;
     }
-    if (validCount < 8 || den <= 1e-9) return 0.0;
-    return std::clamp(num / den, 0.5, 1.1);
+    if (validCount < 8 || sumXX <= 1e-12) return 0.0;
+    const double lambda = 4.0 * (sumXX / static_cast<double>(validCount));
+    return std::clamp((lambda * 1.0 + sumXY) / (lambda + sumXX), 0.0, 1.1);
 }
 
 KrigingResult MultiFidelityEstimator::combine(
@@ -296,13 +297,24 @@ KrigingResult MultiFidelityEstimator::combine(
     const double delta1 =
         (w > 0.0) ? (l1Transformed.value - baseL0) : 0.0;
     const double m1 = baseL0 + rho * w * delta1;
-    // Condition L1 prior uncertainty on nearby L2 observations so variance
-    // collapses toward l2Residual.stdDev at/near stations instead of retaining
-    // the full unconditioned L1 variance floor.
-    const double condFactor =
-        (l2Residual.valid && l2Residual.stationsUsed > 0)
-            ? (1.0 - std::exp(-std::max(0.0, l2Residual.nearestKm) / 100.0))
-            : 1.0;
+    // Condition L1 prior uncertainty on L2 residual contraction:
+    // at/near stations l2Residual.stdDev -> 0 so condFactor -> 0;
+    // far from stations it approaches 1.0 without a hardcoded distance scale.
+    double condFactor = 1.0;
+    if (l2Residual.valid && l2Residual.stationsUsed > 0) {
+        if (l2Residual.nearestKm <= 0.0) {
+            condFactor = 0.0;
+        } else {
+            const double s2 = std::max(0.0, l2Residual.stdDev);
+            const double s1 = std::max(0.0, l1Transformed.stdDev);
+            const double denom = std::sqrt(s2 * s2 + s1 * s1);
+            const double varRatio =
+                (denom > 1e-9) ? std::clamp(s2 / denom, 0.0, 1.0) : 0.0;
+            const double distFactor =
+                1.0 - std::exp(-std::max(0.0, l2Residual.nearestKm) / 100.0);
+            condFactor = std::max(varRatio, distFactor);
+        }
+    }
     const double sigma1Cond = rho * w * condFactor * l1Transformed.stdDev;
     const double var1 = sigma1Cond * sigma1Cond;
     const double var2 = l2Residual.stdDev * l2Residual.stdDev;

@@ -835,7 +835,33 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
     constexpr double b1 = 0.9, b2 = 0.999, eps = 1e-8;
 
     std::vector<double> K(n * n), L, Kinv(n * n), dRdl(n * n), Rmat(n * n);
-    std::vector<double> alpha(n), col(n), yCol(n), xCol(n);
+    std::vector<double> alpha(n), col(n), yCol(n), xCol(n), dkAlpha(n);
+
+    auto evalKernelAndLogDeriv = [&](double u, double &r, double &dr) {
+        if (params_.kernel == KernelType::Matern32) {
+            const double x = kSqrt3 * u;
+            const double ex = std::exp(-x);
+            r = (1.0 + x) * ex;
+            dr = x * x * ex;
+        } else if (params_.kernel == KernelType::Exponential) {
+            const double ex = std::exp(-u);
+            r = ex;
+            dr = u * ex;
+        } else if (params_.kernel == KernelType::Spherical) {
+            if (u >= 1.0) {
+                r = 0.0;
+                dr = 0.0;
+            } else {
+                r = 1.0 - 1.5 * u + 0.5 * u * u * u;
+                dr = 1.5 * u * (1.0 - u * u);
+            }
+        } else {
+            r = kriging_math::evaluateKernel(params_.kernel, u);
+            const double rPlus =
+                kriging_math::evaluateKernel(params_.kernel, u * 0.99);
+            dr = (rPlus - r) / 0.01;
+        }
+    };
 
     for (int iter = 1; iter <= 30; ++iter) {
         const double rangeKm = std::exp(th0);
@@ -846,22 +872,11 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
             const double extraVar = std::max(0.0, samples_[subIdx[i]].noiseVar);
             Rmat[i * n + i] = 1.0;
             dRdl[i * n + i] = 0.0;
-            K[i * n + i] = sill + std::max(nugget, extraVar);
+            K[i * n + i] = sill + nugget + extraVar;
             for (size_t j = i + 1; j < n; ++j) {
                 const double u = D[i * n + j] / rangeKm;
                 double r = 0.0, dr = 0.0;
-                if (params_.kernel == KernelType::Matern32) {
-                    const double x = kSqrt3 * u;
-                    const double ex = std::exp(-x);
-                    r = (1.0 + x) * ex;
-                    // dR / d(log range) = x^2 * exp(-x)
-                    dr = x * x * ex;
-                } else {
-                    r = kriging_math::evaluateKernel(params_.kernel, u);
-                    const double rPlus = kriging_math::evaluateKernel(
-                        params_.kernel, u * 0.99);
-                    dr = (rPlus - r) / 0.01;
-                }
+                evalKernelAndLogDeriv(u, r, dr);
                 Rmat[i * n + j] = r;
                 Rmat[j * n + i] = r;
                 dRdl[i * n + j] = dr;
@@ -872,7 +887,11 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
         }
 
         if (!choleskyDecompose(K, n, L)) {
-            break;
+            const double jit = 1e-6 * (sill + nugget + 1e-6);
+            for (size_t i = 0; i < n; ++i) K[i * n + i] += jit;
+            if (!choleskyDecompose(K, n, L)) {
+                break;
+            }
         }
 
         // alpha = K^{-1} y
@@ -908,10 +927,17 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
             bestNugget = nugget;
         }
 
-        // Rasmussen & Williams Eq. 5.14 analytical gradients:
-        // dL_LOO / dtheta = sum_i (alpha_i [Z alpha]_i - 0.5*(1 + alpha_i^2 / Kinv_ii) [Z Kinv]_ii) / Kinv_ii
-        // where Z = K^{-1} dK/dtheta.
-        auto looGrad = [&](const auto &dKij) -> double {
+        // Rasmussen & Williams Eq. 5.14 analytical gradients with hoisted dK*alpha:
+        auto looGradMatrix = [&](const std::vector<double> &mat,
+                                 double scale) -> double {
+            for (size_t p = 0; p < n; ++p) {
+                double s = 0.0;
+                const double *row = &mat[p * n];
+                for (size_t q = 0; q < n; ++q) {
+                    s += row[q] * alpha[q];
+                }
+                dkAlpha[p] = scale * s;
+            }
             double g = 0.0;
             for (size_t i = 0; i < n; ++i) {
                 const double kii = std::max(1e-12, Kinv[i * n + i]);
@@ -919,15 +945,31 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
                 double zKinvII = 0.0;
                 for (size_t p = 0; p < n; ++p) {
                     const double kip = Kinv[i * n + p];
-                    double dkAlphaP = 0.0;
+                    zAlphaI += kip * dkAlpha[p];
                     double dkKinvPI = 0.0;
+                    const double *row = &mat[p * n];
                     for (size_t q = 0; q < n; ++q) {
-                        const double dkpq = dKij(p, q);
-                        dkAlphaP += dkpq * alpha[q];
-                        dkKinvPI += dkpq * Kinv[q * n + i];
+                        dkKinvPI += row[q] * Kinv[q * n + i];
                     }
-                    zAlphaI += kip * dkAlphaP;
-                    zKinvII += kip * dkKinvPI;
+                    zKinvII += kip * (scale * dkKinvPI);
+                }
+                g += (alpha[i] * zAlphaI -
+                      0.5 * (1.0 + (alpha[i] * alpha[i]) / kii) * zKinvII) /
+                     kii;
+            }
+            return g;
+        };
+
+        auto looGradDiagNugget = [&]() -> double {
+            double g = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const double kii = std::max(1e-12, Kinv[i * n + i]);
+                double zAlphaI = 0.0;
+                double zKinvII = 0.0;
+                for (size_t p = 0; p < n; ++p) {
+                    const double kip = Kinv[i * n + p];
+                    zAlphaI += kip * (nugget * alpha[p]);
+                    zKinvII += kip * (nugget * Kinv[p * n + i]);
                 }
                 g += (alpha[i] * zAlphaI -
                       0.5 * (1.0 + (alpha[i] * alpha[i]) / kii) * zKinvII) /
@@ -937,18 +979,13 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
         };
 
         const double g0 =
-            looGrad([&](size_t p, size_t q) { return sill * dRdl[p * n + q]; }) -
+            looGradMatrix(dRdl, sill) -
             (th0 - mu0) / (priors.rangeLogStd * priors.rangeLogStd);
         const double g1 =
-            looGrad([&](size_t p, size_t q) { return sill * Rmat[p * n + q]; }) -
+            looGradMatrix(Rmat, sill) -
             (th1 - mu1) / (priors.sillLogStd * priors.sillLogStd);
         const double g2 =
-            looGrad([&](size_t p, size_t q) {
-                if (p != q) return 0.0;
-                const double extraVar =
-                    std::max(0.0, samples_[subIdx[p]].noiseVar);
-                return (nugget >= extraVar) ? nugget : 0.0;
-            }) -
+            looGradDiagNugget() -
             (th2 - mu2) / (priors.nuggetLogStd * priors.nuggetLogStd);
 
         m0 = b1 * m0 + (1.0 - b1) * g0;
@@ -1170,7 +1207,7 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
 
     std::vector<double> K(n * n), L, Kinv(n * n), Rmat(n * n), dRdl(n * n),
         dRdt(n * n);
-    std::vector<double> alpha(n), col(n), yCol(n), xCol(n);
+    std::vector<double> alpha(n), col(n), yCol(n), xCol(n), dkAlpha(n);
 
     auto evalKernelAndLogDeriv = [&](double u, double &r, double &dr) {
         if (params_.kernel == KernelType::Matern32) {
@@ -1178,6 +1215,18 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
             const double ex = std::exp(-x);
             r = (1.0 + x) * ex;
             dr = x * x * ex;
+        } else if (params_.kernel == KernelType::Exponential) {
+            const double ex = std::exp(-u);
+            r = ex;
+            dr = u * ex;
+        } else if (params_.kernel == KernelType::Spherical) {
+            if (u >= 1.0) {
+                r = 0.0;
+                dr = 0.0;
+            } else {
+                r = 1.0 - 1.5 * u + 0.5 * u * u * u;
+                dr = 1.5 * u * (1.0 - u * u);
+            }
         } else {
             r = kriging_math::evaluateKernel(params_.kernel, u);
             const double rPlus =
@@ -1198,7 +1247,7 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
             Rmat[i * n + i] = 1.0;
             dRdl[i * n + i] = 0.0;
             dRdt[i * n + i] = 0.0;
-            K[i * n + i] = sill + std::max(nugget, extraVar);
+            K[i * n + i] = sill + nugget + extraVar;
             for (size_t j = i + 1; j < n; ++j) {
                 double rs = 0.0, drs = 0.0;
                 double rt = 0.0, drt = 0.0;
@@ -1219,7 +1268,11 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
         }
 
         if (!choleskyDecompose(K, n, L)) {
-            break;
+            const double jit = 1e-6 * (sill + nugget + 1e-6);
+            for (size_t i = 0; i < n; ++i) K[i * n + i] += jit;
+            if (!choleskyDecompose(K, n, L)) {
+                break;
+            }
         }
 
         solveLower(L, n, y, yCol);
@@ -1254,7 +1307,16 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
             bestTimeRange = timeRangeHours;
         }
 
-        auto looGrad = [&](const auto &dKij) -> double {
+        auto looGradMatrix = [&](const std::vector<double> &mat,
+                                 double scale) -> double {
+            for (size_t p = 0; p < n; ++p) {
+                double s = 0.0;
+                const double *row = &mat[p * n];
+                for (size_t q = 0; q < n; ++q) {
+                    s += row[q] * alpha[q];
+                }
+                dkAlpha[p] = scale * s;
+            }
             double g = 0.0;
             for (size_t i = 0; i < n; ++i) {
                 const double kii = std::max(1e-12, Kinv[i * n + i]);
@@ -1262,15 +1324,31 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
                 double zKinvII = 0.0;
                 for (size_t p = 0; p < n; ++p) {
                     const double kip = Kinv[i * n + p];
-                    double dkAlphaP = 0.0;
+                    zAlphaI += kip * dkAlpha[p];
                     double dkKinvPI = 0.0;
+                    const double *row = &mat[p * n];
                     for (size_t q = 0; q < n; ++q) {
-                        const double dkpq = dKij(p, q);
-                        dkAlphaP += dkpq * alpha[q];
-                        dkKinvPI += dkpq * Kinv[q * n + i];
+                        dkKinvPI += row[q] * Kinv[q * n + i];
                     }
-                    zAlphaI += kip * dkAlphaP;
-                    zKinvII += kip * dkKinvPI;
+                    zKinvII += kip * (scale * dkKinvPI);
+                }
+                g += (alpha[i] * zAlphaI -
+                      0.5 * (1.0 + (alpha[i] * alpha[i]) / kii) * zKinvII) /
+                     kii;
+            }
+            return g;
+        };
+
+        auto looGradDiagNugget = [&]() -> double {
+            double g = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const double kii = std::max(1e-12, Kinv[i * n + i]);
+                double zAlphaI = 0.0;
+                double zKinvII = 0.0;
+                for (size_t p = 0; p < n; ++p) {
+                    const double kip = Kinv[i * n + p];
+                    zAlphaI += kip * (nugget * alpha[p]);
+                    zKinvII += kip * (nugget * Kinv[p * n + i]);
                 }
                 g += (alpha[i] * zAlphaI -
                       0.5 * (1.0 + (alpha[i] * alpha[i]) / kii) * zKinvII) /
@@ -1280,21 +1358,16 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
         };
 
         const double g0 =
-            looGrad([&](size_t p, size_t q) { return sill * dRdl[p * n + q]; }) -
+            looGradMatrix(dRdl, sill) -
             (th0 - mu0) / (priors.rangeLogStd * priors.rangeLogStd);
         const double g1 =
-            looGrad([&](size_t p, size_t q) { return sill * Rmat[p * n + q]; }) -
+            looGradMatrix(Rmat, sill) -
             (th1 - mu1) / (priors.sillLogStd * priors.sillLogStd);
         const double g2 =
-            looGrad([&](size_t p, size_t q) {
-                if (p != q) return 0.0;
-                const double extraVar =
-                    std::max(0.0, spaceTimeSamples[subIdx[p]].noiseVar);
-                return (nugget >= extraVar) ? nugget : 0.0;
-            }) -
+            looGradDiagNugget() -
             (th2 - mu2) / (priors.nuggetLogStd * priors.nuggetLogStd);
         const double g3 =
-            looGrad([&](size_t p, size_t q) { return sill * dRdt[p * n + q]; }) -
+            looGradMatrix(dRdt, sill) -
             (th3 - mu3) / (priors.timeRangeLogStd * priors.timeRangeLogStd);
 
         m0 = b1 * m0 + (1.0 - b1) * g0;
@@ -1367,7 +1440,7 @@ KrigingResult LocalKriging::solveLocalSystem(
     for (size_t i = 0; i < m; ++i) {
         const double extraVar =
             (i < sampleNoiseVar.size()) ? std::max(0.0, sampleNoiseVar[i]) : 0.0;
-        K[i * m + i] = sill + std::max(nugget, extraVar);
+        K[i * m + i] = sill + nugget + extraVar;
         for (size_t j = i + 1; j < m; ++j) {
             const double dKm = kriging_math::chordalDistanceKm(pts[i], pts[j]);
             double c =
@@ -1479,6 +1552,20 @@ KrigingResult LocalKriging::solveLocalSystem(
         }
         const double zBarK = (std::abs(denom) > 1e-12) ? (numer / denom) : 0.0;
 
+        // Restore Universal Kriging local intercept (decoupled since h _|_ 1 in K^{-1})
+        if (denom > 1e-12) {
+            double oneKinvR = 0.0;
+            double kStarKinvOne = 0.0;
+            for (size_t i = 0; i < m; ++i) {
+                oneKinvR += alpha[i];
+                kStarKinvOne += kStar[i] * kInvOne[i];
+            }
+            const double muLoc = oneKinvR / denom;
+            const double u = 1.0 - kStarKinvOne;
+            trendMeanAdj += muLoc * u;
+            trendVarAdj += (u * u) / denom;
+        }
+
         std::vector<double> h(m, 0.0);
         for (size_t i = 0; i < m; ++i) {
             h[i] = elevKm[i] - zBarK;
@@ -1506,8 +1593,8 @@ KrigingResult LocalKriging::solveLocalSystem(
 
         deltaBeta = hKinvR * postVarBeta;
         const double R = hStar - hKinvKStar;
-        trendMeanAdj = R * deltaBeta;
-        trendVarAdj = R * R * postVarBeta;
+        trendMeanAdj += R * deltaBeta;
+        trendVarAdj += R * R * postVarBeta;
     }
 
     const double baseMean =
@@ -1886,7 +1973,9 @@ size_t filterOutliersSpatialMAD(std::vector<KrigingSample> &samples,
             } else if (z > safeHuberZ) {
                 const double ratio = z / safeHuberZ;
                 adjustedNoiseVar[i] =
-                    std::max(samples[i].noiseVar, 0.25) * ratio * ratio;
+                    std::max(samples[i].noiseVar,
+                             0.25 * safeMinScale * safeMinScale) *
+                    ratio * ratio;
             }
         }
     };

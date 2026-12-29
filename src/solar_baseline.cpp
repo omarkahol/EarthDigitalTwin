@@ -181,12 +181,13 @@ ClearSkyHoriz evaluateIneichenPerezHoriz(double latDeg, double lonDeg,
     out.sinElev = std::sin(out.appElevRad);
     const double zenithDeg = 90.0 - appElevDeg;
 
-    // Kasten-Young (1989) relative air mass + exponential pressure scaling
+    // Kasten-Young (1989) relative air mass (Ineichen-Perez fh1/fh2 already
+    // encode altitude pressure scaling, so do not multiply amRel by exp(-h/8434.5)).
     const double h = std::max(0.0, elevM);
     const double amRel =
         1.0 / (out.sinElev +
                0.50572 * std::pow(std::max(0.1, 96.07995 - zenithDeg), -1.6364));
-    const double am = std::clamp(amRel * std::exp(-h / 8434.5), 0.1, 38.0);
+    const double am = std::clamp(amRel, 0.5, 38.0);
 
     const int doy = dayOfYearUtc(timestampSec);
     const double tl = estimateLinkeTurbidity(latDeg, elevM, doy, lonDeg);
@@ -287,18 +288,45 @@ ClearSkyResult transposeToTerrain(double directHoriz, double diffuseHoriz,
             (bin->f21 + bin->f22 * delta + bin->f23 * zenithRad) * horizFade;
         const double bTerm = std::max(0.0871557, cs.sinElev); // cos(85 deg)
 
+        // Exact Dozier & Frew (1990) tilted-plane sky view factor over horizon sectors
+        double svfTiltedSum = 0.0;
+        const double cosBeta = std::cos(hp.slopeRad);
+        const double sinBeta = std::sin(hp.slopeRad);
+        const double tanBeta = std::tan(hp.slopeRad);
+        const double halfPi = 0.5 * kPi;
+        for (int s = 0; s < HorizonProfile::kNumSectors; ++s) {
+            const double azRad =
+                (kTwoPi * static_cast<double>(s)) /
+                static_cast<double>(HorizonProfile::kNumSectors);
+            // In local ENU, unit horizontal ray at azimuth azRad is (sin(az), cos(az), 0).
+            const double sinBetaCosAlpha =
+                hp.normal.x * std::sin(azRad) + hp.normal.y * std::cos(azRad);
+            const double cosAlpha =
+                (sinBeta > 1e-6) ? (sinBetaCosAlpha / sinBeta) : 0.0;
+            const double selfHoriz = std::atan(-tanBeta * cosAlpha);
+            const double hEff = std::clamp(
+                std::max({0.0, hp.horizonElevRad[static_cast<size_t>(s)],
+                          selfHoriz}),
+                0.0, halfPi);
+            const double thetaH = halfPi - hEff;
+            const double sinT = std::sin(thetaH);
+            const double cosT = std::cos(thetaH);
+            svfTiltedSum +=
+                cosBeta * sinT * sinT +
+                sinBetaCosAlpha * (thetaH - sinT * cosT);
+        }
+        const double svfTilted = std::clamp(
+            svfTiltedSum / static_cast<double>(HorizonProfile::kNumSectors),
+            0.0, 1.0);
+
         const double circumsolar =
             diffuseHoriz * f1 * (cosInc / bTerm) * vis;
-        const double isotropic = diffuseHoriz * (1.0 - f1) * hp.svf * 0.5 *
-                                 (1.0 + std::cos(hp.slopeRad));
+        const double isotropic = diffuseHoriz * (1.0 - f1) * svfTilted;
         const double horizonBright =
             diffuseHoriz * f2 * std::sin(hp.slopeRad) * hp.svf;
         const double ghiHorizEff =
             directHoriz * beamVis + diffuseHoriz * hp.svf;
-        const double viewGround = std::clamp(
-            0.5 * (1.0 - std::cos(hp.slopeRad)) +
-                0.5 * (1.0 - hp.svf) * std::cos(hp.slopeRad),
-            0.0, 1.0);
+        const double viewGround = std::clamp(1.0 - svfTilted, 0.0, 1.0);
         const double albedoRefl = albedo * ghiHorizEff * viewGround;
         res.diffuse = circumsolar + isotropic + horizonBright + albedoRefl;
     }

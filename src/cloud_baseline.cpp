@@ -106,14 +106,6 @@ double wrapLon180(double lon) {
     return r - 180.0;
 }
 
-double catmullRom(double p0, double p1, double p2, double p3, double t) {
-    const double t2 = t * t;
-    const double t3 = t2 * t;
-    return 0.5 * ((2.0 * p1) + (-p0 + p2) * t +
-                  (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
-                  (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-}
-
 CloudSample sampleGridSmooth(const std::vector<float> &total,
                              const std::vector<float> &low,
                              const std::vector<float> &mid,
@@ -122,6 +114,15 @@ CloudSample sampleGridSmooth(const std::vector<float> &total,
                              double v, int64_t timestampSec, bool wrapX) {
     CloudSample out;
     if (numHours <= 0 || w < 2 || h < 2) return out;
+
+    // Expire stale cloud forecasts/archives (> 6h outside window)
+    const int64_t endHourUtc =
+        startHourUtc + static_cast<int64_t>(numHours - 1) * 3600;
+    constexpr int64_t kMaxStaleSec = 6 * 3600;
+    if (timestampSec < startHourUtc - kMaxStaleSec ||
+        timestampSec > endHourUtc + kMaxStaleSec) {
+        return out; // out.valid == false
+    }
 
     const double hourF =
         static_cast<double>(timestampSec - startHourUtc) / 3600.0;
@@ -149,28 +150,29 @@ CloudSample sampleGridSmooth(const std::vector<float> &total,
     };
     auto clampIdxY = [h](int y) -> int { return std::clamp(y, 0, h - 1); };
 
-    const int xs[4] = {wrapIdxX(ix - 1), wrapIdxX(ix), wrapIdxX(ix + 1),
-                       wrapIdxX(ix + 2)};
-    const int ys[4] = {clampIdxY(iy - 1), clampIdxY(iy), clampIdxY(iy + 1),
-                       clampIdxY(iy + 2)};
+    const int x0 = wrapIdxX(ix);
+    const int x1 = wrapIdxX(ix + 1);
+    const int y0 = clampIdxY(iy);
+    const int y1 = clampIdxY(iy + 1);
 
     const size_t stride = static_cast<size_t>(w * h);
-    auto bicubicAtHour = [&](const std::vector<float> &buf, int hr) -> double {
+    auto bilinearAtHour = [&](const std::vector<float> &buf, int hr) -> double {
         const size_t base = static_cast<size_t>(hr) * stride;
-        double rows[4];
-        for (int r = 0; r < 4; ++r) {
-            const size_t rowBase = base + static_cast<size_t>(ys[r] * w);
-            rows[r] = catmullRom(buf[rowBase + xs[0]], buf[rowBase + xs[1]],
-                                 buf[rowBase + xs[2]], buf[rowBase + xs[3]], tx);
-        }
-        return std::clamp(catmullRom(rows[0], rows[1], rows[2], rows[3], ty),
-                          0.0, 1.0);
+        const size_t row0 = base + static_cast<size_t>(y0 * w);
+        const size_t row1 = base + static_cast<size_t>(y1 * w);
+        const double v00 = buf[row0 + x0];
+        const double v10 = buf[row0 + x1];
+        const double v01 = buf[row1 + x0];
+        const double v11 = buf[row1 + x1];
+        const double top = v00 + tx * (v10 - v00);
+        const double bot = v01 + tx * (v11 - v01);
+        return std::clamp(top + ty * (bot - top), 0.0, 1.0);
     };
 
     auto sampleChan = [&](const std::vector<float> &buf) -> double {
-        const double v0 = bicubicAtHour(buf, h0);
+        const double v0 = bilinearAtHour(buf, h0);
         if (h1 == h0) return v0;
-        const double v1 = bicubicAtHour(buf, h1);
+        const double v1 = bilinearAtHour(buf, h1);
         return std::clamp(v0 + th * (v1 - v0), 0.0, 1.0);
     };
 

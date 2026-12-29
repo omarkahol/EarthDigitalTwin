@@ -43,7 +43,7 @@ int ChelsaBaseline::dayOfYearFromTimestamp(int64_t timestampSec) {
 }
 
 double ChelsaBaseline::fallbackTempC(double latDeg, double elevM) {
-    return 15.0 + 20.0 * std::cos(latDeg * kDegToRad) - 6.5 * (elevM * 1e-3);
+    return -15.0 + 42.0 * std::cos(latDeg * kDegToRad) - 6.5 * (elevM * 1e-3);
 }
 
 double ChelsaBaseline::diurnalOffsetC(double latDeg, double lonDeg,

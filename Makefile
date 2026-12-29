@@ -99,6 +99,7 @@ DEPS            := $(CORE_OBJECTS:.o=.d) $(GUI_OBJECTS:.o=.d) $(IMGUI_OBJECTS:.o
 TEST_SOURCES    := $(filter-out $(TEST_DIR)/baseline_audit.cpp,$(shell find $(TEST_DIR) -type f -name '*.cpp' 2>/dev/null))
 UNIT_TEST_SRCS  := $(wildcard \
                      $(TEST_DIR)/test_phase1_hardening.cpp \
+                     $(TEST_DIR)/test_math_rigor.cpp \
                      $(TEST_DIR)/test_multifidelity_and_providers.cpp \
                      $(TEST_DIR)/test_data_layers.cpp \
                      $(TEST_DIR)/test_solar_pv_analysis.cpp)
