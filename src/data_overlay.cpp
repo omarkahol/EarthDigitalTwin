@@ -950,7 +950,8 @@ void DataOverlay::appendStationMarkers(std::vector<HudVertex> &hudVerts,
                                        const std::vector<DataPoint> &points,
                                        double minVal, double maxVal,
                                        int64_t refTimestampSec,
-                                       double staleAgeSec) {
+                                       double staleAgeSec,
+                                       size_t maxMarkers) {
     if (points.empty() || logicalW <= 0.0 || logicalH <= 0.0) {
         return;
     }
@@ -997,8 +998,14 @@ void DataOverlay::appendStationMarkers(std::vector<HudVertex> &hudVerts,
         useLonCull = (halfLonMargin < 170.0);
     }
 
-    hudVerts.reserve(hudVerts.size() +
-                     std::min<size_t>(points.size(), 4096) * 12);
+    struct ProjectedMarker {
+        float sx;
+        float sy;
+        float value;
+        int64_t timestampSec;
+    };
+    std::vector<ProjectedMarker> tiers[4];
+    size_t totalVisible = 0;
 
     for (const auto &s : points) {
         if (useLatCull && (s.latDeg < minVisLat || s.latDeg > maxVisLat)) {
@@ -1045,15 +1052,30 @@ void DataOverlay::appendStationMarkers(std::vector<HudVertex> &hudVerts,
             continue;
         }
 
-        const float sx = (ndcX + 1.0f) * halfW;
-        const float sy = (1.0f - ndcY) * halfH;
-        const float t = (static_cast<float>(s.value) - minValF) * invDenom;
+        const size_t tierIdx =
+            std::min<size_t>(static_cast<size_t>(s.qualityTier), 3);
+        tiers[tierIdx].push_back(
+            {(ndcX + 1.0f) * halfW, (1.0f - ndcY) * halfH,
+             static_cast<float>(s.value), s.timestampSec});
+        ++totalVisible;
+    }
+
+    if (totalVisible == 0) {
+        return;
+    }
+
+    const size_t emitBudget =
+        (maxMarkers > 0) ? std::min(totalVisible, maxMarkers) : totalVisible;
+    hudVerts.reserve(hudVerts.size() + emitBudget * 12);
+
+    auto emitMarker = [&](const ProjectedMarker &m) {
+        const float t = (m.value - minValF) * invDenom;
         glm::vec3 col = turboColor(t);
         float coreAlpha = 0.95f;
         float outlineAlpha = 0.85f;
-        if (refTimestampSec > 0 && s.timestampSec > 0 && staleAgeSec > 0.0) {
+        if (refTimestampSec > 0 && m.timestampSec > 0 && staleAgeSec > 0.0) {
             const double ageSec = std::max(
-                0.0, static_cast<double>(refTimestampSec - s.timestampSec));
+                0.0, static_cast<double>(refTimestampSec - m.timestampSec));
             if (ageSec > 0.5 * staleAgeSec) {
                 const float frac = static_cast<float>(std::clamp(
                     (ageSec - 0.5 * staleAgeSec) / (1.5 * staleAgeSec), 0.0,
@@ -1066,9 +1088,32 @@ void DataOverlay::appendStationMarkers(std::vector<HudVertex> &hudVerts,
         }
 
         // Dark outline + colored core
-        pushQuad(hudVerts, sx - 3.2f, sy - 3.2f, sx + 3.2f, sy + 3.2f, 0.05f,
-                 0.07f, 0.11f, outlineAlpha);
-        pushQuad(hudVerts, sx - 2.0f, sy - 2.0f, sx + 2.0f, sy + 2.0f, col.r,
-                 col.g, col.b, coreAlpha);
+        pushQuad(hudVerts, m.sx - 3.2f, m.sy - 3.2f, m.sx + 3.2f, m.sy + 3.2f,
+                 0.05f, 0.07f, 0.11f, outlineAlpha);
+        pushQuad(hudVerts, m.sx - 2.0f, m.sy - 2.0f, m.sx + 2.0f, m.sy + 2.0f,
+                 col.r, col.g, col.b, coreAlpha);
+    };
+
+    // Emit from highest QualityTier (ReferencePyranometer=3) down to
+    // CitizenIoT=0. Within a tier that exceeds remaining budget, apply
+    // deterministic uniform stride so tail providers (e.g. Europe) are
+    // proportionally preserved instead of truncated.
+    size_t remaining = emitBudget;
+    for (int t = 3; t >= 0 && remaining > 0; --t) {
+        const auto &bucket = tiers[t];
+        if (bucket.empty()) continue;
+        if (bucket.size() <= remaining) {
+            for (const auto &m : bucket) {
+                emitMarker(m);
+            }
+            remaining -= bucket.size();
+        } else {
+            const size_t n = bucket.size();
+            for (size_t k = 0; k < remaining; ++k) {
+                const size_t idx = (k * n) / remaining;
+                emitMarker(bucket[idx]);
+            }
+            remaining = 0;
+        }
     }
 }

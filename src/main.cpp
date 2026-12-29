@@ -5016,9 +5016,14 @@ int main(int argc, char *argv[]) {
 
             const std::vector<HudVertex> hudOverlayVerts =
                 buildHudGeometry(hudState);
+            const size_t maxStationVerts =
+                (kMaxHudVertices > hudOverlayVerts.size())
+                    ? ((kMaxHudVertices - hudOverlayVerts.size()) / 12) * 12
+                    : 0;
             std::vector<HudVertex> hudVerts;
             if (controls.showStations && controls.useSensorData &&
-                currentRawPoints && !currentRawPoints->empty()) {
+                currentRawPoints && !currentRawPoints->empty() &&
+                maxStationVerts >= 12) {
                 const int64_t refNowTs =
                     static_cast<int64_t>(std::time(nullptr));
                 const double staleAgeSec =
@@ -5027,12 +5032,9 @@ int main(int argc, char *argv[]) {
                         : 10800.0;
                 DataOverlay::appendStationMarkers(
                     hudVerts, camera, logicalW, logicalH, *currentRawPoints,
-                    controls.minVal, controls.maxVal, refNowTs, staleAgeSec);
+                    controls.minVal, controls.maxVal, refNowTs, staleAgeSec,
+                    maxStationVerts / 12);
             }
-            const size_t maxStationVerts =
-                (kMaxHudVertices > hudOverlayVerts.size())
-                    ? ((kMaxHudVertices - hudOverlayVerts.size()) / 3) * 3
-                    : 0;
             if (hudVerts.size() > maxStationVerts) {
                 hudVerts.resize(maxStationVerts);
             }

@@ -142,6 +142,7 @@ struct StationObs {
     double latDeg{0.0};
     double lonDeg{0.0};
     double elevationM{0.0};
+    bool hasElevation{false};
     int64_t timestampSec{0};
     int64_t tempTimestampSec{0};
     int64_t solarTimestampSec{0};
@@ -156,6 +157,11 @@ struct StationObs {
     std::optional<double> snowCm;
     QualityTier qualityTier{QualityTier::OfficialNMHS};
     double noiseVar{0.0};
+
+    bool hasKnownElevation() const {
+        return hasElevation ||
+               (std::isfinite(elevationM) && std::abs(elevationM) > 1e-3);
+    }
 };
 
 class IStationProvider {
@@ -178,6 +184,9 @@ class IStationProvider {
     }
     virtual FetchMode fetchMode() const { return FetchMode::BulkSnapshot; }
     virtual double maxViewportSpanDeg() const { return 180.0; }
+    // Maximum acceptable observation age (seconds) for live pool ingestion.
+    // Default 12h for real-time feeds; lagging archives (e.g. GHCNh) override.
+    virtual int64_t maxObsAgeSec() const { return 12 * 3600; }
 
     virtual double defaultNoiseStd(WeatherVar var) const {
         const QualityTier qt = qualityTier();

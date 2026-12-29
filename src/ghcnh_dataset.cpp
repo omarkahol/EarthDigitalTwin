@@ -623,7 +623,7 @@ bool NoaaGhcnhDataset::fetchViewportGrid(double minLat, double maxLat,
                                std::chrono::system_clock::now()
                                    .time_since_epoch())
                                .count();
-    const int64_t minAllowedTs = nowSec - 14 * 86400; // ignore stale >14d rows
+    const int64_t minAllowedTs = nowSec - 4 * 86400; // aligned with 96h GHCNh lag window
     const fs::path baseDir =
         cacheDir.empty() ? fs::path(".cache/data") : fs::path(cacheDir);
     const fs::path psvDir = baseDir / "ghcnh" / "psv";

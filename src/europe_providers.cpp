@@ -586,7 +586,9 @@ class MetarProvider : public IStationProvider {
             obs.latDeg = lat;
             obs.lonDeg = lon;
             if (idxElev >= 0 && static_cast<int>(cols.size()) > idxElev) {
-                parseDoubleStrict(cols[idxElev], obs.elevationM);
+                if (parseDoubleStrict(cols[idxElev], obs.elevationM)) {
+                    obs.hasElevation = true;
+                }
             }
             if (idxTime >= 0 && static_cast<int>(cols.size()) > idxTime) {
                 parseIsoUtcTimestamp(cols[idxTime], obs.timestampSec);
@@ -889,6 +891,8 @@ class NoaaGhcnhProvider : public IStationProvider {
     GeoBounds bounds() const override { return {-90.0, 90.0, -180.0, 180.0}; }
     bool isGlobal() const override { return true; }
     FetchMode fetchMode() const override { return FetchMode::StationCatalog; }
+    // NCEI GHCNh PSV files lag real-time by 1-3 days; align with fetchViewportGrid.
+    int64_t maxObsAgeSec() const override { return 4 * 86400; }
 
     bool fetchLatest(const std::string &cacheDir,
                      std::vector<StationObs> &out) override {
@@ -912,6 +916,7 @@ class NoaaGhcnhProvider : public IStationProvider {
             obs.latDeg = dp.latDeg;
             obs.lonDeg = dp.lonDeg;
             obs.elevationM = dp.elevationM;
+            obs.hasElevation = std::isfinite(dp.elevationM);
             obs.timestampSec = dp.timestampSec;
             obs.tempC = dp.value;
             out.push_back(std::move(obs));

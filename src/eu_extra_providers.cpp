@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1829,13 +1830,598 @@ class TrentinoMeteoProvider final : public IStationProvider {
     }
 };
 
+// ============================================================================
+// 13. France — Météo-France SYNOP (Zero-auth Opendatasoft + optional
+//     METEOFRANCE_API_KEY portail-api 6-min / hourly observations)
+// ============================================================================
+class MeteoFranceSynopProvider final : public IStationProvider {
+  public:
+    std::string name() const override { return "MeteoFrance-SYNOP"; }
+    GeoBounds bounds() const override { return {41.0, 51.5, -5.5, 10.0}; }
+    ProviderTier providerTier() const override {
+        return ProviderTier::RegionalLazy;
+    }
+    QualityTier qualityTier() const override {
+        return QualityTier::OfficialNMHS;
+    }
+    VarMask supportedVars() const override {
+        return VarMask::Temp | VarMask::Wind | VarMask::Humidity |
+               VarMask::Pressure;
+    }
+
+    bool fetchLatest(const std::string &cacheDir,
+                     std::vector<StationObs> &out) override {
+        out.clear();
+        const fs::path baseDir =
+            cacheDir.empty() ? fs::path(".cache/data") : fs::path(cacheDir);
+        const fs::path mfDir = baseDir / "eu_extra" / "meteofrance";
+        std::error_code ec;
+        fs::create_directories(mfDir, ec);
+
+        // 1. Optional Météo-France portail-api (6-min / hourly) when
+        //    METEOFRANCE_API_KEY is configured in environment.
+        if (const char *envKey = std::getenv("METEOFRANCE_API_KEY");
+            envKey && envKey[0] != '\0') {
+            const std::string key(envKey);
+            const std::string url =
+                "https://public-api.meteofrance.fr/public/DPObs/v1/station/"
+                "infrahoraire-6m?format=json&apikey=" +
+                key;
+            std::string body;
+            if (http_utils::httpGetCached(
+                    url, (mfDir / "portail_6m.json").string(), kLiveTtlSeconds,
+                    body, 15L)) {
+                parseMeteoFrancePortailJson(body, out);
+            }
+        }
+
+        // 2. Zero-auth Opendatasoft Météo-France SYNOP (60+ synoptic stations)
+        const int64_t sinceSec = ((nowUtcSec() - 6 * 3600) / 900) * 900;
+        const std::string sinceIso = formatUtcIso(sinceSec);
+        const std::string odsUrl =
+            "https://public.opendatasoft.com/api/explore/v2.1/catalog/"
+            "datasets/donnees-synop-essentielles-omm/records?limit=100"
+            "&order_by=date%20desc&where=date%3E%3D%27" +
+            sinceIso + "%27";
+        std::string odsBody;
+        if (http_utils::httpGetCached(
+                odsUrl, (mfDir / "ods_synop.json").string(), kLiveTtlSeconds,
+                odsBody, 15L)) {
+            std::vector<StationObs> odsObs;
+            if (parseMeteoFranceOdsSynopJson(odsBody, odsObs)) {
+                out.insert(out.end(), std::make_move_iterator(odsObs.begin()),
+                           std::make_move_iterator(odsObs.end()));
+            }
+        }
+        return !out.empty();
+    }
+};
+
+// ============================================================================
+// 14. Spain — AEMET OpenData Conventional Surface Network
+//     Endpoint: https://opendata.aemet.es/opendata/api/observacion/convencional/todas
+//     Activated when AEMET_API_KEY env var is set (two-step signed URL flow).
+// ============================================================================
+class AemetSpainProvider final : public IStationProvider {
+  public:
+    std::string name() const override { return "AEMET-ES"; }
+    GeoBounds bounds() const override { return {27.5, 44.0, -18.5, 4.6}; }
+    ProviderTier providerTier() const override {
+        return ProviderTier::RegionalLazy;
+    }
+    QualityTier qualityTier() const override {
+        return QualityTier::OfficialNMHS;
+    }
+    VarMask supportedVars() const override {
+        return VarMask::Temp | VarMask::Wind | VarMask::Humidity |
+               VarMask::Pressure;
+    }
+
+    bool fetchLatest(const std::string &cacheDir,
+                     std::vector<StationObs> &out) override {
+        out.clear();
+        const char *envKey = std::getenv("AEMET_API_KEY");
+        if (!envKey || envKey[0] == '\0') {
+            return false;
+        }
+
+        const fs::path baseDir =
+            cacheDir.empty() ? fs::path(".cache/data") : fs::path(cacheDir);
+        const fs::path aemetDir = baseDir / "eu_extra" / "aemet";
+        std::error_code ec;
+        fs::create_directories(aemetDir, ec);
+
+        const std::string obsCachePath =
+            (aemetDir / "convencional_todas.json").string();
+
+        // Reuse cached payload if fresh (< 15 min) without hitting step-1 API
+        std::string dataBody;
+        if (!http_utils::isBypassCache() && fs::exists(obsCachePath, ec)) {
+            const auto ftime = fs::last_write_time(obsCachePath, ec);
+            if (!ec) {
+                const auto age =
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        fs::file_time_type::clock::now() - ftime)
+                        .count();
+                if (age >= 0 && age < kLiveTtlSeconds &&
+                    http_utils::readFileString(obsCachePath, dataBody) &&
+                    !dataBody.empty()) {
+                    return parseAemetConventionalJson(dataBody, out);
+                }
+            }
+        }
+
+        // Step 1: Request signed data URL from AEMET OpenData
+        const std::string metaUrl =
+            "https://opendata.aemet.es/opendata/api/observacion/convencional/"
+            "todas?api_key=" +
+            std::string(envKey);
+        std::string metaBody;
+        if (!http_utils::httpGet(metaUrl, metaBody, 15L)) {
+            // Fall back to stale cache if available
+            if (http_utils::readFileString(obsCachePath, dataBody) &&
+                !dataBody.empty()) {
+                return parseAemetConventionalJson(dataBody, out);
+            }
+            return false;
+        }
+
+        mini_json::JsonValue metaRoot;
+        if (!mini_json::parseJson(metaBody, metaRoot)) return false;
+        const auto *datosNode = metaRoot.field("datos");
+        if (!datosNode || !datosNode->isString() ||
+            datosNode->asString().empty()) {
+            return false;
+        }
+
+        // Step 2: Fetch actual JSON array of station observations
+        if (!http_utils::httpGet(datosNode->asString(), dataBody, 20L)) {
+            return false;
+        }
+        http_utils::writeFileStringAtomic(obsCachePath, dataBody);
+        return parseAemetConventionalJson(dataBody, out);
+    }
+};
+
+// ============================================================================
+// 15. Spain (Catalunya) — Meteocat XEMA Open Data (Zero-auth Socrata API)
+//     Metadata: https://analisi.transparenciacatalunya.cat/resource/yqwd-vj5e.json
+//     Live obs: https://analisi.transparenciacatalunya.cat/resource/nzvn-apee.json
+//     ~184 official stations (Temp, Wind, Solar GHI, RH, Pressure).
+// ============================================================================
+class CatalunyaXemaProvider final : public IStationProvider {
+  public:
+    std::string name() const override { return "Meteocat-XEMA"; }
+    GeoBounds bounds() const override { return {40.4, 42.9, 0.1, 3.4}; }
+    ProviderTier providerTier() const override {
+        return ProviderTier::RegionalLazy;
+    }
+    QualityTier qualityTier() const override {
+        return QualityTier::OfficialNMHS;
+    }
+    VarMask supportedVars() const override {
+        return VarMask::Temp | VarMask::Wind | VarMask::SolarGhi |
+               VarMask::Humidity | VarMask::Pressure;
+    }
+
+    bool fetchLatest(const std::string &cacheDir,
+                     std::vector<StationObs> &out) override {
+        out.clear();
+        const fs::path baseDir =
+            cacheDir.empty() ? fs::path(".cache/data") : fs::path(cacheDir);
+        const fs::path xemaDir = baseDir / "eu_extra" / "meteocat_xema";
+        std::error_code ec;
+        fs::create_directories(xemaDir, ec);
+
+        std::string metaBody;
+        if (!http_utils::httpGetCached(
+                "https://analisi.transparenciacatalunya.cat/resource/"
+                "yqwd-vj5e.json?$limit=500",
+                (xemaDir / "stations.json").string(), kMetadataTtlSeconds,
+                metaBody, 15L)) {
+            return false;
+        }
+
+        const int64_t sinceSec = ((nowUtcSec() - 2 * 3600) / 900) * 900;
+        const std::string sinceIso = formatUtcIsoNoZ(sinceSec) + ".000";
+        const std::string obsUrl =
+            "https://analisi.transparenciacatalunya.cat/resource/"
+            "nzvn-apee.json?$where=data_lectura%3E%3D%27" +
+            sinceIso +
+            "%27%20AND%20codi_variable%20in(%2730%27,%2731%27,%2732%27,%2733%"
+            "27,%2734%27,%2736%27)&$order=data_lectura%20DESC&$limit=5000";
+        std::string obsBody;
+        if (!http_utils::httpGetCached(
+                obsUrl, (xemaDir / "obs_latest.json").string(), kLiveTtlSeconds,
+                obsBody, 20L)) {
+            return false;
+        }
+        return parseCatalunyaXemaJson(metaBody, obsBody, out);
+    }
+};
+
 } // namespace
+
+bool parseMeteoFranceOdsSynopJson(const std::string &jsonBody,
+                                  std::vector<StationObs> &out) {
+    out.clear();
+    mini_json::JsonValue root;
+    if (!mini_json::parseJson(jsonBody, root)) return false;
+    const auto *resultsNode = root.field("results");
+    if (!resultsNode || !resultsNode->isArray()) return false;
+
+    std::unordered_map<std::string, StationObs> byStation;
+    for (const auto &rec : *resultsNode->asArray()) {
+        if (!rec.isObject()) continue;
+        const auto *idNode = rec.field("numer_sta");
+        if (!idNode || !idNode->isString() || idNode->asString().empty()) {
+            continue;
+        }
+        const std::string stId = idNode->asString();
+
+        double lat = 0.0, lon = 0.0;
+        const auto *coords = rec.field("coordonnees");
+        if (!coords || !coords->isObject() ||
+            !parseJsonDouble(coords->field("lat"), lat) ||
+            !parseJsonDouble(coords->field("lon"), lon) ||
+            !validLatLon(lat, lon)) {
+            continue;
+        }
+
+        int64_t ts = nowUtcSec();
+        if (const auto *dtNode = rec.field("date");
+            dtNode && dtNode->isString()) {
+            ts = parseTimestampUtc(dtNode->asString(), 0);
+        }
+
+        StationObs obs;
+        obs.stationId = "MF_" + stId;
+        obs.latDeg = lat;
+        obs.lonDeg = lon;
+        obs.timestampSec = ts;
+        obs.qualityTier = QualityTier::OfficialNMHS;
+
+        double alt = 0.0;
+        if (parseJsonDouble(rec.field("altitude"), alt) && alt > -500.0 &&
+            alt < 6000.0) {
+            obs.elevationM = alt;
+            obs.hasElevation = true;
+        }
+
+        double v = 0.0;
+        if (parseJsonDouble(rec.field("tc"), v) && v >= -60.0 && v <= 60.0) {
+            obs.tempC = v;
+        } else if (parseJsonDouble(rec.field("t"), v) && v >= 210.0 &&
+                   v <= 335.0) {
+            obs.tempC = v - 273.15;
+        }
+        if (parseJsonDouble(rec.field("ff"), v) && v >= 0.0 && v <= 100.0) {
+            obs.windSpeedMs = v;
+        }
+        if (parseJsonDouble(rec.field("dd"), v) && v >= 0.0 && v <= 360.0) {
+            obs.windDirDeg = v;
+        }
+        if (parseJsonDouble(rec.field("u"), v) && v >= 0.0 && v <= 100.0) {
+            obs.humidityPct = v;
+        }
+        if (parseJsonDouble(rec.field("pmer"), v) && v > 80000.0 &&
+            v < 110000.0) {
+            obs.pressureHpa = v / 100.0;
+        } else if (parseJsonDouble(rec.field("pres"), v) && v > 50000.0 &&
+                   v < 110000.0) {
+            obs.pressureHpa = v / 100.0;
+        }
+
+        if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value()) continue;
+
+        auto it = byStation.find(obs.stationId);
+        if (it == byStation.end() || ts > it->second.timestampSec) {
+            byStation[obs.stationId] = std::move(obs);
+        }
+    }
+
+    out.reserve(byStation.size());
+    for (auto &[_, o] : byStation) out.push_back(std::move(o));
+    return !out.empty();
+}
+
+bool parseMeteoFrancePortailJson(const std::string &jsonBody,
+                                 std::vector<StationObs> &out) {
+    out.clear();
+    mini_json::JsonValue root;
+    if (!mini_json::parseJson(jsonBody, root)) return false;
+    const mini_json::JsonValue::Array *arr = root.asArray();
+    if (!arr) {
+        if (const auto *f = root.field("features"); f && f->isArray()) {
+            arr = f->asArray();
+        }
+    }
+    if (!arr) return false;
+
+    std::unordered_map<std::string, StationObs> byStation;
+    for (const auto &item : *arr) {
+        if (!item.isObject()) continue;
+        const mini_json::JsonValue *props = item.field("properties");
+        const mini_json::JsonValue &obj =
+            (props && props->isObject()) ? *props : item;
+
+        std::string stId;
+        if (const auto *n = obj.field("geo_id_insee"); n && n->isString()) {
+            stId = n->asString();
+        } else if (const auto *n = obj.field("id_station");
+                   n && n->isString()) {
+            stId = n->asString();
+        }
+        if (stId.empty()) continue;
+
+        double lat = 0.0, lon = 0.0;
+        if (!parseJsonDouble(obj.field("lat"), lat) ||
+            !parseJsonDouble(obj.field("lon"), lon)) {
+            if (const auto *geom = item.field("geometry")) {
+                if (const auto *c = geom->field("coordinates");
+                    c && c->isArray() && c->asArray()->size() >= 2) {
+                    parseJsonDouble(&(*c->asArray())[0], lon);
+                    parseJsonDouble(&(*c->asArray())[1], lat);
+                }
+            }
+        }
+        if (!validLatLon(lat, lon)) continue;
+
+        int64_t ts = nowUtcSec();
+        if (const auto *dt = obj.field("validity_time");
+            dt && dt->isString()) {
+            ts = parseTimestampUtc(dt->asString(), 0);
+        }
+
+        StationObs obs;
+        obs.stationId = "MF6_" + stId;
+        obs.latDeg = lat;
+        obs.lonDeg = lon;
+        obs.timestampSec = ts;
+        obs.qualityTier = QualityTier::OfficialNMHS;
+
+        double alt = 0.0;
+        if (parseJsonDouble(obj.field("reference_height"), alt) &&
+            alt > -500.0 && alt < 6000.0) {
+            obs.elevationM = alt;
+            obs.hasElevation = true;
+        }
+
+        double v = 0.0;
+        if (parseJsonDouble(obj.field("t"), v)) {
+            // portail-api reports Kelvin (~273.15)
+            const double tc = (v > 150.0) ? (v - 273.15) : v;
+            if (tc >= -60.0 && tc <= 60.0) obs.tempC = tc;
+        }
+        if (parseJsonDouble(obj.field("ff"), v) && v >= 0.0 && v <= 100.0) {
+            obs.windSpeedMs = v;
+        }
+        if (parseJsonDouble(obj.field("dd"), v) && v >= 0.0 && v <= 360.0) {
+            obs.windDirDeg = v;
+        }
+        if (parseJsonDouble(obj.field("u"), v) && v >= 0.0 && v <= 100.0) {
+            obs.humidityPct = v;
+        }
+        if (parseJsonDouble(obj.field("pmer"), v) && v > 80000.0 &&
+            v < 110000.0) {
+            obs.pressureHpa = v / 100.0;
+        }
+        if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value()) continue;
+
+        auto it = byStation.find(obs.stationId);
+        if (it == byStation.end() || ts > it->second.timestampSec) {
+            byStation[obs.stationId] = std::move(obs);
+        }
+    }
+
+    out.reserve(byStation.size());
+    for (auto &[_, o] : byStation) out.push_back(std::move(o));
+    return !out.empty();
+}
+
+bool parseAemetConventionalJson(const std::string &jsonBody,
+                                std::vector<StationObs> &out) {
+    out.clear();
+    mini_json::JsonValue root;
+    if (!mini_json::parseJson(jsonBody, root)) return false;
+    const auto *arr = root.asArray();
+    if (!arr) return false;
+
+    std::unordered_map<std::string, StationObs> byStation;
+    for (const auto &item : *arr) {
+        if (!item.isObject()) continue;
+        const auto *idNode = item.field("idema");
+        if (!idNode || !idNode->isString() || idNode->asString().empty()) {
+            continue;
+        }
+        double lat = 0.0, lon = 0.0;
+        if (!parseJsonDouble(item.field("lat"), lat) ||
+            !parseJsonDouble(item.field("lon"), lon) ||
+            !validLatLon(lat, lon)) {
+            continue;
+        }
+
+        int64_t ts = nowUtcSec();
+        if (const auto *fint = item.field("fint"); fint && fint->isString()) {
+            ts = parseTimestampUtc(fint->asString(), 0);
+        }
+
+        StationObs obs;
+        obs.stationId = "AEMET_" + idNode->asString();
+        obs.latDeg = lat;
+        obs.lonDeg = lon;
+        obs.timestampSec = ts;
+        obs.qualityTier = QualityTier::OfficialNMHS;
+
+        double alt = 0.0;
+        if (parseJsonDouble(item.field("alt"), alt) && alt > -500.0 &&
+            alt < 6000.0) {
+            obs.elevationM = alt;
+            obs.hasElevation = true;
+        }
+
+        double v = 0.0;
+        if (parseJsonDouble(item.field("ta"), v) && v >= -50.0 && v <= 55.0) {
+            obs.tempC = v;
+        }
+        if (parseJsonDouble(item.field("vv"), v) && v >= 0.0 && v <= 100.0) {
+            obs.windSpeedMs = v;
+        }
+        if (parseJsonDouble(item.field("dv"), v) && v >= 0.0 && v <= 360.0) {
+            obs.windDirDeg = v;
+        }
+        if (parseJsonDouble(item.field("hr"), v) && v >= 0.0 && v <= 100.0) {
+            obs.humidityPct = v;
+        }
+        if (parseJsonDouble(item.field("pres"), v) && v >= 600.0 &&
+            v <= 1100.0) {
+            obs.pressureHpa = v;
+        }
+
+        if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value()) continue;
+
+        auto it = byStation.find(obs.stationId);
+        if (it == byStation.end() || ts > it->second.timestampSec) {
+            byStation[obs.stationId] = std::move(obs);
+        }
+    }
+
+    out.reserve(byStation.size());
+    for (auto &[_, o] : byStation) out.push_back(std::move(o));
+    return !out.empty();
+}
+
+bool parseCatalunyaXemaJson(const std::string &metaJson,
+                            const std::string &obsJson,
+                            std::vector<StationObs> &out) {
+    out.clear();
+    mini_json::JsonValue metaRoot, obsRoot;
+    if (!mini_json::parseJson(metaJson, metaRoot) || !metaRoot.isArray()) {
+        return false;
+    }
+    if (!mini_json::parseJson(obsJson, obsRoot) || !obsRoot.isArray()) {
+        return false;
+    }
+
+    struct XemaMeta {
+        double lat{0.0};
+        double lon{0.0};
+        double elevM{0.0};
+        bool hasElev{false};
+    };
+    std::unordered_map<std::string, XemaMeta> metaByCode;
+    for (const auto &s : *metaRoot.asArray()) {
+        if (!s.isObject()) continue;
+        const auto *codeNode = s.field("codi_estacio");
+        if (!codeNode || !codeNode->isString() || codeNode->asString().empty()) {
+            continue;
+        }
+        double lat = 0.0, lon = 0.0;
+        if (!parseJsonDouble(s.field("latitud"), lat) ||
+            !parseJsonDouble(s.field("longitud"), lon) ||
+            !validLatLon(lat, lon)) {
+            continue;
+        }
+        XemaMeta m;
+        m.lat = lat;
+        m.lon = lon;
+        // XEMA Socrata metadata stores altitude in decimeters (e.g. 23160 =
+        // 2316.0 m) and occasionally emits float-stringification artifacts
+        // (>= 35000). Only accept plausible decimeter elevations in [-1000, 35000).
+        double rawAlt = 0.0;
+        if (parseJsonDouble(s.field("altitud"), rawAlt) && rawAlt >= -1000.0 &&
+            rawAlt < 35000.0) {
+            m.elevM = rawAlt / 10.0;
+            m.hasElev = true;
+        }
+        metaByCode[codeNode->asString()] = m;
+    }
+    if (metaByCode.empty()) return false;
+
+    struct XemaAccum {
+        StationObs obs;
+        int64_t tTs{0};
+        int64_t wTs{0};
+        int64_t wdTs{0};
+        int64_t sTs{0};
+        int64_t rhTs{0};
+        int64_t pTs{0};
+    };
+    std::unordered_map<std::string, XemaAccum> accum;
+    for (const auto &row : *obsRoot.asArray()) {
+        if (!row.isObject()) continue;
+        const auto *codeNode = row.field("codi_estacio");
+        const auto *varNode = row.field("codi_variable");
+        if (!codeNode || !codeNode->isString() || !varNode ||
+            !varNode->isString()) {
+            continue;
+        }
+        const auto mit = metaByCode.find(codeNode->asString());
+        if (mit == metaByCode.end()) continue;
+
+        double val = 0.0;
+        if (!parseJsonDouble(row.field("valor_lectura"), val)) continue;
+
+        int64_t ts = nowUtcSec();
+        if (const auto *dt = row.field("data_lectura"); dt && dt->isString()) {
+            ts = parseTimestampUtc(dt->asString(), 0);
+        }
+
+        auto &acc = accum[codeNode->asString()];
+        if (acc.obs.stationId.empty()) {
+            acc.obs.stationId = "XEMA_" + codeNode->asString();
+            acc.obs.latDeg = mit->second.lat;
+            acc.obs.lonDeg = mit->second.lon;
+            acc.obs.elevationM = mit->second.elevM;
+            acc.obs.hasElevation = mit->second.hasElev;
+            acc.obs.qualityTier = QualityTier::OfficialNMHS;
+        }
+        if (ts > acc.obs.timestampSec) acc.obs.timestampSec = ts;
+
+        const std::string &vc = varNode->asString();
+        if (vc == "32" && val >= -45.0 && val <= 55.0 && ts >= acc.tTs) {
+            acc.obs.tempC = val;
+            acc.obs.tempTimestampSec = ts;
+            acc.tTs = ts;
+        } else if (vc == "30" && val >= 0.0 && val <= 100.0 && ts >= acc.wTs) {
+            acc.obs.windSpeedMs = val;
+            acc.obs.windTimestampSec = ts;
+            acc.wTs = ts;
+        } else if (vc == "31" && val >= 0.0 && val <= 360.0 && ts >= acc.wdTs) {
+            acc.obs.windDirDeg = val;
+            acc.wdTs = ts;
+        } else if (vc == "33" && val >= 0.0 && val <= 100.0 && ts >= acc.rhTs) {
+            acc.obs.humidityPct = val;
+            acc.rhTs = ts;
+        } else if (vc == "34" && val >= 600.0 && val <= 1100.0 &&
+                   ts >= acc.pTs) {
+            acc.obs.pressureHpa = val;
+            acc.pTs = ts;
+        } else if (vc == "36" && val >= 0.0 && val <= 1600.0 && ts >= acc.sTs) {
+            acc.obs.solarWm2 = val;
+            acc.obs.solarTimestampSec = ts;
+            acc.sTs = ts;
+        }
+    }
+
+    out.reserve(accum.size());
+    for (auto &[_, acc] : accum) {
+        if (acc.obs.tempC.has_value() || acc.obs.windSpeedMs.has_value() ||
+            acc.obs.solarWm2.has_value()) {
+            out.push_back(std::move(acc.obs));
+        }
+    }
+    return !out.empty();
+}
 
 void registerExtraEuProviders(StationProviderPool &pool) {
     pool.addProvider(std::make_shared<ImgwPolandProvider>());
     pool.addProvider(std::make_shared<HungaroMetProvider>());
     pool.addProvider(std::make_shared<RomaniaAnmProvider>());
     pool.addProvider(std::make_shared<MeteoGaliciaProvider>());
+    pool.addProvider(std::make_shared<CatalunyaXemaProvider>());
+    pool.addProvider(std::make_shared<AemetSpainProvider>());
+    pool.addProvider(std::make_shared<MeteoFranceSynopProvider>());
     pool.addProvider(std::make_shared<CroatiaDhmzProvider>());
     pool.addProvider(std::make_shared<IcelandImoProvider>());
     pool.addProvider(std::make_shared<IrelandMetEireannProvider>());

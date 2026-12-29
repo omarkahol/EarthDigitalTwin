@@ -1703,6 +1703,7 @@ class SensorCommunityGlobalBulkProvider final : public IStationProvider {
                 obs.latDeg = lat;
                 obs.lonDeg = lon;
                 obs.elevationM = alt;
+                obs.hasElevation = true;
                 obs.timestampSec = ts;
                 obs.qualityTier = QualityTier::CitizenIoT;
             }
@@ -1749,19 +1750,28 @@ class OpenSenseMapGlobalProvider final : public IStationProvider {
         const std::string fromIso =
             formatUtcDate(fromUtc, "%Y-%m-%dT%H:%M:%SZ");
 
-        static const char *kPhenomena[] = {"Temperatur", "Temperature"};
+        struct PhenomenonSpec {
+            const char *queryParam;
+            const char *cacheTag;
+        };
+        static const PhenomenonSpec kPhenomena[] = {
+            {"Temperatur", "Temperatur"},
+            {"Temperature", "Temperature"},
+            {"Temp%C3%A9rature", "Temperature_fr"},
+            {"Temperatura", "Temperatura"},
+        };
         std::unordered_map<std::string, StationObs> bySensor;
-        bySensor.reserve(3072);
+        bySensor.reserve(4096);
 
-        for (const char *phen : kPhenomena) {
+        for (const auto &phen : kPhenomena) {
             const std::string url =
                 std::string("https://api.opensensemap.org/boxes/data?"
                             "phenomenon=") +
-                phen + "&exposure=outdoor&from-date=" + fromIso +
+                phen.queryParam + "&exposure=outdoor&from-date=" + fromIso +
                 "&bbox=-180,-90,180,90&format=csv";
             const std::string cpath =
                 (fs::path(cacheDir) / "providers" /
-                 (std::string("opensensemap_") + phen + ".csv"))
+                 (std::string("opensensemap_") + phen.cacheTag + ".csv"))
                     .string();
             std::string csv;
             if (!http_utils::httpGetCached(url, cpath, kObsCacheTtlSec, csv,
@@ -1820,6 +1830,10 @@ class OpenSenseMapGlobalProvider final : public IStationProvider {
 };
 
 } // namespace
+
+std::shared_ptr<IStationProvider> makeOpenSenseMapProvider() {
+    return std::make_shared<OpenSenseMapGlobalProvider>();
+}
 
 void registerSolarAndDenseProviders(StationProviderPool &pool) {
     // 1. Reference Pyranometer & Official Solar Networks

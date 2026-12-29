@@ -133,10 +133,13 @@ void runBoundedParallel(size_t count, size_t maxThreads, Func &&fn) {
 }
 
 // ============================================================================
-// 1. ItaliaMeteo MeteoHub (All-Italy Official Regional ARPA/DPCN/SIR + MNW)
+// 1. ItaliaMeteo MeteoHub (Official Regional ARPA/DPCN/SIR + MeteoNetwork MNW)
 //    Endpoint: https://meteohub.agenziaitaliameteo.it/api/observations
 //    Zero-auth, CCBY_COMPLIANT license group.
-//    Covers all 20 Italian regions (~3,300+ Temp, ~1,680+ Wind, ~400+ Solar).
+//    Covers 17 of 20 Italian regions' official regional networks + nationwide
+//    MeteoNetwork (mnw) (~3,300+ Temp, ~1,680+ Wind, ~400+ Solar).
+//    Note: official dpcn-abruzzo, dpcn-sardegna, and dpcn-valledaosta feeds
+//    are absent from MeteoHub's CCBY_COMPLIANT catalog.
 // ============================================================================
 class ItaliaMeteoHubProvider final : public IStationProvider {
   public:
@@ -1079,7 +1082,8 @@ void registerExtra100kProviders(StationProviderPool &pool) {
         VarMask::Temp | VarMask::Wind | VarMask::Humidity | VarMask::Pressure;
 
     // ------------------------------------------------------------------------
-    // 1. ItaliaMeteo MeteoHub — All 20 Italian regions (~3,320T, 1,680W, 404S)
+    // 1. ItaliaMeteo MeteoHub — 17/20 official regional networks + MNW
+    //    (dpcn-abruzzo, dpcn-sardegna, dpcn-valledaosta absent from MeteoHub)
     // ------------------------------------------------------------------------
     pool.addProvider(std::make_shared<ItaliaMeteoHubProvider>());
 

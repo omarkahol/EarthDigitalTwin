@@ -92,13 +92,17 @@ class DataOverlay {
                              double &outMax, double aspect = 16.0 / 9.0) const;
 
     // Appends screen-space projected station marker quads into hudVerts.
+    // When maxMarkers > 0 and visible stations exceed maxMarkers, prioritizes
+    // higher-QualityTier stations and applies deterministic uniform stride
+    // within the capped tier so tail providers (e.g. Europe) are never dropped.
     static void appendStationMarkers(std::vector<HudVertex> &hudVerts,
                                      const EarthCamera &camera,
                                      double logicalW, double logicalH,
                                      const std::vector<DataPoint> &points,
                                      double minVal, double maxVal,
                                      int64_t refTimestampSec = 0,
-                                     double staleAgeSec = 5400.0);
+                                     double staleAgeSec = 5400.0,
+                                     size_t maxMarkers = 0);
 
     SDL_GPUTexture *globalTexture() const { return globalTex_; }
     SDL_GPUTexture *localTexture() const { return localTex_; }

@@ -1,8 +1,10 @@
 #include "chelsa_baseline.hpp"
 #include "config_providers.hpp"
+#include "eu_extra_providers.hpp"
 #include "http_utils.hpp"
 #include "kriging.hpp"
 #include "multifidelity.hpp"
+#include "solar_and_dense_providers.hpp"
 #include "solar_baseline.hpp"
 #include "station_catalog.hpp"
 #include "station_provider.hpp"
@@ -906,6 +908,362 @@ void testPhase3RegressionChecks() {
     std::cout << "[PASS] Phase 3 regression checks (MF collapse, snapshot owners, sparse kNN, TZ offsets, STN3 per-var TS, solar-envelope QC)\n";
 }
 
+class LaggingMockProvider final : public IStationProvider {
+  public:
+    LaggingMockProvider(std::string n, QualityTier qt, int64_t maxAge,
+                        std::vector<StationObs> obs)
+        : name_(std::move(n)), qt_(qt), maxAge_(maxAge), obs_(std::move(obs)) {}
+
+    std::string name() const override { return name_; }
+    GeoBounds bounds() const override { return {-90, 90, -180, 180}; }
+    bool isGlobal() const override { return true; }
+    ProviderTier providerTier() const override {
+        return ProviderTier::StartupBackbone;
+    }
+    QualityTier qualityTier() const override { return qt_; }
+    VarMask supportedVars() const override { return VarMask::Temp; }
+    int64_t maxObsAgeSec() const override { return maxAge_; }
+
+    bool fetchLatest(const std::string &,
+                     std::vector<StationObs> &out) override {
+        out = obs_;
+        return !out.empty();
+    }
+
+  private:
+    std::string name_;
+    QualityTier qt_;
+    int64_t maxAge_;
+    std::vector<StationObs> obs_;
+};
+
+void testCoverageAndIngestionFixes() {
+    const int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
+
+    // 1. CrowdQC elevationM == 0 false-rejection regression:
+    //    Case A (Abruzzo Apennines): Official station lacks elevation (0m,
+    //    hasElevation=false), CitizenIoT reports real 950m altitude.
+    {
+        StationProviderPool pool(0.5);
+        StationObs meteohubOff;
+        meteohubOff.stationId = "MH_AQ_1";
+        meteohubOff.latDeg = 42.35;
+        meteohubOff.lonDeg = 13.40;
+        meteohubOff.elevationM = 0.0;
+        meteohubOff.hasElevation = false;
+        meteohubOff.tempC = 8.0;
+        meteohubOff.timestampSec = nowSec - 600;
+        pool.addProvider(std::make_shared<MockProvider>(
+            "ItaliaMeteo-MeteoHub", ProviderTier::StartupBackbone,
+            QualityTier::OfficialNMHS, VarMask::Temp,
+            std::vector<StationObs>{meteohubOff}));
+        CHECK(pool.fetchAllLatest(".cache/test_tmp", true));
+
+        StationObs scAbruzzo;
+        scAbruzzo.stationId = "SC_ABRUZZO_950M";
+        scAbruzzo.latDeg = 42.36;
+        scAbruzzo.lonDeg = 13.42;
+        scAbruzzo.elevationM = 950.0;
+        scAbruzzo.hasElevation = true;
+        scAbruzzo.tempC = 8.5; // Previously rejected due to -6.175 C false lapse bias
+        scAbruzzo.timestampSec = nowSec - 300;
+        scAbruzzo.qualityTier = QualityTier::CitizenIoT;
+
+        pool.addProvider(std::make_shared<MockProvider>(
+            "SC", ProviderTier::DenseZoomGated, QualityTier::CitizenIoT,
+            VarMask::Temp, std::vector<StationObs>{scAbruzzo}));
+
+        std::vector<DataPoint> pts;
+        CHECK(pool.fetchViewportFor({41.8, 42.9, 13.0, 14.5}, ".cache/test_tmp",
+                                    WeatherVar::Temperature, pts, 100.0));
+        bool foundSc = false;
+        for (const auto &p : pts) {
+            if (p.stationId == "SC_ABRUZZO_950M") foundSc = true;
+        }
+        CHECK(foundSc);
+    }
+
+    //    Case B (Spanish Meseta): Official METAR has real 900m elevation,
+    //    OpenSenseMap/CWOP citizen station leaves elevationM = 0.0 (hasElevation=false).
+    {
+        StationProviderPool pool(0.5);
+        StationObs mesetaMetar;
+        mesetaMetar.stationId = "LEMD";
+        mesetaMetar.latDeg = 40.47;
+        mesetaMetar.lonDeg = -3.57;
+        mesetaMetar.elevationM = 900.0;
+        mesetaMetar.hasElevation = true;
+        mesetaMetar.tempC = 14.0;
+        mesetaMetar.timestampSec = nowSec - 600;
+        pool.addProvider(std::make_shared<MockProvider>(
+            "METAR", ProviderTier::StartupBackbone,
+            QualityTier::OfficialAviation, VarMask::Temp,
+            std::vector<StationObs>{mesetaMetar}));
+        CHECK(pool.fetchAllLatest(".cache/test_tmp", true));
+
+        StationObs osmMeseta;
+        osmMeseta.stationId = "OSM_MESETA";
+        osmMeseta.latDeg = 40.42;
+        osmMeseta.lonDeg = -3.70;
+        osmMeseta.elevationM = 0.0;
+        osmMeseta.hasElevation = false;
+        osmMeseta.tempC = 13.2; // Previously rejected due to +5.85 C false lapse bias
+        osmMeseta.timestampSec = nowSec - 300;
+        osmMeseta.qualityTier = QualityTier::CitizenIoT;
+
+        pool.addProvider(std::make_shared<MockProvider>(
+            "OpenSenseMap-Global", ProviderTier::DenseZoomGated,
+            QualityTier::CitizenIoT, VarMask::Temp,
+            std::vector<StationObs>{osmMeseta}));
+
+        std::vector<DataPoint> pts;
+        CHECK(pool.fetchViewportFor({39.5, 41.5, -4.5, -2.5}, ".cache/test_tmp",
+                                    WeatherVar::Temperature, pts, 100.0));
+        bool foundOsm = false;
+        for (const auto &p : pts) {
+            if (p.stationId == "OSM_MESETA") foundOsm = true;
+        }
+        CHECK(foundOsm);
+    }
+
+    //    Case C (Both have known elevation): Lapse-rate QC still rejects
+    //    indoor outlier at 1200m while keeping valid outdoor mountain station.
+    {
+        StationProviderPool pool(0.5);
+        StationObs valleyOff;
+        valleyOff.stationId = "VALLEY_200M";
+        valleyOff.latDeg = 46.50;
+        valleyOff.lonDeg = 11.35;
+        valleyOff.elevationM = 200.0;
+        valleyOff.hasElevation = true;
+        valleyOff.tempC = 15.0;
+        valleyOff.timestampSec = nowSec - 600;
+        pool.addProvider(std::make_shared<MockProvider>(
+            "OFF", ProviderTier::StartupBackbone, QualityTier::OfficialNMHS,
+            VarMask::Temp, std::vector<StationObs>{valleyOff}));
+        CHECK(pool.fetchAllLatest(".cache/test_tmp", true));
+
+        StationObs mountainIndoor;
+        mountainIndoor.stationId = "MTN_INDOOR";
+        mountainIndoor.latDeg = 46.55;
+        mountainIndoor.lonDeg = 11.40;
+        mountainIndoor.elevationM = 1200.0;
+        mountainIndoor.hasElevation = true;
+        mountainIndoor.tempC = 19.5; // +11 C warmer than lapse-adjusted 8.5 C
+        mountainIndoor.timestampSec = nowSec - 300;
+        mountainIndoor.qualityTier = QualityTier::CitizenIoT;
+
+        StationObs mountainOutdoor = mountainIndoor;
+        mountainOutdoor.stationId = "MTN_OUTDOOR";
+        mountainOutdoor.latDeg = 46.56;
+        mountainOutdoor.tempC = 8.8; // matches 15.0 - 6.5 = 8.5 C
+
+        pool.addProvider(std::make_shared<MockProvider>(
+            "SC", ProviderTier::DenseZoomGated, QualityTier::CitizenIoT,
+            VarMask::Temp,
+            std::vector<StationObs>{mountainIndoor, mountainOutdoor}));
+
+        std::vector<DataPoint> pts;
+        CHECK(pool.fetchViewportFor({46.0, 47.0, 11.0, 12.0}, ".cache/test_tmp",
+                                    WeatherVar::Temperature, pts, 100.0));
+        bool foundIn = false, foundOut = false;
+        for (const auto &p : pts) {
+            if (p.stationId == "MTN_INDOOR") foundIn = true;
+            if (p.stationId == "MTN_OUTDOOR") foundOut = true;
+        }
+        CHECK(!foundIn && foundOut);
+    }
+
+    // 2. GHCNh staleness window & fresh-official overwrite protection
+    {
+        StationProviderPool pool(2.0);
+        StationObs freshMetar;
+        freshMetar.stationId = "LIRF";
+        freshMetar.latDeg = 41.80;
+        freshMetar.lonDeg = 12.24;
+        freshMetar.elevationM = 4.0;
+        freshMetar.hasElevation = true;
+        freshMetar.tempC = 16.0;
+        freshMetar.timestampSec = nowSec - 600;
+
+        StationObs laggingGhcnhSame = freshMetar;
+        laggingGhcnhSame.stationId = "GHCNH_LIRF";
+        laggingGhcnhSame.tempC = 11.0;
+        laggingGhcnhSame.timestampSec = nowSec - 48 * 3600; // 48h old
+
+        StationObs laggingGhcnhRemote;
+        laggingGhcnhRemote.stationId = "GHCNH_REMOTE";
+        laggingGhcnhRemote.latDeg = 42.35;
+        laggingGhcnhRemote.lonDeg = 13.40;
+        laggingGhcnhRemote.elevationM = 700.0;
+        laggingGhcnhRemote.hasElevation = true;
+        laggingGhcnhRemote.tempC = 7.5;
+        laggingGhcnhRemote.timestampSec = nowSec - 48 * 3600; // 48h old
+
+        StationObs staleLive = laggingGhcnhRemote;
+        staleLive.stationId = "LIVE_TOO_OLD";
+        staleLive.latDeg = 43.0;
+        staleLive.lonDeg = 13.5;
+
+        pool.addProvider(std::make_shared<LaggingMockProvider>(
+            "METAR", QualityTier::OfficialAviation, 12 * 3600,
+            std::vector<StationObs>{freshMetar, staleLive}));
+        pool.addProvider(std::make_shared<LaggingMockProvider>(
+            "GHCNh", QualityTier::OfficialNMHS, 4 * 86400,
+            std::vector<StationObs>{laggingGhcnhSame, laggingGhcnhRemote}));
+        CHECK(pool.fetchAllLatest(".cache/test_tmp", true));
+
+        std::vector<DataPoint> pts;
+        pool.extractVariable(WeatherVar::Temperature, pts);
+        bool foundFresh = false, foundRemoteGhcnh = false, foundStaleLive = false;
+        for (const auto &p : pts) {
+            if (p.stationId == "LIRF") {
+                foundFresh = true;
+                CHECK(std::abs(p.value - 16.0) < 1e-6); // NOT overwritten by 48h GHCNh
+            }
+            if (p.stationId == "GHCNH_REMOTE") foundRemoteGhcnh = true;
+            if (p.stationId == "LIVE_TOO_OLD") foundStaleLive = true;
+        }
+        CHECK(foundFresh && foundRemoteGhcnh && !foundStaleLive);
+    }
+
+    // 3. OpenSenseMap FR ("Température") and ES/IT ("Temperatura") cache ingestion
+    {
+        const std::string osmCache = ".cache/test_tmp/osm_lang";
+        const std::string provDir = osmCache + "/providers";
+        fs::create_directories(provDir);
+        auto writeCsv = [&](const std::string &tag, const std::string &row) {
+            std::ofstream f(provDir + "/opensensemap_" + tag + ".csv",
+                            std::ios::trunc);
+            f << "sensorId,createdAt,value,lat,lon\n" << row << "\n";
+        };
+        writeCsv("Temperatur", "de1,2026-12-29T16:00:00Z,4.5,52.52,13.40");
+        writeCsv("Temperature", "en1,2026-12-29T16:00:00Z,7.1,51.50,-0.12");
+        writeCsv("Temperature_fr", "fr1,2026-12-29T16:00:00Z,9.3,48.85,2.35");
+        writeCsv("Temperatura", "es1,2026-12-29T16:00:00Z,12.4,40.42,-3.70");
+
+        auto osm = makeOpenSenseMapProvider();
+        std::vector<StationObs> obs;
+        CHECK(osm->fetchLatest(osmCache, obs));
+        bool hasFr = false, hasEs = false;
+        for (const auto &o : obs) {
+            if (o.stationId == "OSM_fr1") {
+                hasFr = true;
+                CHECK(o.tempC.has_value() && std::abs(*o.tempC - 9.3) < 1e-6);
+                CHECK(!o.hasKnownElevation());
+            }
+            if (o.stationId == "OSM_es1") {
+                hasEs = true;
+                CHECK(o.tempC.has_value() && std::abs(*o.tempC - 12.4) < 1e-6);
+            }
+        }
+        CHECK(hasFr && hasEs && obs.size() == 4);
+        std::error_code ec;
+        fs::remove_all(osmCache, ec);
+    }
+
+    // 4. New European provider JSON parser fixture tests
+    {
+        // Météo-France Opendatasoft SYNOP
+        const std::string mfOdsFixture = R"({
+            "total_count": 1,
+            "results": [{
+                "numer_sta": "07630",
+                "date": "2026-12-29T15:00:00+00:00",
+                "t": 277.75,
+                "tc": 4.6,
+                "ff": 2.0,
+                "dd": 210,
+                "u": 81,
+                "pmer": 102070,
+                "altitude": 151,
+                "coordonnees": {"lon": 1.378833, "lat": 43.621}
+            }]
+        })";
+        std::vector<StationObs> mfObs;
+        CHECK(parseMeteoFranceOdsSynopJson(mfOdsFixture, mfObs));
+        CHECK(mfObs.size() == 1);
+        CHECK(mfObs[0].stationId == "MF_07630");
+        CHECK(mfObs[0].hasElevation && std::abs(mfObs[0].elevationM - 151.0) < 1e-6);
+        CHECK(mfObs[0].tempC.has_value() && std::abs(*mfObs[0].tempC - 4.6) < 1e-6);
+        CHECK(mfObs[0].windSpeedMs.has_value() && std::abs(*mfObs[0].windSpeedMs - 2.0) < 1e-6);
+        CHECK(mfObs[0].pressureHpa.has_value() && std::abs(*mfObs[0].pressureHpa - 1020.7) < 1e-6);
+
+        // Météo-France portail-api 6-min
+        const std::string mfPortailFixture = R"([{
+            "geo_id_insee": "75114001",
+            "lat": 48.822,
+            "lon": 2.338,
+            "reference_height": 75.0,
+            "validity_time": "2026-12-29T16:00:00Z",
+            "t": 281.15,
+            "ff": 3.5,
+            "dd": 180,
+            "u": 78,
+            "pmer": 101850
+        }])";
+        std::vector<StationObs> mf6Obs;
+        CHECK(parseMeteoFrancePortailJson(mfPortailFixture, mf6Obs));
+        CHECK(mf6Obs.size() == 1);
+        CHECK(mf6Obs[0].stationId == "MF6_75114001");
+        CHECK(mf6Obs[0].hasElevation && std::abs(mf6Obs[0].elevationM - 75.0) < 1e-6);
+        CHECK(mf6Obs[0].tempC.has_value() && std::abs(*mf6Obs[0].tempC - 8.0) < 1e-4);
+
+        // Spain AEMET OpenData conventional
+        const std::string aemetFixture = R"([{
+            "idema": "3129",
+            "lat": 40.466667,
+            "lon": -3.555556,
+            "alt": 609.0,
+            "fint": "2026-12-29T16:00:00+0000",
+            "ta": 11.4,
+            "vv": 4.2,
+            "dv": 240,
+            "hr": 58,
+            "pres": 952.3
+        }])";
+        std::vector<StationObs> aemetObs;
+        CHECK(parseAemetConventionalJson(aemetFixture, aemetObs));
+        CHECK(aemetObs.size() == 1);
+        CHECK(aemetObs[0].stationId == "AEMET_3129");
+        CHECK(aemetObs[0].hasElevation && std::abs(aemetObs[0].elevationM - 609.0) < 1e-6);
+        CHECK(aemetObs[0].tempC.has_value() && std::abs(*aemetObs[0].tempC - 11.4) < 1e-6);
+        CHECK(aemetObs[0].windSpeedMs.has_value() && std::abs(*aemetObs[0].windSpeedMs - 4.2) < 1e-6);
+
+        // Spain Catalunya Meteocat XEMA (decimeter altitud + garbage artifact guard)
+        const std::string xemaMetaFixture = R"([
+            {"codi_estacio":"Z8","latitud":"42.18254","longitud":"1.52407","altitud":"23160"},
+            {"codi_estacio":"CM","latitud":"41.54911","longitud":"2.24546","altitud":"7519999694824219"}
+        ])";
+        const std::string xemaObsFixture = R"([
+            {"codi_estacio":"Z8","codi_variable":"32","data_lectura":"2026-12-29T16:00:00.000","valor_lectura":"-1.5"},
+            {"codi_estacio":"Z8","codi_variable":"30","data_lectura":"2026-12-29T16:00:00.000","valor_lectura":"6.2"},
+            {"codi_estacio":"Z8","codi_variable":"36","data_lectura":"2026-12-29T16:00:00.000","valor_lectura":"245.0"},
+            {"codi_estacio":"CM","codi_variable":"32","data_lectura":"2026-12-29T16:00:00.000","valor_lectura":"12.8"}
+        ])";
+        std::vector<StationObs> xemaObs;
+        CHECK(parseCatalunyaXemaJson(xemaMetaFixture, xemaObsFixture, xemaObs));
+        CHECK(xemaObs.size() == 2);
+        bool checkedZ8 = false, checkedCm = false;
+        for (const auto &o : xemaObs) {
+            if (o.stationId == "XEMA_Z8") {
+                checkedZ8 = true;
+                CHECK(o.hasElevation && std::abs(o.elevationM - 2316.0) < 1e-6);
+                CHECK(o.tempC.has_value() && std::abs(*o.tempC - (-1.5)) < 1e-6);
+                CHECK(o.windSpeedMs.has_value() && std::abs(*o.windSpeedMs - 6.2) < 1e-6);
+                CHECK(o.solarWm2.has_value() && std::abs(*o.solarWm2 - 245.0) < 1e-6);
+            } else if (o.stationId == "XEMA_CM") {
+                checkedCm = true;
+                CHECK(!o.hasElevation && std::abs(o.elevationM) < 1e-6);
+                CHECK(o.tempC.has_value() && std::abs(*o.tempC - 12.8) < 1e-6);
+            }
+        }
+        CHECK(checkedZ8 && checkedCm);
+    }
+
+    std::cout << "[PASS] Coverage & ingestion fixes (CrowdQC elev=0, GHCNh lag, OpenSenseMap FR/ES/IT, MF/AEMET/XEMA parsers)\n";
+}
+
 int main() {
     http_utils::HttpRuntime httpRuntime;
     testMultiFidelityPrecisionAndFailSafe();
@@ -919,6 +1277,7 @@ int main() {
     testSpatioTemporalLoocv();
     testWave2ProviderAndBaselineChecks();
     testPhase3RegressionChecks();
+    testCoverageAndIngestionFixes();
     std::cout << "\nALL MULTI-FIDELITY & PROVIDER TESTS PASSED!\n";
     return 0;
 }

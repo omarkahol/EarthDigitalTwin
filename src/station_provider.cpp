@@ -335,7 +335,8 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
 
     const int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
     constexpr int64_t kRealEpochMin = 1577836800LL; // 2020-01-01T00:00:00Z
-    constexpr int64_t kMaxObsAgeSec = 12 * 3600;
+    const int64_t maxObsAgeSec =
+        std::max<int64_t>(3600, provider.maxObsAgeSec());
 
     for (auto &obs : batch) {
         if (obs.stationId.empty()) continue;
@@ -345,7 +346,7 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
             continue;
         }
         if (obs.timestampSec >= kRealEpochMin &&
-            (nowUtc - obs.timestampSec > kMaxObsAgeSec ||
+            (nowUtc - obs.timestampSec > maxObsAgeSec ||
              obs.timestampSec > nowUtc + 3600)) {
             continue;
         }
@@ -400,6 +401,7 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
         if (qTier == QualityTier::CitizenIoT && obs.tempC.has_value()) {
             bool passQc = false;
             bool hasNearbyOfficial = false;
+            const bool obsHasElev = obs.hasKnownElevation();
             if (!officialTempTree.empty()) {
                 const auto nbs = officialTempTree.knnQueryLatLon(
                     obs.latDeg, obs.lonDeg, 5);
@@ -408,9 +410,11 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                 for (const auto &nb : nbs) {
                     if (nb.distanceKm > 250.0) continue;
                     const auto &off = merged_[officialTempIdx[nb.index]].obs;
-                    const double tAdj =
-                        *off.tempC +
-                        6.5 * (off.elevationM - obs.elevationM) / 1000.0;
+                    const double lapseAdj =
+                        (obsHasElev && off.hasKnownElevation())
+                            ? 6.5 * (off.elevationM - obs.elevationM) / 1000.0
+                            : 0.0;
+                    const double tAdj = *off.tempC + lapseAdj;
                     refs.push_back(tAdj);
                 }
                 if (!refs.empty()) {
@@ -481,6 +485,7 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
         const Vec3d pos = latLonToSphere(obs.latDeg, obs.lonDeg);
         const CellKey ck = cellOf(pos);
 
+        const bool obsHasElevForDedup = obs.hasKnownElevation();
         size_t dupIdx = merged_.size();
         if (radiusKm > 0.0) {
             for (int dx = -1; dx <= 1 && dupIdx == merged_.size(); ++dx) {
@@ -490,9 +495,13 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                         const auto it = spatialGrid.find(nk);
                         if (it == spatialGrid.end()) continue;
                         for (size_t idx : it->second) {
-                            if (chordDistKm(pos, keptPos[idx]) < radiusKm &&
+                            const bool elevCompatible =
+                                (!obsHasElevForDedup ||
+                                 !merged_[idx].obs.hasKnownElevation()) ||
                                 std::abs(merged_[idx].obs.elevationM -
-                                         obs.elevationM) < 150.0) {
+                                         obs.elevationM) < 150.0;
+                            if (chordDistKm(pos, keptPos[idx]) < radiusKm &&
+                                elevCompatible) {
                                 dupIdx = idx;
                                 break;
                             }
@@ -505,6 +514,10 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
 
         if (dupIdx < merged_.size()) {
             auto &dst = merged_[dupIdx];
+            if (!dst.obs.hasKnownElevation() && obsHasElevForDedup) {
+                dst.obs.elevationM = obs.elevationM;
+                dst.obs.hasElevation = true;
+            }
             const bool fresher =
                 (obs.timestampSec > dst.obs.timestampSec + 600);
             const int64_t dstTempTs = (dst.tempTimestampSec > 0)
@@ -518,16 +531,23 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                                           : dst.obs.timestampSec;
 
             auto shouldOverwrite = [&](bool hasExisting, QualityTier existingQ,
-                                       bool varFresher) {
+                                       int64_t obsTs, int64_t dstTs) {
                 if (!hasExisting) return true;
+                // Do not let a significantly stale observation (>6h older)
+                // overwrite a fresh official station (e.g. lagging GHCNh vs METAR).
+                if (existingQ >= QualityTier::OfficialAviation &&
+                    obsTs >= kRealEpochMin && dstTs >= kRealEpochMin &&
+                    obsTs + 6 * 3600 < dstTs) {
+                    return false;
+                }
                 if (qTier > existingQ) return true;
                 if (qTier < existingQ) return false;
-                return varFresher;
+                return obsTs > dstTs + 600;
             };
 
             if (obs.tempC.has_value() &&
                 shouldOverwrite(dst.obs.tempC.has_value(), dst.tempQuality,
-                                obsTempTs > dstTempTs + 600)) {
+                                obsTempTs, dstTempTs)) {
                 dst.obs.tempC = obs.tempC;
                 dst.tempOwner = providerIdx;
                 dst.tempStationId = obs.stationId;
@@ -542,7 +562,7 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
             }
             if (obs.solarWm2.has_value() &&
                 shouldOverwrite(dst.obs.solarWm2.has_value(), dst.solarQuality,
-                                obsSolarTs > dstSolarTs + 600)) {
+                                obsSolarTs, dstSolarTs)) {
                 dst.obs.solarWm2 = obs.solarWm2;
                 dst.solarOwner = providerIdx;
                 dst.solarStationId = obs.stationId;
@@ -554,7 +574,7 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
             }
             if (obs.windSpeedMs.has_value() &&
                 shouldOverwrite(dst.obs.windSpeedMs.has_value(),
-                                dst.windQuality, obsWindTs > dstWindTs + 600)) {
+                                dst.windQuality, obsWindTs, dstWindTs)) {
                 dst.obs.windSpeedMs = obs.windSpeedMs;
                 dst.windOwner = providerIdx;
                 dst.windStationId = obs.stationId;
@@ -874,7 +894,8 @@ bool StationProviderPool::saveSnapshot(const std::string &path) const {
             const uint8_t mask =
                 (e.obs.tempC.has_value() ? 1u : 0u) |
                 (e.obs.solarWm2.has_value() ? 2u : 0u) |
-                (e.obs.windSpeedMs.has_value() ? 4u : 0u);
+                (e.obs.windSpeedMs.has_value() ? 4u : 0u) |
+                (e.obs.hasKnownElevation() ? 8u : 0u);
             out.write(reinterpret_cast<const char *>(&mask), 1);
 
             if (mask & 1u) {
@@ -1011,6 +1032,9 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
         in.read(reinterpret_cast<char *>(&mask), 1);
         if (!in) return false;
         e.obs.qualityTier = static_cast<QualityTier>(qBase);
+        e.obs.hasElevation =
+            ((mask & 8u) != 0) ||
+            (std::isfinite(e.obs.elevationM) && std::abs(e.obs.elevationM) > 1e-3);
 
         if (mask & 1u) {
             double v = 0.0;
