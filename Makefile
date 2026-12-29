@@ -177,8 +177,10 @@ app: $(BINARY)
 		iconutil -c icns "$(APP_ICONSET)" -o "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns" && \
 		cp "$(APP_ICON_SRC)" "$(APP_BUNDLE)/Contents/Resources/app_icon.png"; \
 	fi
-	@ln -sfn "$(abspath assets)" "$(APP_BUNDLE)/Contents/Resources/assets"
-	@ln -sfn "$(abspath shaders)" "$(APP_BUNDLE)/Contents/Resources/shaders"
+	@rm -rf "$(APP_BUNDLE)/Contents/Resources/assets" "$(APP_BUNDLE)/Contents/Resources/shaders" "$(APP_BUNDLE)/Contents/Resources/scripts"
+	@cp -R assets "$(APP_BUNDLE)/Contents/Resources/assets"
+	@cp -R shaders "$(APP_BUNDLE)/Contents/Resources/shaders"
+	@cp -R scripts "$(APP_BUNDLE)/Contents/Resources/scripts"
 	@printf '%s\n' \
 		'<?xml version="1.0" encoding="UTF-8"?>' \
 		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \

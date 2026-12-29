@@ -591,6 +591,21 @@ bool parseUtcDateYmd(const char *str, bool endOfDay, int64_t &outUtcSec) {
     return true;
 }
 
+std::string resolveResourcePath(const std::string &relPath) {
+    std::error_code ec;
+    if (std::filesystem::exists(relPath, ec)) {
+        return relPath;
+    }
+    if (const char *basePath = SDL_GetBasePath()) {
+        const std::filesystem::path base(basePath);
+        const std::filesystem::path p1 = base / ".." / "Resources" / relPath;
+        if (std::filesystem::exists(p1, ec)) return p1.string();
+        const std::filesystem::path p2 = base / ".." / ".." / relPath;
+        if (std::filesystem::exists(p2, ec)) return p2.string();
+    }
+    return relPath;
+}
+
 struct FolderDialogState {
     std::mutex mutex;
     std::string selectedDir;
@@ -634,7 +649,7 @@ SDL_GPUShader *createMetalShader(SDL_GPUDevice *device,
 
 SDL_GPUGraphicsPipeline *createSpherePipeline(SDL_GPUDevice *device,
                                               SDL_Window *window) {
-    const std::string src = loadTextFile("shaders/sphere.metal");
+    const std::string src = loadTextFile(resolveResourcePath("shaders/sphere.metal"));
     if (src.empty()) {
         std::cerr << "Failed to read shaders/sphere.metal\n";
         return nullptr;
@@ -674,7 +689,7 @@ SDL_GPUGraphicsPipeline *createSpherePipeline(SDL_GPUDevice *device,
 
 SDL_GPUGraphicsPipeline *createHudPipeline(SDL_GPUDevice *device,
                                            SDL_Window *window) {
-    const std::string src = loadTextFile("shaders/hud.metal");
+    const std::string src = loadTextFile(resolveResourcePath("shaders/hud.metal"));
     if (src.empty()) {
         std::cerr << "Failed to read shaders/hud.metal\n";
         return nullptr;
@@ -975,10 +990,11 @@ int main(int argc, char *argv[]) {
     SDL_GPUGraphicsPipeline *hudPipeline = createHudPipeline(device, window);
 
     TileAtlas tileAtlas;
-    const bool atlasOk = tileAtlas.init(device, "shaders/tile_raster.metal");
+    const bool atlasOk =
+        tileAtlas.init(device, resolveResourcePath("shaders/tile_raster.metal"));
 
     LabelRenderer labelRenderer;
-    labelRenderer.init(device, window, "shaders/label.metal");
+    labelRenderer.init(device, window, resolveResourcePath("shaders/label.metal"));
 
     DataOverlay dataOverlay;
     const bool overlayOk = dataOverlay.init(device);
@@ -986,7 +1002,8 @@ int main(int argc, char *argv[]) {
     UiOverlay ui;
     const bool uiOk = ui.init(device, window);
 
-    SDL_GPUTexture *starfieldTex = loadTexture2D(device, "assets/starmap_8k.jpg");
+    SDL_GPUTexture *starfieldTex =
+        loadTexture2D(device, resolveResourcePath("assets/starmap_8k.jpg"));
     const bool hasStarfield = (starfieldTex != nullptr);
     if (!starfieldTex) {
         starfieldTex = createFallback1x1Texture(device);
@@ -2602,14 +2619,36 @@ int main(int argc, char *argv[]) {
                     startStr = b1;
                     endStr = b2;
                 } else {
-                    std::tm tm1{}, tm2{};
-                    if (std::sscanf(cfgSnap.startDate, "%d-%d-%d", &tm1.tm_year, &tm1.tm_mon, &tm1.tm_mday) == 3) {
-                        tm1.tm_year -= 1900; tm1.tm_mon -= 1;
-                        startUtc = timegm(&tm1);
+                    if (!parseUtcDateYmd(cfgSnap.startDate, false, startUtc) ||
+                        !parseUtcDateYmd(cfgSnap.endDate, true, endUtc) ||
+                        endUtc <= startUtc) {
+                        std::lock_guard<std::mutex> lock(solarSyncMutex);
+                        solarSyncRunning = false;
+                        solarSyncProgress = 0.0f;
+                        solarSyncStatus =
+                            "Error: Invalid custom date range (expected YYYY-MM-DD with end > start).";
+                        return;
                     }
-                    if (std::sscanf(cfgSnap.endDate, "%d-%d-%d", &tm2.tm_year, &tm2.tm_mon, &tm2.tm_mday) == 3) {
-                        tm2.tm_year -= 1900; tm2.tm_mon -= 1;
-                        endUtc = timegm(&tm2) + 86399;
+                }
+
+                // Pre-flight check for Python + matplotlib/numpy + pdflatex before Stage 1
+                {
+                    const std::string pyCheckBin =
+                        std::filesystem::exists(".venv/bin/python3") ? ".venv/bin/python3" : "python3";
+                    const auto mplCheck = earth::runProcess(
+                        {pyCheckBin, "-c", "import matplotlib, numpy"}, &solarCancelFlag, 10);
+                    const auto texCheck = earth::runProcess(
+                        {"pdflatex", "--version"}, &solarCancelFlag, 10);
+                    if (!mplCheck.launched || mplCheck.exitCode != 0 ||
+                        !texCheck.launched || texCheck.exitCode != 0) {
+                        std::lock_guard<std::mutex> lock(solarSyncMutex);
+                        solarSyncRunning = false;
+                        solarSyncProgress = 0.0f;
+                        solarSyncStatus =
+                            (!mplCheck.launched || mplCheck.exitCode != 0)
+                                ? "Pre-flight failed: python3 with matplotlib & numpy required."
+                                : "Pre-flight failed: pdflatex not found in PATH.";
+                        return;
                     }
                 }
 
@@ -3040,8 +3079,10 @@ int main(int argc, char *argv[]) {
                     std::filesystem::copy_options::overwrite_existing, copyEc);
                 const std::string pyBin =
                     std::filesystem::exists(".venv/bin/python3") ? ".venv/bin/python3" : "python3";
+                const std::string reportScript =
+                    resolveResourcePath("scripts/build_solar_report.py");
                 const earth::ProcessResult procRes = earth::runProcess(
-                    {pyBin, "scripts/build_solar_report.py", jsonPath, "-o", pdfPath.string()},
+                    {pyBin, reportScript, jsonPath, "-o", pdfPath.string()},
                     &solarCancelFlag, 300);
 
                 std::lock_guard<std::mutex> lock(solarSyncMutex);
@@ -3129,6 +3170,10 @@ int main(int argc, char *argv[]) {
                     if (solarState.houseFrameAlignMode) {
                         solarState.houseFrameAlignMode = false;
                         solarState.houseDragMode = 0;
+                    } else if (solarState.open && !solarState.running) {
+                        solarState.open = false;
+                    } else if (inspector.open) {
+                        inspector.open = false;
                     } else if (exportSync.active.load(
                                    std::memory_order_acquire) ||
                                solarState.running) {
@@ -3149,9 +3194,10 @@ int main(int argc, char *argv[]) {
                                 : UnitSystem::Metric;
                     break;
                 case SDLK_V:
-                    if (datasetRegistry.size() >= 2) {
+                    if (!datasetRegistry.empty()) {
                         controls.activeDatasetIndex =
-                            (controls.activeDatasetIndex == 0) ? 1 : 0;
+                            (controls.activeDatasetIndex + 1) %
+                            static_cast<int>(datasetRegistry.size());
                         controls.datasetChanged = true;
                     }
                     break;
@@ -4912,8 +4958,12 @@ int main(int argc, char *argv[]) {
             const glm::dvec3 east = camera.localEast();
             const glm::dvec3 north = camera.localNorth();
             const glm::dvec3 normal = camera.surfaceNormal();
-            const glm::vec3 sunDir =
-                glm::normalize(glm::vec3(1.4f, 0.8f, 1.1f));
+            const SolarAngles liveSun =
+                computeSolarAngles(0.0, 0.0, static_cast<int64_t>(std::time(nullptr)));
+            const glm::vec3 sunDir = glm::normalize(glm::vec3(
+                static_cast<float>(liveSun.sunEnu.z),
+                static_cast<float>(liveSun.sunEnu.y),
+                static_cast<float>(-liveSun.sunEnu.x)));
 
             const GridSelection grid =
                 selectGridSteps(camera.visibleVerticalDegrees());

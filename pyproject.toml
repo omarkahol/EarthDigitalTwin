@@ -1,7 +1,7 @@
 [project]
 name = "earth"
 version = "0.1.0"
-description = "Add your description here"
+description = "Vector plotting and LaTeX pre-feasibility report builder for the earth geospatial & hybrid energy engine"
 readme = "README.md"
 authors = [
     { name = "Omar Kahol", email = "omar.kahol@yahoo.com" }

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install core dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libcurl4-openssl-dev zlib1g-dev libglm-dev python3
+      - name: Configure & build earth_core + earth-cli + unit tests
+        run: |
+          cmake -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/ci -j
+      - name: Run offline CTest suite
+        run: ctest --test-dir build/ci --output-on-failure
+      - name: Run earth-cli E2E smoke test
+        run: |
+          ./build/ci/earth-cli vws --lat 46.04 --lon 12.53 --offline-synthetic --format csv -o /tmp/ci_vws.csv
+          ./build/ci/earth-cli hybrid --lat 46.04 --lon 12.53 --pv-kwp 500 --wind-kw 1000 --bess-kwh 500 --grid-kw 800 --load-kwh 800000 --offline-synthetic -o /tmp/ci_hybrid.json
+          python3 -c 'import json; d=json.load(open("/tmp/ci_hybrid.json")); assert d["schema_version"]==2 and d["wind"]["net_kwh"]>0'
+
+  macos-full:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: brew install sdl3 freetype glm curl pkg-config
+      - name: Build release (GUI + CLI)
+        run: make MODE=release -j4 all
+      - name: Run ASan/UBSan unit tests
+        run: make MODE=san -j4 test-unit
+      - name: Run TSan unit tests
+        run: make MODE=tsan -j4 test-unit
+      - name: Python syntax check
+        run: python3 -m py_compile scripts/build_solar_report.py scripts/report_narrative.py scripts/report_diagrams.py scripts/plot_export.py
