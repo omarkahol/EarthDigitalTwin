@@ -1903,6 +1903,23 @@ int main(int argc, char *argv[]) {
         inspectProgress.dirty = true;
     };
     std::thread inspectThread([&]() {
+        struct CachedInspectModel {
+            bool valid{false};
+            double centerLat{0.0};
+            double centerLon{0.0};
+            int64_t ts{0};
+            std::chrono::steady_clock::time_point builtAt{};
+            std::shared_ptr<IDataset> ds;
+            std::shared_ptr<const std::vector<DataPoint>> rawPoints;
+            OverlayBaselineConfig baseCfg{};
+            VariogramParams baseVp{};
+            bool allowAutoRange{true};
+            std::vector<DataPoint> mergedPts;
+            std::unique_ptr<LocalKriging> localModel;
+            double localRho{0.0};
+        };
+        CachedInspectModel inspectCache;
+
         while (true) {
             InspectRequest req;
             {
@@ -1942,113 +1959,197 @@ int main(int argc, char *argv[]) {
                 continue;
             }
 
-            // Stage 2: Zoom-independent local station fetch + local cloud patch
-            reportInspectProgress(req.seq, 0.35f,
-                                  "Fetching local weather stations...");
-            constexpr double kPi = 3.14159265358979323846;
-            const double halfLat = 1.5;
-            const double halfLon = std::clamp(
-                1.5 / std::max(0.2, std::cos(req.hitLat * kPi / 180.0)), 1.5,
-                10.0);
-            const double localMinLat = std::max(-85.0, req.hitLat - halfLat);
-            const double localMaxLat = std::min(85.0, req.hitLat + halfLat);
-            const double localMinLon = std::max(-180.0, req.hitLon - halfLon);
-            const double localMaxLon = std::min(180.0, req.hitLon + halfLon);
-
-            std::vector<DataPoint> mergedPts;
-            if (req.ds && req.baseCfg.useSensorData &&
-                req.baseCfg.mode != BaselineMode::CloudCover) {
-                std::vector<DataPoint> localPts;
-                {
-                    std::lock_guard<std::mutex> fetchLock(viewportFetchMutex);
-                    req.ds->fetchViewportGrid(localMinLat, localMaxLat,
-                                              localMinLon, localMaxLon,
-                                              ".cache/data", localPts);
-                }
-                if (std::dynamic_pointer_cast<MultiVarDataset>(req.ds) &&
-                    !localPts.empty()) {
-                    mergedPts = std::move(localPts);
-                } else {
-                    if (req.rawPoints) {
-                        mergedPts = *req.rawPoints;
-                    }
-                    mergedPts.insert(mergedPts.end(), localPts.begin(),
-                                     localPts.end());
-                }
-            } else if (req.rawPoints) {
-                mergedPts = *req.rawPoints;
-            }
-            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
-                continue;
-            }
-
-            if ((req.baseCfg.mode == BaselineMode::SolarClearSky &&
-                 req.baseCfg.solarUseCloudBaseline) ||
-                req.baseCfg.mode == BaselineMode::CloudCover) {
-                if (cloudBaseline) {
-                    cloudBaseline->refreshLocalPatchSync(
-                        localMinLat, localMaxLat, localMinLon, localMaxLon);
-                }
-            }
-            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
-                continue;
-            }
-
-            // Stage 3: Detrend & QC local stations at 1 km resolution
-            reportInspectProgress(req.seq, 0.65f,
-                                  "Detrending & QC local stations...");
-            const GeoBounds localBounds{localMinLat, localMaxLat, localMinLon,
-                                        localMaxLon};
-            double localRho = req.baseCfg.solarCloudRho;
-            std::vector<KrigingSample> localSamples;
-            if (req.baseCfg.useSensorData &&
-                req.baseCfg.mode != BaselineMode::CloudCover &&
-                !mergedPts.empty()) {
-                localSamples = buildDetrendedSamples(
-                    mergedPts, req.baseCfg.mode, chelsaBaseline, windBaseline,
-                    req.ts, false, &localBounds, elevationService,
-                    cloudBaseline, req.baseCfg.solarUseCloudBaseline,
-                    &localRho);
-                applySpatialMadQc(localSamples, req.baseCfg.mode);
-            }
-            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
-                continue;
-            }
+            // Check if cached local stations & fitted Kriging model can be reused
+            const double cacheDistKm =
+                inspectCache.valid
+                    ? kriging_math::chordalDistance(
+                          kriging_math::latLonToUnitSphere(req.hitLat,
+                                                           req.hitLon),
+                          kriging_math::latLonToUnitSphere(
+                              inspectCache.centerLat, inspectCache.centerLon)) *
+                          6371.0
+                    : 1e9;
+            const double cacheAgeSec =
+                inspectCache.valid
+                    ? std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() -
+                          inspectCache.builtAt)
+                          .count()
+                    : 1e9;
+            const bool cacheHit =
+                inspectCache.valid && cacheDistKm <= 25.0 &&
+                cacheAgeSec < 300.0 && req.ds == inspectCache.ds &&
+                req.rawPoints == inspectCache.rawPoints &&
+                req.ts == inspectCache.ts &&
+                req.allowAutoRange == inspectCache.allowAutoRange &&
+                req.baseCfg.mode == inspectCache.baseCfg.mode &&
+                req.baseCfg.useSensorData == inspectCache.baseCfg.useSensorData &&
+                req.baseCfg.solarUseCloudBaseline ==
+                    inspectCache.baseCfg.solarUseCloudBaseline &&
+                req.baseCfg.solarTerrainTilted ==
+                    inspectCache.baseCfg.solarTerrainTilted &&
+                req.baseCfg.cloudLayerMode ==
+                    inspectCache.baseCfg.cloudLayerMode &&
+                req.baseCfg.windHubHeight100m ==
+                    inspectCache.baseCfg.windHubHeight100m &&
+                req.baseVp.kernel == inspectCache.baseVp.kernel &&
+                req.baseVp.rangeKm == inspectCache.baseVp.rangeKm &&
+                req.baseVp.sill == inspectCache.baseVp.sill &&
+                req.baseVp.nugget == inspectCache.baseVp.nugget &&
+                req.baseVp.timeRangeHours ==
+                    inspectCache.baseVp.timeRangeHours;
 
             OverlayBaselineConfig localBaseCfg = req.baseCfg;
-            if (req.baseCfg.mode == BaselineMode::SolarClearSky) {
-                localBaseCfg.solarCloudRho = localRho;
-            }
-
-            // Stage 4: Fit dedicated local Kriging model & reconstruct
-            reportInspectProgress(req.seq, 0.85f,
-                                  "Fitting local kriging model...");
             KrigingResult detRaw{};
-            if (localBaseCfg.useSensorData && !localSamples.empty()) {
-                LocalKriging localModel;
-                const ElevationPrior ep =
-                    elevationPriorForMode(localBaseCfg.mode, req.cfg);
-                const LocalKriging::HyperparamPriors priors =
-                    hyperparamPriorsForMode(localBaseCfg.mode);
-                VariogramParams localVp = req.baseVp;
-                localVp.timeRangeHours = priors.timeRangeMeanHours;
-                localModel.build(localSamples, localVp, ep);
-                if (req.allowAutoRange && localSamples.size() >= 12) {
-                    VariogramParams fittedLocal = localModel.fitVariogramLOOCV(
-                        req.hitLat, req.hitLon, priors);
-                    if (fittedLocal.timeRangeHours <= 0.0) {
-                        fittedLocal.timeRangeHours = priors.timeRangeMeanHours;
-                        localModel.setVariogramParams(fittedLocal);
+
+            if (cacheHit) {
+                reportInspectProgress(req.seq, 0.85f,
+                                      "Querying cached kriging model...");
+                if (localBaseCfg.mode == BaselineMode::SolarClearSky) {
+                    localBaseCfg.solarCloudRho = inspectCache.localRho;
+                }
+                if (localBaseCfg.useSensorData && inspectCache.localModel) {
+                    detRaw = (req.ts > 0)
+                                 ? inspectCache.localModel->querySpatioTemporalAt(
+                                       req.hitLat, req.hitLon, detElev, req.ts,
+                                       24)
+                                 : inspectCache.localModel->query(
+                                       req.hitLat, req.hitLon, detElev, 24);
+                } else {
+                    detRaw = queryModelOrBaseline(nullptr, localBaseCfg,
+                                                  req.hitLat, req.hitLon,
+                                                  detElev);
+                }
+            } else {
+                // Stage 2: Zoom-independent local station fetch + local cloud patch
+                reportInspectProgress(req.seq, 0.35f,
+                                      "Fetching local weather stations...");
+                constexpr double kPi = 3.14159265358979323846;
+                const double halfLat = 1.5;
+                const double halfLon = std::clamp(
+                    1.5 / std::max(0.2, std::cos(req.hitLat * kPi / 180.0)), 1.5,
+                    10.0);
+                const double localMinLat = std::max(-85.0, req.hitLat - halfLat);
+                const double localMaxLat = std::min(85.0, req.hitLat + halfLat);
+                const double localMinLon = std::max(-180.0, req.hitLon - halfLon);
+                const double localMaxLon = std::min(180.0, req.hitLon + halfLon);
+
+                std::vector<DataPoint> mergedPts;
+                if (req.ds && req.baseCfg.useSensorData &&
+                    req.baseCfg.mode != BaselineMode::CloudCover) {
+                    std::vector<DataPoint> localPts;
+                    {
+                        std::lock_guard<std::mutex> fetchLock(
+                            viewportFetchMutex);
+                        req.ds->fetchViewportGrid(localMinLat, localMaxLat,
+                                                  localMinLon, localMaxLon,
+                                                  ".cache/data", localPts);
+                    }
+                    if (std::dynamic_pointer_cast<MultiVarDataset>(req.ds) &&
+                        !localPts.empty()) {
+                        mergedPts = std::move(localPts);
+                    } else {
+                        if (req.rawPoints) {
+                            mergedPts = *req.rawPoints;
+                        }
+                        mergedPts.insert(mergedPts.end(), localPts.begin(),
+                                         localPts.end());
+                    }
+                } else if (req.rawPoints) {
+                    mergedPts = *req.rawPoints;
+                }
+                if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                    continue;
+                }
+
+                if ((req.baseCfg.mode == BaselineMode::SolarClearSky &&
+                     req.baseCfg.solarUseCloudBaseline) ||
+                    req.baseCfg.mode == BaselineMode::CloudCover) {
+                    if (cloudBaseline) {
+                        cloudBaseline->refreshLocalPatchSync(
+                            localMinLat, localMaxLat, localMinLon, localMaxLon);
                     }
                 }
-                detRaw = (req.ts > 0)
-                             ? localModel.querySpatioTemporalAt(
-                                   req.hitLat, req.hitLon, detElev, req.ts, 24)
-                             : localModel.query(req.hitLat, req.hitLon, detElev,
-                                                24);
-            } else {
-                detRaw = queryModelOrBaseline(nullptr, localBaseCfg, req.hitLat,
-                                              req.hitLon, detElev);
+                if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                    continue;
+                }
+
+                // Stage 3: Detrend & QC local stations at 1 km resolution
+                reportInspectProgress(req.seq, 0.65f,
+                                      "Detrending & QC local stations...");
+                const GeoBounds localBounds{localMinLat, localMaxLat,
+                                            localMinLon, localMaxLon};
+                double localRho = req.baseCfg.solarCloudRho;
+                std::vector<KrigingSample> localSamples;
+                if (req.baseCfg.useSensorData &&
+                    req.baseCfg.mode != BaselineMode::CloudCover &&
+                    !mergedPts.empty()) {
+                    localSamples = buildDetrendedSamples(
+                        mergedPts, req.baseCfg.mode, chelsaBaseline,
+                        windBaseline, req.ts, false, &localBounds,
+                        elevationService, cloudBaseline,
+                        req.baseCfg.solarUseCloudBaseline, &localRho);
+                    applySpatialMadQc(localSamples, req.baseCfg.mode);
+                }
+                if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                    continue;
+                }
+
+                if (req.baseCfg.mode == BaselineMode::SolarClearSky) {
+                    localBaseCfg.solarCloudRho = localRho;
+                }
+
+                // Stage 4: Fit dedicated local Kriging model & reconstruct
+                reportInspectProgress(req.seq, 0.85f,
+                                      "Fitting local kriging model...");
+                std::unique_ptr<LocalKriging> localModel;
+                if (localBaseCfg.useSensorData && !localSamples.empty()) {
+                    localModel = std::make_unique<LocalKriging>();
+                    const ElevationPrior ep =
+                        elevationPriorForMode(localBaseCfg.mode, req.cfg);
+                    const LocalKriging::HyperparamPriors priors =
+                        hyperparamPriorsForMode(localBaseCfg.mode);
+                    VariogramParams localVp = req.baseVp;
+                    localVp.timeRangeHours = priors.timeRangeMeanHours;
+                    localModel->build(localSamples, localVp, ep);
+                    if (req.allowAutoRange && localSamples.size() >= 12) {
+                        VariogramParams fittedLocal =
+                            localModel->fitVariogramLOOCV(
+                                req.hitLat, req.hitLon, priors);
+                        if (fittedLocal.timeRangeHours <= 0.0) {
+                            fittedLocal.timeRangeHours =
+                                priors.timeRangeMeanHours;
+                            localModel->setVariogramParams(fittedLocal);
+                        }
+                    }
+                    detRaw = (req.ts > 0)
+                                 ? localModel->querySpatioTemporalAt(
+                                       req.hitLat, req.hitLon, detElev, req.ts,
+                                       24)
+                                 : localModel->query(req.hitLat, req.hitLon,
+                                                     detElev, 24);
+                } else {
+                    detRaw = queryModelOrBaseline(nullptr, localBaseCfg,
+                                                  req.hitLat, req.hitLon,
+                                                  detElev);
+                }
+                if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                    continue;
+                }
+
+                inspectCache.valid = true;
+                inspectCache.centerLat = req.hitLat;
+                inspectCache.centerLon = req.hitLon;
+                inspectCache.ts = req.ts;
+                inspectCache.builtAt = std::chrono::steady_clock::now();
+                inspectCache.ds = req.ds;
+                inspectCache.rawPoints = req.rawPoints;
+                inspectCache.baseCfg = req.baseCfg;
+                inspectCache.baseVp = req.baseVp;
+                inspectCache.allowAutoRange = req.allowAutoRange;
+                inspectCache.mergedPts = std::move(mergedPts);
+                inspectCache.localModel = std::move(localModel);
+                inspectCache.localRho = localRho;
             }
             if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
                 continue;
@@ -2058,11 +2159,11 @@ int main(int argc, char *argv[]) {
                 localBaseCfg, detRaw, req.hitLat, req.hitLon, detElev, req.ts,
                 computedHp ? &hp : nullptr, false);
             if (localBaseCfg.mode == BaselineMode::SolarClearSky &&
-                detRec.mean <= 0.0 && !mergedPts.empty()) {
+                detRec.mean <= 0.0 && !inspectCache.mergedPts.empty()) {
                 const glm::dvec3 qUnit =
                     kriging_math::latLonToUnitSphere(req.hitLat, req.hitLon);
                 double minChord = 1e9;
-                for (const auto &rp : mergedPts) {
+                for (const auto &rp : inspectCache.mergedPts) {
                     const double d = kriging_math::chordalDistance(
                         qUnit,
                         kriging_math::latLonToUnitSphere(rp.latDeg, rp.lonDeg));
@@ -4913,7 +5014,9 @@ int main(int argc, char *argv[]) {
             hudState.viewportWidth = static_cast<float>(logicalW);
             hudState.viewportHeight = static_cast<float>(logicalH);
 
-            std::vector<HudVertex> hudVerts = buildHudGeometry(hudState);
+            const std::vector<HudVertex> hudOverlayVerts =
+                buildHudGeometry(hudState);
+            std::vector<HudVertex> hudVerts;
             if (controls.showStations && controls.useSensorData &&
                 currentRawPoints && !currentRawPoints->empty()) {
                 const int64_t refNowTs =
@@ -4926,6 +5029,15 @@ int main(int argc, char *argv[]) {
                     hudVerts, camera, logicalW, logicalH, *currentRawPoints,
                     controls.minVal, controls.maxVal, refNowTs, staleAgeSec);
             }
+            const size_t maxStationVerts =
+                (kMaxHudVertices > hudOverlayVerts.size())
+                    ? ((kMaxHudVertices - hudOverlayVerts.size()) / 3) * 3
+                    : 0;
+            if (hudVerts.size() > maxStationVerts) {
+                hudVerts.resize(maxStationVerts);
+            }
+            hudVerts.insert(hudVerts.end(), hudOverlayVerts.begin(),
+                            hudOverlayVerts.end());
             const uint32_t hudVertCount = static_cast<uint32_t>(
                 std::min<size_t>(hudVerts.size(), kMaxHudVertices));
 
