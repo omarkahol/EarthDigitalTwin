@@ -79,7 +79,8 @@ GUI_ONLY_SRCS   := $(SRC_DIR)/main.cpp \
                    $(SRC_DIR)/tile_geometry.cpp \
                    $(SRC_DIR)/wind_particles.cpp \
                    $(SRC_DIR)/data_overlay.cpp
-CORE_SOURCES    := $(filter-out $(GUI_ONLY_SRCS),$(SOURCES))
+CLI_SRC         := $(SRC_DIR)/cli_main.cpp
+CORE_SOURCES    := $(filter-out $(GUI_ONLY_SRCS) $(CLI_SRC),$(SOURCES))
 GUI_SOURCES     := $(filter $(GUI_ONLY_SRCS),$(SOURCES))
 
 IMGUI_DIR       := $(LIB_DIR)/imgui
@@ -88,6 +89,7 @@ IMGUI_SOURCES   := $(wildcard $(IMGUI_DIR)/*.cpp)
 OBJ_DIR         := $(BUILD_ROOT)/$(MODE)/obj
 OUT_DIR         := $(OUT_ROOT)/$(MODE)
 BINARY          := $(OUT_DIR)/$(TARGET)
+CLI_BINARY      := $(OUT_DIR)/$(TARGET)-cli
 CORE_LIB        := $(BUILD_ROOT)/$(MODE)/libearth_core.a
 
 CORE_OBJECTS    := $(patsubst $(SRC_DIR)/%.cpp,$(OBJ_DIR)/%.o,$(CORE_SOURCES))
@@ -101,15 +103,18 @@ UNIT_TEST_SRCS  := $(wildcard \
                      $(TEST_DIR)/test_phase1_hardening.cpp \
                      $(TEST_DIR)/test_math_rigor.cpp \
                      $(TEST_DIR)/test_phase3_credibility.cpp \
+                     $(TEST_DIR)/test_vws_and_hybrid.cpp \
                      $(TEST_DIR)/test_multifidelity_and_providers.cpp \
                      $(TEST_DIR)/test_data_layers.cpp \
                      $(TEST_DIR)/test_solar_pv_analysis.cpp)
 AUDIT_SRC       := $(TEST_DIR)/baseline_audit.cpp
 AUDIT_BIN       := $(OUT_DIR)/baseline_audit
 
-.PHONY: all debug release san tsan app run test test-unit audit compdb format info clean distclean help
+.PHONY: all cli debug release san tsan app run test test-unit audit compdb format info clean distclean help
 
-all: $(BINARY)
+all: $(BINARY) $(CLI_BINARY)
+
+cli: $(CLI_BINARY)
 
 debug:
 	@$(MAKE) --no-print-directory MODE=debug all
@@ -130,6 +135,10 @@ $(CORE_LIB): $(CORE_OBJECTS)
 $(BINARY): $(GUI_OBJECTS) $(IMGUI_OBJECTS) $(CORE_LIB)
 	@mkdir -p $(dir $@)
 	$(CXX_CMD) $(CXXFLAGS) $(GUI_OBJECTS) $(IMGUI_OBJECTS) $(CORE_LIB) -o $@ $(LDFLAGS) $(LIBS)
+
+$(CLI_BINARY): $(CLI_SRC) $(CORE_LIB)
+	@mkdir -p $(dir $@)
+	$(CXX_CMD) $(CXXFLAGS) $(CORE_INCLUDES) $(CLI_SRC) $(CORE_LIB) -o $@ $(LDFLAGS) $(CORE_LIBS)
 
 $(CORE_OBJECTS): $(OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp
 	@mkdir -p $(dir $@)

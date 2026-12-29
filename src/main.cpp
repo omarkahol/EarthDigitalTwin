@@ -3019,12 +3019,25 @@ int main(int argc, char *argv[]) {
                 // Stage 4: Invoke Python report builder (no shell)
                 setStage(0.80f, "Stage 4/5: Rendering vector PDFs & compiling LaTeX report...");
                 std::filesystem::create_directories(cfgSnap.outputDir);
+                const std::time_t nowRun = std::time(nullptr);
+                std::tm runUtc{};
+                gmtime_r(&nowRun, &runUtc);
+                char tsSuffix[32];
+                std::snprintf(tsSuffix, sizeof(tsSuffix), "%04d%02d%02d_%02d%02d%02d",
+                              runUtc.tm_year + 1900, runUtc.tm_mon + 1, runUtc.tm_mday,
+                              runUtc.tm_hour, runUtc.tm_min, runUtc.tm_sec);
                 std::ostringstream pdfNameOss;
                 pdfNameOss << std::fixed << std::setprecision(3)
                            << "solar_report_" << cfgSnap.latDeg << "_" << cfgSnap.lonDeg
-                           << "_" << startStr << "_" << endStr << ".pdf";
+                           << "_" << startStr << "_" << endStr << "_" << tsSuffix << ".pdf";
                 const std::filesystem::path pdfPath =
                     std::filesystem::path(cfgSnap.outputDir) / pdfNameOss.str();
+                std::filesystem::path pairedJsonPath = pdfPath;
+                pairedJsonPath.replace_extension(".json");
+                std::error_code copyEc;
+                std::filesystem::copy_file(
+                    jsonPath, pairedJsonPath,
+                    std::filesystem::copy_options::overwrite_existing, copyEc);
                 const std::string pyBin =
                     std::filesystem::exists(".venv/bin/python3") ? ".venv/bin/python3" : "python3";
                 const earth::ProcessResult procRes = earth::runProcess(

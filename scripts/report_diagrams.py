@@ -1264,7 +1264,8 @@ def make_fig_vector_site_map(
         for dx in range(-2, 3):
             for dy in range(-2, 3):
                 tx, ty = cx + dx, cy + dy
-                pbf_path = cdir / f"{zoom}_{tx}_{ty}.pbf"
+                cpp_pbf = Path(f".cache/tiles/openfreemap/{zoom}/{tx}/{ty}.pbf")
+                pbf_path = cpp_pbf if cpp_pbf.exists() else (cdir / f"{zoom}_{tx}_{ty}.pbf")
                 if not pbf_path.exists():
                     url = tile_url_tmpl.format(z=zoom, x=tx, y=ty)
                     try:
