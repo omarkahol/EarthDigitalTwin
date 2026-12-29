@@ -1,0 +1,5055 @@
+#include "camera.hpp"
+#include "chelsa_baseline.hpp"
+#include "cloud_baseline.hpp"
+#include "data_overlay.hpp"
+#include "dataset.hpp"
+#include "elevation.hpp"
+#include "europe_providers.hpp"
+#include "http_utils.hpp"
+#include "hud.hpp"
+#include "kriging.hpp"
+#include "label_renderer.hpp"
+#include "map_style.hpp"
+#include "mini_json.hpp"
+#include "multifidelity.hpp"
+#include "pmtiles_source.hpp"
+#include "solar_baseline.hpp"
+#include "solar_mcp.hpp"
+#include "solar_pv_analysis.hpp"
+#include "station_provider.hpp"
+#include "tile_atlas.hpp"
+#include "tile_cache.hpp"
+#include "tile_id.hpp"
+#include "tile_source.hpp"
+#include "ui_overlay.hpp"
+#include "wind_baseline.hpp"
+
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#include <glm/glm.hpp>
+
+#include "stb_image.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+constexpr int kWindowWidth = 1280;
+constexpr int kWindowHeight = 720;
+constexpr uint32_t kMaxHudVertices = 262144; // supports HUD + 21,000+ station markers
+
+#ifdef DEBUG
+constexpr bool kGpuDebugMode = true;
+#else
+constexpr bool kGpuDebugMode = false;
+#endif
+
+struct SphereUniforms {
+    glm::vec4 camEast;
+    glm::vec4 camNorth;
+    glm::vec4 camNormal;
+    glm::vec4 lightDir;
+    glm::vec4 gridParams;
+    glm::vec4 phaseMajor;
+    glm::vec4 phaseMinor;
+    glm::vec4 tileParams;
+    glm::vec4 tileCenter;
+    glm::vec4 oceanFallback;
+    glm::vec4 polarNorth;
+    glm::vec4 polarSouth;
+    glm::vec4 dataParams;   // x = showOverlay, y = showUncFade, z = minVal, w = maxVal
+    glm::vec4 dataExtra;    // x = uncFadeScale, y = hasLocalPatch, z = inspectorOpen, w = 0
+    glm::vec4 localBounds;  // x = minLon, y = maxLon, z = minLat, w = maxLat
+    glm::vec4 inspectorPin; // x = latDeg, y = lonDeg, z = 0, w = 0
+};
+
+struct HudUniforms {
+    glm::vec2 viewportSize;
+    glm::vec2 pad;
+};
+
+constexpr double kGridStepsDeg[] = {
+    30.0,   15.0,   5.0,    2.0,    1.0,    0.5,    0.2,    0.1,   0.05,
+    0.02,   0.01,   0.005,  0.002,  0.001,  0.0005, 0.0002, 0.0001,
+};
+
+struct GridSelection {
+    double majorDeg;
+    double minorDeg;
+    float minorFade;
+};
+
+GridSelection selectGridSteps(double visibleVerticalDeg) {
+    const double targetStep = std::max(visibleVerticalDeg / 5.5, 0.00005);
+    const size_t n = std::size(kGridStepsDeg);
+
+    size_t majorIdx = n - 1;
+    for (size_t i = 0; i < n; ++i) {
+        if (kGridStepsDeg[i] >= targetStep) {
+            majorIdx = i;
+        } else {
+            break;
+        }
+    }
+
+    const double majorDeg = kGridStepsDeg[majorIdx];
+    const double minorDeg =
+        (majorIdx + 1 < n) ? kGridStepsDeg[majorIdx + 1] : majorDeg * 0.5;
+
+    const double denom = std::log(majorDeg) - std::log(minorDeg);
+    const double t =
+        (denom > 0.0)
+            ? std::clamp((std::log(majorDeg) - std::log(targetStep)) / denom,
+                         0.0, 1.0)
+            : 0.0;
+    const double s = std::clamp((t - 0.15) / 0.80, 0.0, 1.0);
+    const float minorFade = static_cast<float>(s * s * (3.0 - 2.0 * s));
+
+    return {majorDeg, minorDeg, minorFade};
+}
+
+std::string loadTextFile(const std::string &path) {
+    std::ifstream file(path, std::ios::in | std::ios::binary);
+    if (!file) return {};
+    std::ostringstream ss;
+    ss << file.rdbuf();
+    return ss.str();
+}
+
+// Detrends physical observations into Kriging latent space (CHELSA anomaly,
+// Solar clearness index K_t, or Wind log-ratio r).
+std::vector<KrigingSample> buildDetrendedSamples(
+    const std::vector<DataPoint> &pts, BaselineMode mode,
+    const std::shared_ptr<const ChelsaBaseline> &chelsa,
+    const std::shared_ptr<const WindBaseline> &wind, int64_t fallbackTimestamp,
+    bool useCoarseGlobal = true,
+    const GeoBounds *fineBounds = nullptr,
+    const std::shared_ptr<ElevationService> &elevation = nullptr,
+    const std::shared_ptr<const CloudBaseline> &cloud = nullptr,
+    bool solarUseCloud = false, double *outCloudRho = nullptr) {
+    std::vector<KrigingSample> out;
+    if (pts.empty()) {
+        return out;
+    }
+
+    if (mode == BaselineMode::None) {
+        out.reserve(pts.size());
+        for (const auto &p : pts) {
+            out.push_back({p.latDeg, p.lonDeg, p.elevationM, p.value,
+                           p.timestampSec, p.stationId, p.noiseVar});
+        }
+        return out;
+    }
+
+    if (mode == BaselineMode::SolarClearSky) {
+        out.reserve(pts.size());
+        constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+        struct SolarPre {
+            double lat;
+            double lon;
+            double elev;
+            int64_t ts;
+            double ktObs;
+            double ktCloud;
+            bool hasCloud;
+            double noiseVar;
+            uint8_t qTier;
+            std::string stationId;
+        };
+        struct OfficialRef {
+            double lat;
+            double lon;
+            double ktObs;
+        };
+        std::vector<SolarPre> pre;
+        pre.reserve(pts.size());
+        std::vector<OfficialRef> officialRefs;
+        std::unordered_map<std::string, HorizonProfile> stationHorizons;
+        std::unordered_map<std::string, double> stationElevs;
+
+        for (const auto &p : pts) {
+            const int64_t ts =
+                (p.timestampSec > 0) ? p.timestampSec : fallbackTimestamp;
+            const SolarAngles sun =
+                computeSolarAngles(p.latDeg, p.lonDeg, ts);
+            if (sun.elevRad < 5.0 * kDegToRad) {
+                continue; // exclude twilight observations to prevent 0/0 K_t blowup
+            }
+            double stElev = p.elevationM;
+            if (elevation && std::abs(stElev) < 0.5) {
+                if (!p.stationId.empty()) {
+                    auto [it, ins] = stationElevs.emplace(p.stationId, 0.0);
+                    if (ins) {
+                        it->second = std::max(
+                            0.0, elevation->sampleGlobal(p.latDeg, p.lonDeg));
+                    }
+                    stElev = it->second;
+                } else {
+                    stElev =
+                        std::max(0.0, elevation->sampleGlobal(p.latDeg, p.lonDeg));
+                }
+            }
+            HorizonProfile stHp{};
+            if (elevation && fineBounds &&
+                p.latDeg >= fineBounds->minLat &&
+                p.latDeg <= fineBounds->maxLat &&
+                p.lonDeg >= fineBounds->minLon &&
+                p.lonDeg <= fineBounds->maxLon) {
+                if (!p.stationId.empty()) {
+                    auto it = stationHorizons.find(p.stationId);
+                    if (it == stationHorizons.end()) {
+                        it = stationHorizons
+                                 .emplace(p.stationId,
+                                          computeHorizonProfile(
+                                              p.latDeg, p.lonDeg, *elevation))
+                                 .first;
+                    }
+                    stHp = it->second;
+                } else {
+                    stHp = computeHorizonProfile(p.latDeg, p.lonDeg, *elevation);
+                }
+            }
+            const ClearSkyResult cs =
+                evaluateClearSky(p.latDeg, p.lonDeg, stElev, ts, stHp, false);
+            if (cs.inShadow && cs.ghi < 30.0) {
+                continue; // skip deeply shadowed stations for K_t kriging
+            }
+            if (cs.ghi < 25.0) {
+                continue; // skip nighttime / low-irradiance stations for K_t kriging
+            }
+            const double ktObs = toClearnessIndex(p.value, cs.ghi);
+            double ktCloud = 1.0;
+            bool hasCloud = false;
+            if (solarUseCloud && cloud) {
+                const CloudSample csCloud =
+                    cloud->sample(p.latDeg, p.lonDeg, ts);
+                if (csCloud.valid) {
+                    const SolarAngles sa =
+                        computeSolarAngles(p.latDeg, p.lonDeg, ts);
+                    const double sinElev =
+                        std::sin(std::max(0.0, sa.elevRad));
+                    const double albedo = estimateSurfaceAlbedo(
+                        p.latDeg, stElev,
+                        ChelsaBaseline::dayOfYearFromTimestamp(ts));
+                    ktCloud = evaluateCloudTransmission(
+                                  csCloud.low, csCloud.mid, csCloud.high,
+                                  sinElev, albedo)
+                                  .ktCloud;
+                    hasCloud = true;
+                }
+            }
+            double ktNoiseVar =
+                std::clamp(p.noiseVar / (cs.ghi * cs.ghi), 0.001, 0.05);
+            if (p.qualityTier == 0) {
+                ktNoiseVar = std::max(ktNoiseVar, 0.015);
+            } else if (p.qualityTier >= 2) {
+                officialRefs.push_back({p.latDeg, p.lonDeg, ktObs});
+            }
+            pre.push_back({p.latDeg, p.lonDeg, stElev, ts, ktObs, ktCloud,
+                           hasCloud, ktNoiseVar, p.qualityTier, p.stationId});
+        }
+
+        // Solar CrowdQC: reject shaded/over-reading CitizenIoT vs nearby official
+        std::vector<SolarPre> filtered;
+        filtered.reserve(pre.size());
+        for (const auto &sp : pre) {
+            if (sp.qTier == 0 && !officialRefs.empty()) {
+                std::vector<double> nearKt;
+                const double cosLat =
+                    std::max(0.15, std::cos(sp.lat * kDegToRad));
+                for (const auto &ref : officialRefs) {
+                    const double dLatKm = (ref.lat - sp.lat) * 111.32;
+                    if (std::abs(dLatKm) > 40.0) continue;
+                    const double dLonKm =
+                        std::remainder(ref.lon - sp.lon, 360.0) * 111.32 *
+                        cosLat;
+                    if (dLatKm * dLatKm + dLonKm * dLonKm <= 40.0 * 40.0) {
+                        nearKt.push_back(ref.ktObs);
+                    }
+                }
+                if (!nearKt.empty()) {
+                    std::sort(nearKt.begin(), nearKt.end());
+                    const double ktRef = nearKt[nearKt.size() / 2];
+                    if (sp.ktObs < ktRef - 0.35 || sp.ktObs > ktRef + 0.35) {
+                        continue; // shaded or faulty citizen solar sensor
+                    }
+                }
+            }
+            filtered.push_back(sp);
+        }
+
+        // Fit empirical cloud-trust weight rho in [0, 1]
+        double rho = 1.0;
+        if (solarUseCloud && cloud) {
+            std::vector<double> l2Anom, l1Anom, l1W;
+            for (const auto &sp : filtered) {
+                if (!sp.hasCloud) continue;
+                l2Anom.push_back(sp.ktObs - 1.0);
+                l1Anom.push_back(sp.ktCloud - 1.0);
+                l1W.push_back(1.0);
+            }
+            if (l2Anom.size() >= 8) {
+                rho = std::clamp(
+                    MultiFidelityEstimator::fitEmpiricalRho(l2Anom, l1Anom, l1W),
+                    0.0, 1.0);
+            }
+        }
+        if (outCloudRho) {
+            *outCloudRho = rho;
+        }
+
+        for (const auto &sp : filtered) {
+            double kt = sp.ktObs;
+            if (sp.hasCloud) {
+                const double ktCloudEff = 1.0 + rho * (sp.ktCloud - 1.0);
+                kt -= ktCloudEff;
+            }
+            out.push_back({sp.lat, sp.lon, sp.elev, kt, sp.ts, sp.stationId,
+                           sp.noiseVar});
+        }
+        return out;
+    }
+
+    // ChelsaTemp or WindLogRatio: parallelize baseline lookup across threads
+    out.resize(pts.size());
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned numThreads =
+        std::clamp(hw == 0 ? 4u : hw, 2u, 8u);
+    std::atomic<size_t> nextIdx{0};
+
+    auto worker = [&]() {
+        while (true) {
+            const size_t start = nextIdx.fetch_add(64, std::memory_order_relaxed);
+            if (start >= pts.size()) return;
+            const size_t end = std::min(start + 64, pts.size());
+            for (size_t i = start; i < end; ++i) {
+                const auto &p = pts[i];
+                const int64_t ts =
+                    (p.timestampSec > 0) ? p.timestampSec : fallbackTimestamp;
+                double transformed = p.value;
+                double sampleNoiseVar = p.noiseVar;
+                if (mode == BaselineMode::ChelsaTemp) {
+                    const bool useFine =
+                        !useCoarseGlobal ||
+                        (fineBounds && p.latDeg >= fineBounds->minLat &&
+                         p.latDeg <= fineBounds->maxLat &&
+                         p.lonDeg >= fineBounds->minLon &&
+                         p.lonDeg <= fineBounds->maxLon);
+                    const double baseT =
+                        chelsa
+                            ? (useFine
+                                   ? chelsa->sampleAtTimestamp(
+                                         p.latDeg, p.lonDeg, ts, p.elevationM)
+                                   : chelsa->sampleCoarseAtTimestamp(
+                                         p.latDeg, p.lonDeg, ts, p.elevationM))
+                            : ChelsaBaseline::fallbackTempC(p.latDeg,
+                                                            p.elevationM);
+                    double m1 = baseT;
+                    transformed = p.value - m1;
+                    sampleNoiseVar = std::max(0.05, p.noiseVar);
+                } else if (mode == BaselineMode::WindLogRatio) {
+                    const double base10 =
+                        wind ? (useCoarseGlobal
+                                    ? wind->sample10mCoarseAtTimestamp(
+                                          p.latDeg, p.lonDeg, ts, p.elevationM)
+                                    : wind->sample10mAtTimestamp(
+                                          p.latDeg, p.lonDeg, ts, p.elevationM))
+                             : WindBaseline::fallbackWind10m(p.elevationM);
+                    transformed = WindBaseline::toLogRatio(p.value, base10);
+                    sampleNoiseVar = 0.02;
+                }
+                out[i] = {p.latDeg, p.lonDeg, p.elevationM, transformed, ts,
+                          p.stationId, sampleNoiseVar};
+            }
+        }
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve(numThreads);
+    for (unsigned t = 0; t < numThreads; ++t) {
+        pool.emplace_back(worker);
+    }
+    for (auto &th : pool) {
+        th.join();
+    }
+    return out;
+}
+
+// Universal Spatial MAD + Huber Anti-Outlier QC applied to all stations
+// (official + citizen) in detrended Kriging space.
+size_t applySpatialMadQc(std::vector<KrigingSample> &samples,
+                         BaselineMode mode) {
+    if (mode == BaselineMode::ChelsaTemp) {
+        return filterOutliersSpatialMAD(samples, 1.2);
+    }
+    if (mode == BaselineMode::SolarClearSky) {
+        return filterOutliersSpatialMAD(samples, 0.15);
+    }
+    return 0;
+}
+
+ElevationPrior elevationPriorForMode(BaselineMode mode,
+                                     const DatasetDisplayConfig &cfg,
+                                     bool useCoarseGlobal = false) {
+    ElevationPrior ep{};
+    switch (mode) {
+    case BaselineMode::ChelsaTemp:
+        if (useCoarseGlobal) {
+            ep.enabled = true;
+            ep.priorSlopePerKm = cfg.priorLapsePerKm;
+            ep.priorStdPerKm = cfg.priorLapseStdPerKm;
+            ep.useLatitudeBaseline = false;
+        } else {
+            ep.enabled = false;
+            ep.priorSlopePerKm = 0.0;
+            ep.priorStdPerKm = 0.0;
+            ep.useLatitudeBaseline = false;
+        }
+        break;
+    case BaselineMode::SolarClearSky:
+    case BaselineMode::WindLogRatio:
+    case BaselineMode::CloudCover:
+        ep.enabled = false;
+        ep.useLatitudeBaseline = false;
+        break;
+    case BaselineMode::None:
+    default:
+        ep.enabled = cfg.useElevationPrior;
+        ep.priorSlopePerKm = cfg.priorLapsePerKm;
+        ep.priorStdPerKm = cfg.priorLapseStdPerKm;
+        ep.useLatitudeBaseline = cfg.useLatitudeBaseline;
+        break;
+    }
+    return ep;
+}
+
+KrigingResult reconstructKrigingResult(
+    const OverlayBaselineConfig &baseline, const KrigingResult &rawRes,
+    double latDeg, double lonDeg, double elevM, int64_t timestampSec,
+    const HorizonProfile *hp, bool useCoarse = false) {
+    if (!rawRes.valid) {
+        return rawRes;
+    }
+    KrigingResult out = rawRes;
+    switch (baseline.mode) {
+    case BaselineMode::ChelsaTemp: {
+        const double baseT =
+            baseline.chelsa
+                ? (useCoarse
+                       ? baseline.chelsa->sampleCoarseAtTimestamp(
+                             latDeg, lonDeg, timestampSec, elevM)
+                       : baseline.chelsa->sampleAtTimestamp(
+                             latDeg, lonDeg, timestampSec, elevM))
+                : ChelsaBaseline::fallbackTempC(latDeg, elevM);
+        out.mean += baseT;
+        out.ci95Low += baseT;
+        out.ci95High += baseT;
+        break;
+    }
+    case BaselineMode::SolarClearSky: {
+        const double tempC =
+            baseline.chelsa
+                ? baseline.chelsa->sampleCoarseAtTimestamp(
+                      latDeg, lonDeg, timestampSec, elevM)
+                : std::numeric_limits<double>::quiet_NaN();
+        double ktEff = rawRes.mean;
+        double cloudDiffFloor = 0.0;
+        if (baseline.solarUseCloudBaseline && baseline.cloud) {
+            const CloudSample csCloud =
+                baseline.cloud->sample(latDeg, lonDeg, timestampSec);
+            if (csCloud.valid) {
+                const SolarAngles sa =
+                    computeSolarAngles(latDeg, lonDeg, timestampSec);
+                const double sinElev = std::sin(std::max(0.0, sa.elevRad));
+                const double albedo = estimateSurfaceAlbedo(
+                    latDeg, elevM,
+                    ChelsaBaseline::dayOfYearFromTimestamp(timestampSec),
+                    tempC);
+                const CloudTransmission ct = evaluateCloudTransmission(
+                    csCloud.low, csCloud.mid, csCloud.high, sinElev, albedo);
+                const double rho = std::clamp(baseline.solarCloudRho, 0.0, 1.0);
+                const double ktCloudEff = 1.0 + rho * (ct.ktCloud - 1.0);
+                ktEff = std::clamp(ktCloudEff + rawRes.mean, 0.0, 1.35);
+                cloudDiffFloor = rho * ct.diffuseFloor;
+            }
+        }
+        const ClearnessReconstruction rec = reconstructSolarIrradiance(
+            latDeg, lonDeg, elevM, timestampSec, ktEff, rawRes.stdDev,
+            hp ? *hp : HorizonProfile{}, baseline.solarTerrainTilted, tempC,
+            cloudDiffFloor);
+        out.mean = rec.mean;
+        out.stdDev = rec.stdDev;
+        out.ci95Low = rec.ci95Low;
+        out.ci95High = rec.ci95High;
+        break;
+    }
+    case BaselineMode::CloudCover: {
+        double pct = 0.0;
+        if (baseline.cloud) {
+            const CloudSample csCloud =
+                baseline.cloud->sample(latDeg, lonDeg, timestampSec);
+            if (csCloud.valid) {
+                double frac = csCloud.total;
+                if (baseline.cloudLayerMode == 1) frac = csCloud.low;
+                else if (baseline.cloudLayerMode == 2) frac = csCloud.mid;
+                else if (baseline.cloudLayerMode == 3) frac = csCloud.high;
+                pct = std::clamp(frac * 100.0, 0.0, 100.0);
+            }
+        }
+        out.mean = pct;
+        out.stdDev = 0.0;
+        out.ci95Low = pct;
+        out.ci95High = pct;
+        break;
+    }
+    case BaselineMode::WindLogRatio: {
+        const double base10m =
+            baseline.wind
+                ? (useCoarse
+                       ? baseline.wind->sample10mCoarseAtTimestamp(
+                             latDeg, lonDeg, timestampSec, elevM)
+                       : baseline.wind->sample10mAtTimestamp(
+                             latDeg, lonDeg, timestampSec, elevM))
+                : WindBaseline::fallbackWind10m(elevM);
+        const double base100m =
+            baseline.windHubHeight100m
+                ? (baseline.wind
+                       ? (useCoarse
+                              ? baseline.wind->sample100mCoarseAtTimestamp(
+                                    latDeg, lonDeg, timestampSec, elevM)
+                              : baseline.wind->sample100mAtTimestamp(
+                                    latDeg, lonDeg, timestampSec, elevM))
+                       : WindBaseline::shear10mTo100m(base10m, elevM))
+                : base10m;
+        const WindReconstruction rec = WindBaseline::fromLogRatio(
+            rawRes.mean, rawRes.stdDev, base10m, base100m,
+            baseline.windHubHeight100m);
+        out.mean = rec.mean;
+        out.stdDev = rec.stdDev;
+        out.ci95Low = rec.ci95Low;
+        out.ci95High = rec.ci95High;
+        break;
+    }
+    case BaselineMode::None:
+    default:
+        break;
+    }
+    return out;
+}
+
+const char *kernelName(KernelType k) {
+    switch (k) {
+    case KernelType::Matern32:
+        return "Matern32";
+    case KernelType::Exponential:
+        return "Exponential";
+    case KernelType::Spherical:
+        return "Spherical";
+    }
+    return "Matern32";
+}
+
+bool parseUtcDateYmd(const char *str, bool endOfDay, int64_t &outUtcSec) {
+    int y = 0, m = 0, d = 0;
+    if (!str || std::sscanf(str, "%d-%d-%d", &y, &m, &d) != 3) {
+        return false;
+    }
+    if (y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) {
+        return false;
+    }
+    std::tm tmVal{};
+    tmVal.tm_year = y - 1900;
+    tmVal.tm_mon = m - 1;
+    tmVal.tm_mday = d;
+    tmVal.tm_hour = endOfDay ? 23 : 0;
+    tmVal.tm_min = endOfDay ? 59 : 0;
+    tmVal.tm_sec = endOfDay ? 59 : 0;
+    const std::time_t t = timegm(&tmVal);
+    if (t == static_cast<std::time_t>(-1)) {
+        return false;
+    }
+    outUtcSec = static_cast<int64_t>(t);
+    return true;
+}
+
+struct FolderDialogState {
+    std::mutex mutex;
+    std::string selectedDir;
+    bool hasSelection{false};
+};
+
+void SDLCALL onFolderDialogComplete(void *userdata,
+                                    const char *const *filelist, int filter) {
+    (void)filter;
+    if (!userdata || !filelist || !filelist[0]) {
+        return;
+    }
+    auto *state = static_cast<FolderDialogState *>(userdata);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->selectedDir = filelist[0];
+    state->hasSelection = true;
+}
+
+SDL_GPUShader *createMetalShader(SDL_GPUDevice *device,
+                                 const std::string &source,
+                                 SDL_GPUShaderStage stage,
+                                 const char *entrypoint,
+                                 uint32_t numUniformBuffers,
+                                 uint32_t numSamplers = 0) {
+    SDL_GPUShaderCreateInfo info{};
+    info.code_size = source.size();
+    info.code = reinterpret_cast<const Uint8 *>(source.data());
+    info.entrypoint = entrypoint;
+    info.format = SDL_GPU_SHADERFORMAT_MSL;
+    info.stage = stage;
+    info.num_uniform_buffers = numUniformBuffers;
+    info.num_samplers = numSamplers;
+
+    SDL_GPUShader *shader = SDL_CreateGPUShader(device, &info);
+    if (!shader) {
+        std::cerr << "SDL_CreateGPUShader (" << entrypoint
+                  << ") failed: " << SDL_GetError() << '\n';
+    }
+    return shader;
+}
+
+SDL_GPUGraphicsPipeline *createSpherePipeline(SDL_GPUDevice *device,
+                                              SDL_Window *window) {
+    const std::string src = loadTextFile("shaders/sphere.metal");
+    if (src.empty()) {
+        std::cerr << "Failed to read shaders/sphere.metal\n";
+        return nullptr;
+    }
+
+    SDL_GPUShader *vs = createMetalShader(device, src, SDL_GPU_SHADERSTAGE_VERTEX,
+                                          "sphere_vs", 0, 0);
+    SDL_GPUShader *fs = createMetalShader(
+        device, src, SDL_GPU_SHADERSTAGE_FRAGMENT, "sphere_fs", 2, 5);
+    if (!vs || !fs) {
+        if (vs) SDL_ReleaseGPUShader(device, vs);
+        if (fs) SDL_ReleaseGPUShader(device, fs);
+        return nullptr;
+    }
+
+    SDL_GPUColorTargetDescription colorDesc{};
+    colorDesc.format = SDL_GetGPUSwapchainTextureFormat(device, window);
+
+    SDL_GPUGraphicsPipelineCreateInfo info{};
+    info.vertex_shader = vs;
+    info.fragment_shader = fs;
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    info.target_info.color_target_descriptions = &colorDesc;
+    info.target_info.num_color_targets = 1;
+
+    SDL_GPUGraphicsPipeline *pipe = SDL_CreateGPUGraphicsPipeline(device, &info);
+    SDL_ReleaseGPUShader(device, vs);
+    SDL_ReleaseGPUShader(device, fs);
+    if (!pipe) {
+        std::cerr << "SDL_CreateGPUGraphicsPipeline (sphere) failed: "
+                  << SDL_GetError() << '\n';
+    }
+    return pipe;
+}
+
+SDL_GPUGraphicsPipeline *createHudPipeline(SDL_GPUDevice *device,
+                                           SDL_Window *window) {
+    const std::string src = loadTextFile("shaders/hud.metal");
+    if (src.empty()) {
+        std::cerr << "Failed to read shaders/hud.metal\n";
+        return nullptr;
+    }
+
+    SDL_GPUShader *vs =
+        createMetalShader(device, src, SDL_GPU_SHADERSTAGE_VERTEX, "hud_vs", 1);
+    SDL_GPUShader *fs = createMetalShader(
+        device, src, SDL_GPU_SHADERSTAGE_FRAGMENT, "hud_fs", 0);
+    if (!vs || !fs) {
+        if (vs) SDL_ReleaseGPUShader(device, vs);
+        if (fs) SDL_ReleaseGPUShader(device, fs);
+        return nullptr;
+    }
+
+    SDL_GPUVertexBufferDescription vbDesc{};
+    vbDesc.slot = 0;
+    vbDesc.pitch = sizeof(HudVertex);
+    vbDesc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+
+    SDL_GPUVertexAttribute attrs[2]{};
+    attrs[0].location = 0;
+    attrs[0].buffer_slot = 0;
+    attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    attrs[0].offset = offsetof(HudVertex, x);
+
+    attrs[1].location = 1;
+    attrs[1].buffer_slot = 0;
+    attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attrs[1].offset = offsetof(HudVertex, r);
+
+    SDL_GPUColorTargetDescription colorDesc{};
+    colorDesc.format = SDL_GetGPUSwapchainTextureFormat(device, window);
+    colorDesc.blend_state.enable_blend = true;
+    colorDesc.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+    colorDesc.blend_state.dst_color_blendfactor =
+        SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    colorDesc.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+    colorDesc.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    colorDesc.blend_state.dst_alpha_blendfactor =
+        SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    colorDesc.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+
+    SDL_GPUGraphicsPipelineCreateInfo info{};
+    info.vertex_shader = vs;
+    info.fragment_shader = fs;
+    info.vertex_input_state.vertex_buffer_descriptions = &vbDesc;
+    info.vertex_input_state.num_vertex_buffers = 1;
+    info.vertex_input_state.vertex_attributes = attrs;
+    info.vertex_input_state.num_vertex_attributes = 2;
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    info.target_info.color_target_descriptions = &colorDesc;
+    info.target_info.num_color_targets = 1;
+
+    SDL_GPUGraphicsPipeline *pipe = SDL_CreateGPUGraphicsPipeline(device, &info);
+    SDL_ReleaseGPUShader(device, vs);
+    SDL_ReleaseGPUShader(device, fs);
+    if (!pipe) {
+        std::cerr << "SDL_CreateGPUGraphicsPipeline (hud) failed: "
+                  << SDL_GetError() << '\n';
+    }
+    return pipe;
+}
+
+SDL_GPUTexture *loadTexture2D(SDL_GPUDevice *device, const std::string &path) {
+    int w = 0, h = 0, channels = 0;
+    unsigned char *pixels = stbi_load(path.c_str(), &w, &h, &channels, 4);
+    if (!pixels || w <= 0 || h <= 0) {
+        std::cerr << "Warning: failed to load texture " << path << '\n';
+        return nullptr;
+    }
+
+    SDL_GPUTextureCreateInfo texInfo{};
+    texInfo.type = SDL_GPU_TEXTURETYPE_2D;
+    texInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    texInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    texInfo.width = static_cast<uint32_t>(w);
+    texInfo.height = static_cast<uint32_t>(h);
+    texInfo.layer_count_or_depth = 1;
+    texInfo.num_levels = 1;
+    texInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+    SDL_GPUTexture *tex = SDL_CreateGPUTexture(device, &texInfo);
+    if (!tex) {
+        stbi_image_free(pixels);
+        return nullptr;
+    }
+
+    const uint32_t totalBytes = static_cast<uint32_t>(w) * h * 4;
+    SDL_GPUTransferBufferCreateInfo txInfo{};
+    txInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    txInfo.size = totalBytes;
+    SDL_GPUTransferBuffer *transfer =
+        SDL_CreateGPUTransferBuffer(device, &txInfo);
+    if (!transfer) {
+        SDL_ReleaseGPUTexture(device, tex);
+        stbi_image_free(pixels);
+        return nullptr;
+    }
+
+    void *mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
+    if (mapped) {
+        std::memcpy(mapped, pixels, totalBytes);
+        SDL_UnmapGPUTransferBuffer(device, transfer);
+
+        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(device);
+        if (cmd) {
+            SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+            SDL_GPUTextureTransferInfo src{};
+            src.transfer_buffer = transfer;
+            src.offset = 0;
+            SDL_GPUTextureRegion dst{};
+            dst.texture = tex;
+            dst.w = static_cast<uint32_t>(w);
+            dst.h = static_cast<uint32_t>(h);
+            dst.d = 1;
+            SDL_UploadToGPUTexture(cp, &src, &dst, false);
+            SDL_EndGPUCopyPass(cp);
+            SDL_SubmitGPUCommandBuffer(cmd);
+        }
+    }
+
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    stbi_image_free(pixels);
+    return tex;
+}
+
+SDL_GPUTexture *createFallback1x1Texture(SDL_GPUDevice *device) {
+    SDL_GPUTextureCreateInfo texInfo{};
+    texInfo.type = SDL_GPU_TEXTURETYPE_2D;
+    texInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    texInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    texInfo.width = 1;
+    texInfo.height = 1;
+    texInfo.layer_count_or_depth = 1;
+    texInfo.num_levels = 1;
+    texInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    return SDL_CreateGPUTexture(device, &texInfo);
+}
+
+void applyKrigingResultToInspector(InspectorState &inspector, double elevM,
+                                   const KrigingResult &res) {
+    inspector.elevationM = elevM;
+    inspector.valid = res.valid;
+    inspector.mean = res.mean;
+    inspector.stdDev = res.stdDev;
+    inspector.ci95Low = res.ci95Low;
+    inspector.ci95High = res.ci95High;
+    inspector.localLapsePerKm = res.localLapsePerKm;
+    inspector.nearestKm = res.nearestKm;
+    inspector.stationsUsed = res.stationsUsed;
+}
+
+void populateInspectorCloudInfo(InspectorState &inspector,
+                                const std::shared_ptr<const CloudBaseline> &cloud,
+                                double latDeg, double lonDeg, double elevM,
+                                int64_t tsSec) {
+    if (!cloud) {
+        inspector.hasCloudInfo = false;
+        return;
+    }
+    const CloudSample cs = cloud->sample(latDeg, lonDeg, tsSec);
+    if (!cs.valid) {
+        inspector.hasCloudInfo = false;
+        return;
+    }
+    const SolarAngles sa = computeSolarAngles(latDeg, lonDeg, tsSec);
+    const double sinElev = std::sin(std::max(0.0, sa.elevRad));
+    const double albedo = estimateSurfaceAlbedo(
+        latDeg, elevM, ChelsaBaseline::dayOfYearFromTimestamp(tsSec));
+    const CloudTransmission ct = evaluateCloudTransmission(
+        cs.low, cs.mid, cs.high, sinElev, albedo);
+    inspector.hasCloudInfo = true;
+    inspector.cloudTotalPct = cs.total * 100.0;
+    inspector.cloudLowPct = cs.low * 100.0;
+    inspector.cloudMidPct = cs.mid * 100.0;
+    inspector.cloudHighPct = cs.high * 100.0;
+    inspector.cloudTransmittance = ct.ktCloud;
+}
+
+LocalKriging::HyperparamPriors hyperparamPriorsForMode(BaselineMode mode) {
+    switch (mode) {
+    case BaselineMode::SolarClearSky:
+        return LocalKriging::HyperparamPriors::forSolarKt();
+    case BaselineMode::WindLogRatio:
+        return LocalKriging::HyperparamPriors::forWind();
+    default:
+        return LocalKriging::HyperparamPriors::forTemperature();
+    }
+}
+
+KrigingResult queryModelOrBaseline(
+    const std::shared_ptr<const LocalKriging> &model,
+    const OverlayBaselineConfig &baseCfg, double latDeg, double lonDeg,
+    double elevM) {
+    if (baseCfg.useSensorData && model && model->isBuilt()) {
+        return (baseCfg.timestampSec > 0)
+                   ? model->querySpatioTemporalAt(latDeg, lonDeg, elevM,
+                                                  baseCfg.timestampSec, 24)
+                   : model->query(latDeg, lonDeg, elevM, 24);
+    }
+    KrigingResult res{};
+    const bool solarWithCloud =
+        (baseCfg.mode == BaselineMode::SolarClearSky) &&
+        baseCfg.solarUseCloudBaseline && baseCfg.cloud &&
+        baseCfg.cloud->hasGlobalData();
+    res.mean = (baseCfg.mode == BaselineMode::SolarClearSky && !solarWithCloud)
+                   ? 1.0
+                   : 0.0;
+    res.stdDev = 0.0;
+    res.ci95Low = res.mean;
+    res.ci95High = res.mean;
+    res.nearestKm = -1.0;
+    res.stationsUsed = 0;
+    res.valid = true;
+    return res;
+}
+
+} // namespace
+
+int main(int argc, char *argv[]) {
+    std::string pmtilesPath;
+    std::string csvPath;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--pmtiles") == 0 && i + 1 < argc) {
+            pmtilesPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--csv") == 0 && i + 1 < argc) {
+            csvPath = argv[++i];
+        }
+    }
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::cerr << "SDL_Init failed: " << SDL_GetError() << '\n';
+        return 1;
+    }
+
+    SDL_Window *window = SDL_CreateWindow(
+        "Earth", kWindowWidth, kWindowHeight,
+        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (!window) {
+        std::cerr << "SDL_CreateWindow failed: " << SDL_GetError() << '\n';
+        SDL_Quit();
+        return 1;
+    }
+
+    {
+        std::vector<std::string> iconCandidates = {"assets/app_icon.png"};
+        if (const char *basePath = SDL_GetBasePath()) {
+            const std::string base(basePath);
+            iconCandidates.push_back(base + "../Resources/app_icon.png");
+            iconCandidates.push_back(base + "../../assets/app_icon.png");
+        }
+        for (const auto &iconPath : iconCandidates) {
+            int iconW = 0;
+            int iconH = 0;
+            int iconComp = 0;
+            unsigned char *iconPixels = stbi_load(
+                iconPath.c_str(), &iconW, &iconH, &iconComp, 4);
+            if (iconPixels && iconW > 0 && iconH > 0) {
+                SDL_Surface *iconSurface = SDL_CreateSurfaceFrom(
+                    iconW, iconH, SDL_PIXELFORMAT_RGBA32, iconPixels,
+                    iconW * 4);
+                if (iconSurface) {
+                    SDL_SetWindowIcon(window, iconSurface);
+                    SDL_DestroySurface(iconSurface);
+                }
+                stbi_image_free(iconPixels);
+                break;
+            }
+            if (iconPixels) stbi_image_free(iconPixels);
+        }
+    }
+
+    SDL_GPUDevice *device =
+        SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, kGpuDebugMode, nullptr);
+    if (!device) {
+        std::cerr << "SDL_CreateGPUDevice failed: " << SDL_GetError() << '\n';
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+
+    if (!SDL_ClaimWindowForGPUDevice(device, window)) {
+        std::cerr << "SDL_ClaimWindowForGPUDevice failed: " << SDL_GetError()
+                  << '\n';
+        SDL_DestroyGPUDevice(device);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_GPUGraphicsPipeline *spherePipeline =
+        createSpherePipeline(device, window);
+    SDL_GPUGraphicsPipeline *hudPipeline = createHudPipeline(device, window);
+
+    TileAtlas tileAtlas;
+    const bool atlasOk = tileAtlas.init(device, "shaders/tile_raster.metal");
+
+    LabelRenderer labelRenderer;
+    labelRenderer.init(device, window, "shaders/label.metal");
+
+    DataOverlay dataOverlay;
+    const bool overlayOk = dataOverlay.init(device);
+
+    UiOverlay ui;
+    const bool uiOk = ui.init(device, window);
+
+    SDL_GPUTexture *starfieldTex = loadTexture2D(device, "assets/starmap_8k.jpg");
+    const bool hasStarfield = (starfieldTex != nullptr);
+    if (!starfieldTex) {
+        starfieldTex = createFallback1x1Texture(device);
+    }
+
+    SDL_GPUSamplerCreateInfo starSampInfo{};
+    starSampInfo.min_filter = SDL_GPU_FILTER_LINEAR;
+    starSampInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
+    starSampInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    starSampInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    SDL_GPUSampler *starSampler = SDL_CreateGPUSampler(device, &starSampInfo);
+
+    const uint32_t hudBufferBytes = kMaxHudVertices * sizeof(HudVertex);
+    SDL_GPUBufferCreateInfo hudVbInfo{};
+    hudVbInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+    hudVbInfo.size = hudBufferBytes;
+    SDL_GPUBuffer *hudVertexBuffer = SDL_CreateGPUBuffer(device, &hudVbInfo);
+
+    SDL_GPUTransferBufferCreateInfo hudTxInfo{};
+    hudTxInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    hudTxInfo.size = hudBufferBytes;
+    SDL_GPUTransferBuffer *hudTransfer =
+        SDL_CreateGPUTransferBuffer(device, &hudTxInfo);
+
+    if (!spherePipeline || !hudPipeline || !atlasOk || !overlayOk || !uiOk ||
+        !starfieldTex || !starSampler || !hudVertexBuffer || !hudTransfer) {
+        if (hudTransfer) SDL_ReleaseGPUTransferBuffer(device, hudTransfer);
+        if (hudVertexBuffer) SDL_ReleaseGPUBuffer(device, hudVertexBuffer);
+        if (starSampler) SDL_ReleaseGPUSampler(device, starSampler);
+        if (starfieldTex) SDL_ReleaseGPUTexture(device, starfieldTex);
+        ui.destroy();
+        dataOverlay.destroy();
+        labelRenderer.destroy();
+        tileAtlas.destroy();
+        if (hudPipeline) SDL_ReleaseGPUGraphicsPipeline(device, hudPipeline);
+        if (spherePipeline) SDL_ReleaseGPUGraphicsPipeline(device, spherePipeline);
+        SDL_ReleaseWindowFromGPUDevice(device, window);
+        SDL_DestroyGPUDevice(device);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+
+    // Select TileSource: optional --pmtiles <path|url>, otherwise OpenFreeMap
+    std::unique_ptr<TileSource> tileSource;
+    if (!pmtilesPath.empty()) {
+        auto pm = std::make_unique<PMTilesSource>(pmtilesPath);
+        if (pm->isValid()) {
+            tileSource = std::move(pm);
+        } else {
+            std::cerr << "Falling back to OpenFreeMap\n";
+        }
+    }
+    if (!tileSource) {
+        tileSource = std::make_unique<OpenFreeMapSource>(".cache/tiles");
+    }
+
+    AsyncTileCache tileCache(std::move(tileSource), ".cache/tiles", 4);
+
+    // Pure ground-station shared provider pool & physics baselines
+    auto stationPool = createDefaultStationPool();
+    if (!stationPool->loadSnapshot(".cache/data/station_pool.bin", 1800)) {
+        stationPool->loadSnapshot(".cache/data/station_pool.bin", 0);
+    }
+    auto elevationService = std::make_shared<ElevationService>(".cache/tiles");
+    auto chelsaBaseline =
+        std::make_shared<ChelsaBaseline>(".cache/baselines/cog");
+    auto windBaseline = std::make_shared<WindBaseline>(".cache/baselines/cog");
+    auto cloudBaseline =
+        std::make_shared<CloudBaseline>(".cache/baselines/clouds");
+    cloudBaseline->refreshGlobalAsync(false);
+
+    struct DatasetEntry {
+        std::string displayName;
+        std::string baselineInfo;
+        std::string defaultBreakdown;
+        BaselineMode baselineMode{BaselineMode::None};
+        std::shared_ptr<IDataset> dataset;
+        std::shared_ptr<MultiVarDataset> multiVar;
+    };
+
+    std::vector<DatasetEntry> datasetRegistry;
+    {
+        auto tempDs = std::make_shared<MultiVarDataset>(
+            stationPool, WeatherVar::Temperature);
+        datasetRegistry.push_back(
+            {"Temperature (Ground + CHELSA)",
+             "Baseline: CHELSA v2.1 (1 km) + Anomaly Kriging", "",
+             BaselineMode::ChelsaTemp, tempDs, tempDs});
+
+        auto solarDs = std::make_shared<MultiVarDataset>(
+            stationPool, WeatherVar::SolarGhi);
+        datasetRegistry.push_back(
+            {"Solar Irradiance (Ground + DEM Shadow)",
+             "Baseline: DEM Shadow Clear-Sky + 3-Layer Cloud + Kt Kriging", "",
+             BaselineMode::SolarClearSky, solarDs, solarDs});
+
+        auto cloudDs = std::make_shared<CloudDataset>(cloudBaseline);
+        datasetRegistry.push_back(
+            {"Cloud Cover (NWP 3-Layer)",
+             "Baseline: Open-Meteo 3-Layer Cloud (Low / Mid / High)", "",
+             BaselineMode::CloudCover, cloudDs, nullptr});
+
+        if (!csvPath.empty()) {
+            auto csv = std::make_shared<CsvDataset>(csvPath);
+            datasetRegistry.push_back({"Custom CSV",
+                                       "Baseline: None (Raw Kriging)", csvPath,
+                                       BaselineMode::None, csv, nullptr});
+        }
+    }
+
+    UiControlState controls{};
+    for (const auto &entry : datasetRegistry) {
+        controls.datasetNames.push_back(entry.displayName);
+        if (entry.baselineMode == BaselineMode::ChelsaTemp) {
+            controls.datasetShortLabels.push_back("Temperature");
+        } else if (entry.baselineMode == BaselineMode::SolarClearSky) {
+            controls.datasetShortLabels.push_back("Solar");
+        } else if (entry.baselineMode == BaselineMode::CloudCover) {
+            controls.datasetShortLabels.push_back("Clouds");
+        } else {
+            controls.datasetShortLabels.push_back("CSV");
+        }
+    }
+    int activeDatasetIdx =
+        !csvPath.empty() ? static_cast<int>(datasetRegistry.size() - 1) : 0;
+    controls.activeDatasetIndex = activeDatasetIdx;
+    {
+        const DatasetEntry &e = datasetRegistry[activeDatasetIdx];
+        const DatasetDisplayConfig &cfg = e.dataset->displayConfig();
+        controls.datasetName = e.displayName;
+        controls.datasetUnit = cfg.unit;
+        controls.minVal = cfg.minVal;
+        controls.maxVal = cfg.maxVal;
+        controls.baselineInfo = e.baselineInfo;
+        controls.isSolarDataset = (e.baselineMode == BaselineMode::SolarClearSky);
+        controls.isWindDataset = (e.baselineMode == BaselineMode::WindLogRatio);
+        controls.isCloudDataset = (e.baselineMode == BaselineMode::CloudCover);
+        controls.datasetStatus = "Loading DEM & ground stations...";
+    }
+
+    InspectorState inspector{};
+    ClosePromptState closePrompt{};
+    {
+        const std::time_t nowSec = std::time(nullptr);
+        const std::time_t weekAgo = nowSec - 7 * 86400;
+        std::tm tmNow{}, tmStart{};
+        gmtime_r(&nowSec, &tmNow);
+        gmtime_r(&weekAgo, &tmStart);
+        std::snprintf(inspector.startDate, sizeof(inspector.startDate),
+                      "%04d-%02d-%02d", tmStart.tm_year + 1900,
+                      tmStart.tm_mon + 1, tmStart.tm_mday);
+        std::snprintf(inspector.endDate, sizeof(inspector.endDate),
+                      "%04d-%02d-%02d", tmNow.tm_year + 1900, tmNow.tm_mon + 1,
+                      tmNow.tm_mday);
+    }
+
+    std::atomic<double> activeSolarCloudRho{1.0};
+    auto makeBaselineConfig = [&](BaselineMode mode,
+                                  int64_t tsSec) -> OverlayBaselineConfig {
+        OverlayBaselineConfig cfg{};
+        cfg.mode = mode;
+        cfg.chelsa = chelsaBaseline;
+        cfg.wind = windBaseline;
+        cfg.cloud = cloudBaseline;
+        cfg.timestampSec = tsSec;
+        cfg.solarTerrainTilted = controls.solarTerrainTilted;
+        cfg.solarUseCloudBaseline = controls.solarUseCloudBaseline;
+        cfg.solarCloudRho = activeSolarCloudRho.load(std::memory_order_acquire);
+        cfg.cloudLayerMode = controls.cloudLayerMode;
+        cfg.windHubHeight100m = controls.windHubHeight100m;
+        cfg.useSensorData = controls.useSensorData;
+        return cfg;
+    };
+
+    // Shared async data/model state with generation-counter background worker
+    std::mutex modelMutex;
+    std::shared_ptr<const LocalKriging> activeModel;
+    std::shared_ptr<const std::vector<DataPoint>> activeRawPoints;
+    std::shared_ptr<IDataset> activeDatasetPtr =
+        datasetRegistry[activeDatasetIdx].dataset;
+    BaselineMode activeBaselineMode =
+        datasetRegistry[activeDatasetIdx].baselineMode;
+    DatasetDisplayConfig activeCfg = activeDatasetPtr->displayConfig();
+    int64_t activeSnapshotTimeSec = static_cast<int64_t>(std::time(nullptr));
+    std::string pendingStatus;
+    std::string pendingBreakdown;
+    bool pendingModelReady = false;
+    VariogramParams pendingFittedParams{};
+    uint64_t modelVersion = 0;
+
+    struct CachedDatasetModel {
+        bool valid{false};
+        std::shared_ptr<const LocalKriging> model;
+        std::shared_ptr<const std::vector<DataPoint>> rawPoints;
+        VariogramParams fittedParams{};
+        DatasetDisplayConfig cfg{};
+        std::string breakdown;
+        std::string status;
+        int64_t snapshotTimeSec{0};
+        uint64_t poolVersion{0};
+        double solarCloudRho{1.0};
+    };
+    std::vector<CachedDatasetModel> datasetCache(datasetRegistry.size());
+
+    std::mutex loaderCvMutex;
+    std::condition_variable loaderCv;
+    std::atomic<uint64_t> loadGen{0};
+    std::atomic<uint64_t> loaderDoneGen{0};
+    std::atomic<bool> vpForceRefreshNext{false};
+    std::atomic<int> inFlightSyncs{0};
+    std::atomic<bool> vpQueued{false};
+    std::atomic<bool> networkOffline{false};
+    std::atomic<int64_t> lastLiveSyncTimeSec{0};
+    std::atomic<bool> reconnectRefreshRequested{false};
+    struct InFlightGuard {
+        std::atomic<int> &c;
+        explicit InFlightGuard(std::atomic<int> &x) : c(x) {
+            c.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~InFlightGuard() { c.fetch_sub(1, std::memory_order_acq_rel); }
+    };
+    int queuedDatasetIdx = -1;
+    bool queuedForceRefresh = false;
+    uint64_t queuedGen = 0;
+    bool loaderStop = false;
+
+    std::thread loaderThread([&]() {
+        while (true) {
+            int targetIdx = -1;
+            bool forceRefresh = false;
+            uint64_t gen = 0;
+            {
+                std::unique_lock<std::mutex> lock(loaderCvMutex);
+                loaderCv.wait(lock, [&]() {
+                    return loaderStop || queuedDatasetIdx >= 0;
+                });
+                if (loaderStop) {
+                    return;
+                }
+                targetIdx = queuedDatasetIdx;
+                forceRefresh = queuedForceRefresh;
+                gen = queuedGen;
+                queuedDatasetIdx = -1;
+                queuedForceRefresh = false;
+            }
+
+            if (targetIdx < 0 ||
+                static_cast<size_t>(targetIdx) >= datasetRegistry.size()) {
+                continue;
+            }
+
+            InFlightGuard syncGuard{inFlightSyncs};
+            const auto httpBefore = http_utils::HttpMetrics::global().snapshot();
+
+            if (!elevationService->isGlobalReady()) {
+                elevationService->preloadGlobal();
+            }
+            if (loadGen.load(std::memory_order_acquire) != gen) {
+                continue;
+            }
+
+            const DatasetEntry &entry = datasetRegistry[targetIdx];
+            if (entry.multiVar) {
+                std::atomic<bool> onProgressBusy{false};
+                std::atomic<int64_t> lastProgressMs{0};
+                auto onProgress = [&]() {
+                    if (loadGen.load(std::memory_order_acquire) != gen) {
+                        return;
+                    }
+                    if (onProgressBusy.exchange(true, std::memory_order_acq_rel)) {
+                        return;
+                    }
+                    struct BusyResetGuard {
+                        std::atomic<bool> &flag;
+                        ~BusyResetGuard() {
+                            flag.store(false, std::memory_order_release);
+                        }
+                    } busyGuard{onProgressBusy};
+
+                    const int64_t nowMs =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+                    const int64_t prevMs =
+                        lastProgressMs.load(std::memory_order_acquire);
+                    if (prevMs != 0 && (nowMs - prevMs) < 1500) {
+                        return;
+                    }
+                    lastProgressMs.store(nowMs, std::memory_order_release);
+                    std::vector<DataPoint> progPts;
+                    stationPool->extractVariable(entry.multiVar->variable(), progPts);
+                    if (progPts.empty()) {
+                        return;
+                    }
+                    const int64_t progTs = static_cast<int64_t>(std::time(nullptr));
+                    auto progSamples = buildDetrendedSamples(
+                        progPts, entry.baselineMode, chelsaBaseline,
+                        windBaseline, progTs, true, nullptr, nullptr,
+                        cloudBaseline, controls.solarUseCloudBaseline);
+                    applySpatialMadQc(progSamples, entry.baselineMode);
+                    if (progSamples.empty()) {
+                        return;
+                    }
+                    const DatasetDisplayConfig progCfg = entry.dataset->displayConfig();
+                    const ElevationPrior elevPrior =
+                        elevationPriorForMode(entry.baselineMode, progCfg);
+                    const auto progPriors =
+                        hyperparamPriorsForMode(entry.baselineMode);
+                    VariogramParams progVp{};
+                    progVp.timeRangeHours = progPriors.timeRangeMeanHours;
+                    auto progModel = std::make_shared<LocalKriging>();
+                    progModel->build(progSamples, progVp, elevPrior);
+                    auto rawCopy = std::make_shared<std::vector<DataPoint>>(progPts);
+                    {
+                        std::lock_guard<std::mutex> lock(modelMutex);
+                        if (loadGen.load(std::memory_order_acquire) == gen) {
+                            activeModel = progModel;
+                            activeRawPoints = rawCopy;
+                            activeDatasetPtr = entry.dataset;
+                            activeBaselineMode = entry.baselineMode;
+                            activeCfg = progCfg;
+                            activeSnapshotTimeSec = progTs;
+                            pendingBreakdown = entry.multiVar->sourceSummary();
+                            pendingStatus = "Streaming stations (" +
+                                            std::to_string(progPts.size()) + ")...";
+                            pendingModelReady = true;
+                            ++modelVersion;
+                        }
+                    }
+                };
+                if (forceRefresh) {
+                    http_utils::setBypassCache(true);
+                    stationPool->fetchAllLatest(".cache/data", true, onProgress);
+                } else {
+                    stationPool->fetchAllLatest(".cache/data", false, onProgress);
+                }
+            }
+            const bool ok = entry.dataset->fetchOrUpdate(".cache/data");
+            if (forceRefresh) {
+                http_utils::setBypassCache(false);
+                vpForceRefreshNext.store(true, std::memory_order_release);
+            }
+            {
+                const auto httpAfter =
+                    http_utils::HttpMetrics::global().snapshot();
+                const uint64_t liveDelta =
+                    httpAfter.liveSuccesses - httpBefore.liveSuccesses;
+                const uint64_t errDelta =
+                    httpAfter.networkErrors - httpBefore.networkErrors;
+                if (liveDelta > 0) {
+                    networkOffline.store(false, std::memory_order_release);
+                    lastLiveSyncTimeSec.store(
+                        static_cast<int64_t>(std::time(nullptr)),
+                        std::memory_order_release);
+                } else if (errDelta > 0) {
+                    networkOffline.store(true, std::memory_order_release);
+                }
+            }
+            if (loadGen.load(std::memory_order_acquire) != gen) {
+                continue;
+            }
+
+            const DatasetDisplayConfig cfg = entry.dataset->displayConfig();
+            const std::vector<DataPoint> &pts = entry.dataset->points();
+            const std::string breakdown =
+                entry.multiVar ? entry.multiVar->sourceSummary()
+                               : entry.defaultBreakdown;
+            const int64_t nowTs = static_cast<int64_t>(std::time(nullptr));
+
+            if (ok && !pts.empty()) {
+                auto earlyRaw = std::make_shared<std::vector<DataPoint>>(pts);
+                std::lock_guard<std::mutex> lock(modelMutex);
+                if (loadGen.load(std::memory_order_acquire) == gen) {
+                    activeRawPoints = earlyRaw;
+                    activeDatasetPtr = entry.dataset;
+                    activeBaselineMode = entry.baselineMode;
+                    activeCfg = cfg;
+                    pendingBreakdown = breakdown;
+                    pendingModelReady = true;
+                    ++modelVersion;
+                }
+            }
+
+            if (!ok || pts.empty()) {
+                std::lock_guard<std::mutex> lock(modelMutex);
+                if (loadGen.load(std::memory_order_acquire) == gen) {
+                    activeModel.reset();
+                    activeRawPoints.reset();
+                    activeDatasetPtr = entry.dataset;
+                    activeBaselineMode = entry.baselineMode;
+                    activeCfg = cfg;
+                    activeSnapshotTimeSec = nowTs;
+                    pendingBreakdown = breakdown;
+                    pendingStatus = "No observations available";
+                    pendingModelReady = true;
+                    ++modelVersion;
+                    loaderDoneGen.store(gen, std::memory_order_release);
+                }
+                continue;
+            }
+
+            double fittedRho = 1.0;
+            auto samples = buildDetrendedSamples(
+                pts, entry.baselineMode, chelsaBaseline, windBaseline, nowTs,
+                true, nullptr, elevationService, cloudBaseline,
+                controls.solarUseCloudBaseline, &fittedRho);
+            applySpatialMadQc(samples, entry.baselineMode);
+            if (loadGen.load(std::memory_order_acquire) != gen) {
+                continue;
+            }
+
+            if (samples.empty()) {
+                OverlayBaselineConfig baseCfg{};
+                bool buildNightSolar =
+                    (entry.baselineMode == BaselineMode::SolarClearSky);
+                {
+                    std::lock_guard<std::mutex> lock(modelMutex);
+                    if (loadGen.load(std::memory_order_acquire) == gen) {
+                        activeModel.reset();
+                        activeRawPoints =
+                            std::make_shared<std::vector<DataPoint>>(pts);
+                        activeDatasetPtr = entry.dataset;
+                        activeBaselineMode = entry.baselineMode;
+                        activeCfg = cfg;
+                        activeSnapshotTimeSec = nowTs;
+                        pendingBreakdown = breakdown;
+                        pendingStatus =
+                            buildNightSolar
+                                ? "Ready (Night in Europe - 0 W/m2)"
+                                : "No valid samples";
+                        pendingModelReady = true;
+                        ++modelVersion;
+                        baseCfg = makeBaselineConfig(entry.baselineMode, nowTs);
+                    }
+                    loaderDoneGen.store(gen, std::memory_order_release);
+                }
+                if (buildNightSolar) {
+                    dataOverlay.triggerGlobalRebuild(nullptr, elevationService,
+                                                     baseCfg);
+                }
+                continue;
+            }
+
+            const ElevationPrior elevPrior =
+                elevationPriorForMode(entry.baselineMode, cfg);
+            const LocalKriging::HyperparamPriors priors =
+                hyperparamPriorsForMode(entry.baselineMode);
+            VariogramParams vp{};
+            vp.timeRangeHours = priors.timeRangeMeanHours;
+            auto model = std::make_shared<LocalKriging>();
+            model->build(samples, vp, elevPrior);
+            VariogramParams fitted =
+                model->fitVariogramLOOCV(46.0, 11.0, priors);
+            if (fitted.timeRangeHours <= 0.0) {
+                fitted.timeRangeHours = priors.timeRangeMeanHours;
+                model->setVariogramParams(fitted);
+            }
+
+            if (loadGen.load(std::memory_order_acquire) != gen) {
+                continue;
+            }
+
+            auto rawCopy = std::make_shared<std::vector<DataPoint>>(pts);
+            OverlayBaselineConfig baseCfg{};
+            {
+                std::lock_guard<std::mutex> lock(modelMutex);
+                if (loadGen.load(std::memory_order_acquire) != gen) {
+                    continue;
+                }
+                activeModel = model;
+                activeRawPoints = rawCopy;
+                activeDatasetPtr = entry.dataset;
+                activeBaselineMode = entry.baselineMode;
+                activeCfg = cfg;
+                activeSnapshotTimeSec = nowTs;
+                activeSolarCloudRho.store(fittedRho, std::memory_order_release);
+                pendingFittedParams = fitted;
+                pendingBreakdown = breakdown;
+                pendingStatus = "Ready";
+                pendingModelReady = true;
+                ++modelVersion;
+                baseCfg = makeBaselineConfig(entry.baselineMode, nowTs);
+                if (targetIdx >= 0 &&
+                    static_cast<size_t>(targetIdx) < datasetCache.size()) {
+                    auto &c = datasetCache[targetIdx];
+                    c.valid = true;
+                    c.model = activeModel;
+                    c.rawPoints = activeRawPoints;
+                    c.fittedParams = activeModel ? activeModel->variogramParams()
+                                                 : VariogramParams{};
+                    c.cfg = activeCfg;
+                    c.breakdown = pendingBreakdown;
+                    c.status = pendingStatus;
+                    c.snapshotTimeSec = activeSnapshotTimeSec;
+                    c.solarCloudRho = fittedRho;
+                    c.poolVersion =
+                        entry.multiVar
+                            ? stationPool->versionFor(
+                                  entry.multiVar->variable())
+                            : 0;
+                }
+                loaderDoneGen.store(gen, std::memory_order_release);
+            }
+
+            dataOverlay.triggerGlobalRebuild(model, elevationService, baseCfg);
+        }
+    });
+
+    auto requestDatasetLoad = [&](int idx, bool forceRefresh) {
+        if (idx < 0 || static_cast<size_t>(idx) >= datasetRegistry.size()) {
+            return;
+        }
+        activeDatasetIdx = idx;
+        controls.activeDatasetIndex = idx;
+        const DatasetEntry &e = datasetRegistry[idx];
+        const DatasetDisplayConfig &cfg = e.dataset->displayConfig();
+        controls.datasetName = e.displayName;
+        controls.datasetUnit = cfg.unit;
+        controls.minVal = cfg.minVal;
+        controls.maxVal = cfg.maxVal;
+        controls.baselineInfo = e.baselineInfo;
+        controls.isSolarDataset = (e.baselineMode == BaselineMode::SolarClearSky);
+        controls.isWindDataset = (e.baselineMode == BaselineMode::WindLogRatio);
+        controls.isCloudDataset = (e.baselineMode == BaselineMode::CloudCover);
+
+        const uint64_t nextGen =
+            loadGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+        if (forceRefresh) {
+            std::lock_guard<std::mutex> lock(modelMutex);
+            for (auto &c : datasetCache) {
+                c.valid = false;
+            }
+        }
+
+        if (!forceRefresh) {
+            CachedDatasetModel cached;
+            {
+                std::lock_guard<std::mutex> lock(modelMutex);
+                if (datasetCache[idx].valid) {
+                    cached = datasetCache[idx];
+                }
+            }
+            if (cached.valid) {
+                {
+                    std::lock_guard<std::mutex> lock(modelMutex);
+                    activeModel = cached.model;
+                    activeRawPoints = cached.rawPoints;
+                    activeDatasetPtr = e.dataset;
+                    activeBaselineMode = e.baselineMode;
+                    activeCfg = cached.cfg;
+                    activeSnapshotTimeSec = cached.snapshotTimeSec;
+                    activeSolarCloudRho.store(cached.solarCloudRho,
+                                              std::memory_order_release);
+                    pendingFittedParams = cached.fittedParams;
+                    pendingBreakdown = cached.breakdown;
+                    pendingStatus = cached.status;
+                    pendingModelReady = true;
+                    ++modelVersion;
+                }
+                loaderDoneGen.store(nextGen, std::memory_order_release);
+                dataOverlay.triggerGlobalRebuild(
+                    cached.model, elevationService,
+                    makeBaselineConfig(e.baselineMode, cached.snapshotTimeSec));
+                const uint64_t curVarVer =
+                    e.multiVar
+                        ? stationPool->versionFor(e.multiVar->variable())
+                        : 0;
+                if (e.multiVar && curVarVer != cached.poolVersion) {
+                    // This variable's pool grew while on another tab: re-extract in background
+                    std::lock_guard<std::mutex> lock(loaderCvMutex);
+                    queuedDatasetIdx = idx;
+                    queuedForceRefresh = false;
+                    queuedGen = nextGen;
+                    loaderCv.notify_one();
+                }
+                return;
+            }
+        }
+
+        std::shared_ptr<const std::vector<DataPoint>> preloadedPts;
+        if (!forceRefresh && e.multiVar) {
+            std::vector<DataPoint> pts;
+            stationPool->extractVariable(e.multiVar->variable(), pts);
+            if (!pts.empty()) {
+                preloadedPts =
+                    std::make_shared<std::vector<DataPoint>>(std::move(pts));
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(modelMutex);
+            activeModel.reset();
+            activeRawPoints = preloadedPts;
+            activeDatasetPtr = e.dataset;
+            activeBaselineMode = e.baselineMode;
+            activeCfg = cfg;
+            ++modelVersion;
+        }
+        controls.sourceBreakdown.clear();
+        controls.datasetStatus = "Loading " + e.displayName + "...";
+        dataOverlay.triggerGlobalRebuild(
+            nullptr, elevationService,
+            makeBaselineConfig(e.baselineMode, static_cast<int64_t>(std::time(nullptr))));
+
+        {
+            std::lock_guard<std::mutex> lock(loaderCvMutex);
+            queuedDatasetIdx = idx;
+            queuedForceRefresh = forceRefresh;
+            queuedGen = nextGen;
+        }
+        loaderCv.notify_one();
+    };
+
+    // Kick off initial async load immediately so globe opens at 120 fps
+    requestDatasetLoad(activeDatasetIdx, false);
+
+    // Persistent viewport-adaptive ground station refinement worker (zero main-thread .join())
+    struct VpRequest {
+        uint64_t seq{0};
+        uint64_t gen{0};
+        int datasetIdx{-1};
+        std::shared_ptr<IDataset> ds;
+        DatasetDisplayConfig cfg;
+        OverlayBaselineConfig baseCfg;
+        int64_t ts{0};
+        VariogramParams baseVp;
+        bool allowAutoRange{true};
+        double viewportSpanKm{0.0};
+        double minLat{0.0};
+        double maxLat{0.0};
+        double minLon{0.0};
+        double maxLon{0.0};
+        bool forceNetworkRefresh{false};
+    };
+    std::atomic<uint64_t> vpSeq{0};
+    std::mutex vpCvMutex;
+    std::mutex viewportFetchMutex;
+    std::condition_variable vpCv;
+    std::optional<VpRequest> vpPendingReq;
+    bool vpStop = false;
+    std::thread vpThread([&]() {
+        while (true) {
+            VpRequest req;
+            {
+                std::unique_lock<std::mutex> lock(vpCvMutex);
+                vpCv.wait(lock, [&]() {
+                    return vpStop || vpPendingReq.has_value();
+                });
+                if (vpStop) {
+                    return;
+                }
+                req = std::move(*vpPendingReq);
+                vpPendingReq.reset();
+            }
+
+            if (loadGen.load(std::memory_order_acquire) != req.gen ||
+                vpSeq.load(std::memory_order_acquire) != req.seq) {
+                vpQueued.store(false, std::memory_order_release);
+                continue;
+            }
+
+            InFlightGuard syncGuard{inFlightSyncs};
+            vpQueued.store(false, std::memory_order_release);
+            const auto httpBefore = http_utils::HttpMetrics::global().snapshot();
+
+            std::vector<DataPoint> vpPoints;
+            bool vpOk = false;
+            {
+                std::lock_guard<std::mutex> fetchLock(viewportFetchMutex);
+                if (req.forceNetworkRefresh) {
+                    http_utils::setBypassCache(true);
+                }
+                vpOk = req.ds->fetchViewportGrid(
+                    req.minLat, req.maxLat, req.minLon, req.maxLon,
+                    ".cache/data", vpPoints);
+                if (req.forceNetworkRefresh) {
+                    http_utils::setBypassCache(false);
+                }
+            }
+            {
+                const auto httpAfter =
+                    http_utils::HttpMetrics::global().snapshot();
+                const uint64_t liveDelta =
+                    httpAfter.liveSuccesses - httpBefore.liveSuccesses;
+                const uint64_t errDelta =
+                    httpAfter.networkErrors - httpBefore.networkErrors;
+                if (liveDelta > 0) {
+                    networkOffline.store(false, std::memory_order_release);
+                    lastLiveSyncTimeSec.store(
+                        static_cast<int64_t>(std::time(nullptr)),
+                        std::memory_order_release);
+                } else if (errDelta > 0) {
+                    networkOffline.store(true, std::memory_order_release);
+                }
+            }
+            if (!vpOk || vpPoints.empty()) {
+                continue;
+            }
+            if (loadGen.load(std::memory_order_acquire) != req.gen ||
+                vpSeq.load(std::memory_order_acquire) != req.seq) {
+                continue;
+            }
+
+            std::vector<DataPoint> mergedRaw;
+            if (std::dynamic_pointer_cast<MultiVarDataset>(req.ds)) {
+                mergedRaw = std::move(vpPoints);
+            } else {
+                mergedRaw = req.ds->points();
+                mergedRaw.insert(mergedRaw.end(), vpPoints.begin(),
+                                 vpPoints.end());
+            }
+
+            // Publish station markers immediately without waiting for Kriging/LOOCV
+            {
+                auto earlyRaw =
+                    std::make_shared<std::vector<DataPoint>>(mergedRaw);
+                std::lock_guard<std::mutex> lock(modelMutex);
+                if (loadGen.load(std::memory_order_acquire) == req.gen &&
+                    vpSeq.load(std::memory_order_acquire) == req.seq) {
+                    activeRawPoints = earlyRaw;
+                    if (auto mvPtr =
+                            std::dynamic_pointer_cast<MultiVarDataset>(req.ds)) {
+                        pendingBreakdown = mvPtr->sourceSummary();
+                    }
+                    pendingModelReady = true;
+                    ++modelVersion;
+                }
+            }
+
+            const GeoBounds fineBounds =
+                GeoBounds{req.minLat, req.maxLat, req.minLon, req.maxLon}
+                    .paddedByKm(250.0);
+            double vpRho = 1.0;
+            auto mergedSamples = buildDetrendedSamples(
+                mergedRaw, req.baseCfg.mode, chelsaBaseline, windBaseline,
+                req.ts, true, &fineBounds, elevationService, cloudBaseline,
+                req.baseCfg.solarUseCloudBaseline, &vpRho);
+            applySpatialMadQc(mergedSamples, req.baseCfg.mode);
+            if (mergedSamples.empty()) {
+                auto rawCopy = std::make_shared<std::vector<DataPoint>>(
+                    std::move(mergedRaw));
+                std::lock_guard<std::mutex> lock(modelMutex);
+                activeRawPoints = rawCopy;
+                auto mvPtr =
+                    std::dynamic_pointer_cast<MultiVarDataset>(req.ds);
+                if (mvPtr) {
+                    pendingBreakdown = mvPtr->sourceSummary();
+                }
+                pendingModelReady = true;
+                ++modelVersion;
+                continue;
+            }
+
+            const ElevationPrior elevPrior =
+                elevationPriorForMode(req.baseCfg.mode, req.cfg);
+            const LocalKriging::HyperparamPriors priors =
+                hyperparamPriorsForMode(req.baseCfg.mode);
+            VariogramParams vp = req.baseVp;
+            if (vp.timeRangeHours <= 0.0) {
+                vp.timeRangeHours = priors.timeRangeMeanHours;
+            }
+            if (req.allowAutoRange) {
+                vp.rangeKm = std::min<double>(
+                    vp.rangeKm, std::max(15.0, req.viewportSpanKm * 0.45));
+            }
+
+            auto refined = std::make_shared<LocalKriging>();
+            refined->build(mergedSamples, vp, elevPrior);
+            if (req.allowAutoRange) {
+                vp = refined->fitVariogramLOOCV(
+                    0.5 * (req.minLat + req.maxLat),
+                    0.5 * (req.minLon + req.maxLon), priors);
+                if (vp.timeRangeHours <= 0.0) {
+                    vp.timeRangeHours = priors.timeRangeMeanHours;
+                    refined->setVariogramParams(vp);
+                }
+            }
+
+            auto rawCopy =
+                std::make_shared<std::vector<DataPoint>>(std::move(mergedRaw));
+            {
+                std::lock_guard<std::mutex> lock(modelMutex);
+                if (loadGen.load(std::memory_order_acquire) != req.gen ||
+                    vpSeq.load(std::memory_order_acquire) != req.seq) {
+                    continue;
+                }
+                activeModel = refined;
+                activeRawPoints = rawCopy;
+                pendingFittedParams = vp;
+                auto mvPtr =
+                    std::dynamic_pointer_cast<MultiVarDataset>(req.ds);
+                if (mvPtr) {
+                    pendingBreakdown = mvPtr->sourceSummary();
+                } else {
+                    pendingBreakdown =
+                        "+" + std::to_string(vpPoints.size()) + " viewport";
+                }
+                pendingStatus = "Ready (viewport refined)";
+                pendingModelReady = true;
+                activeSolarCloudRho.store(vpRho, std::memory_order_release);
+                ++modelVersion;
+                if (req.datasetIdx >= 0 &&
+                    static_cast<size_t>(req.datasetIdx) < datasetCache.size()) {
+                    auto &c = datasetCache[req.datasetIdx];
+                    c.valid = true;
+                    c.model = refined;
+                    c.rawPoints = rawCopy;
+                    c.fittedParams = vp;
+                    c.cfg = req.cfg;
+                    c.breakdown = pendingBreakdown;
+                    c.status = pendingStatus;
+                    c.snapshotTimeSec = req.ts;
+                    c.solarCloudRho = vpRho;
+                    c.poolVersion =
+                        mvPtr ? stationPool->versionFor(mvPtr->variable()) : 0;
+                }
+            }
+
+            dataOverlay.triggerGlobalRebuild(refined, elevationService,
+                                             req.baseCfg);
+        }
+    });
+
+    std::mutex reconnectMutex;
+    std::condition_variable reconnectCv;
+    bool reconnectStop = false;
+    std::thread reconnectThread([&]() {
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(reconnectMutex);
+                if (reconnectCv.wait_for(lock, std::chrono::seconds(6),
+                                         [&]() { return reconnectStop; })) {
+                    return;
+                }
+            }
+            if (networkOffline.load(std::memory_order_acquire) &&
+                inFlightSyncs.load(std::memory_order_acquire) == 0) {
+                if (http_utils::probeConnectivity()) {
+                    networkOffline.store(false, std::memory_order_release);
+                    reconnectRefreshRequested.store(true,
+                                                    std::memory_order_release);
+                }
+            }
+        }
+    });
+    double vpLastCamLat = 1e9;
+    double vpLastCamLon = 1e9;
+    double vpLastCamAlt = 1e9;
+    double vpSteadySeconds = 0.0;
+    std::string vpLastKey;
+    uint64_t vpLastLoadGen = 0;
+
+    // Persistent async right-click detailed elevation + DEM horizon + kriging worker
+    struct InspectProgress {
+        std::mutex mutex;
+        bool dirty{false};
+        uint64_t seq{0};
+        float progress{0.0f};
+        std::string status;
+    } inspectProgress;
+    struct InspectUpdate {
+        std::mutex mutex;
+        bool ready{false};
+        uint64_t seq{0};
+        double elevM{0.0};
+        HorizonProfile horizon{};
+        bool hasHorizon{false};
+        KrigingResult res{};
+        CloudSample cloudSample{};
+        bool hasCloudSample{false};
+        double cloudTransmittance{1.0};
+    } inspectUpdate;
+    struct InspectRequest {
+        uint64_t seq{0};
+        double hitLat{0.0};
+        double hitLon{0.0};
+        std::shared_ptr<IDataset> ds;
+        DatasetDisplayConfig cfg{};
+        VariogramParams baseVp{};
+        bool allowAutoRange{true};
+        std::shared_ptr<const std::vector<DataPoint>> rawPoints;
+        OverlayBaselineConfig baseCfg{};
+        int64_t ts{0};
+    };
+    std::atomic<uint64_t> inspectSeq{0};
+    std::mutex inspectCvMutex;
+    std::condition_variable inspectCv;
+    std::optional<InspectRequest> inspectPendingReq;
+    bool inspectStop = false;
+    auto reportInspectProgress = [&](uint64_t seq, float prog,
+                                     const std::string &msg) {
+        std::lock_guard<std::mutex> lock(inspectProgress.mutex);
+        inspectProgress.seq = seq;
+        inspectProgress.progress = prog;
+        inspectProgress.status = msg;
+        inspectProgress.dirty = true;
+    };
+    std::thread inspectThread([&]() {
+        while (true) {
+            InspectRequest req;
+            {
+                std::unique_lock<std::mutex> lock(inspectCvMutex);
+                inspectCv.wait(lock, [&]() {
+                    return inspectStop || inspectPendingReq.has_value();
+                });
+                if (inspectStop) {
+                    return;
+                }
+                req = std::move(*inspectPendingReq);
+                inspectPendingReq.reset();
+            }
+
+            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                continue;
+            }
+
+            // Stage 1: High-res elevation & 36-sector DEM horizon
+            reportInspectProgress(req.seq, 0.15f,
+                                  "Sampling high-res elevation...");
+            const uint8_t inspectDemZoom =
+                (req.baseCfg.mode == BaselineMode::SolarClearSky) ? 14 : 12;
+            const double detElev = elevationService->sampleDetailed(
+                req.hitLat, req.hitLon, inspectDemZoom);
+            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                continue;
+            }
+            HorizonProfile hp{};
+            bool computedHp = false;
+            if (req.baseCfg.mode == BaselineMode::SolarClearSky) {
+                hp = computeHorizonProfile(req.hitLat, req.hitLon,
+                                           *elevationService);
+                computedHp = true;
+            }
+            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                continue;
+            }
+
+            // Stage 2: Zoom-independent local station fetch + local cloud patch
+            reportInspectProgress(req.seq, 0.35f,
+                                  "Fetching local weather stations...");
+            constexpr double kPi = 3.14159265358979323846;
+            const double halfLat = 1.5;
+            const double halfLon = std::clamp(
+                1.5 / std::max(0.2, std::cos(req.hitLat * kPi / 180.0)), 1.5,
+                10.0);
+            const double localMinLat = std::max(-85.0, req.hitLat - halfLat);
+            const double localMaxLat = std::min(85.0, req.hitLat + halfLat);
+            const double localMinLon = std::max(-180.0, req.hitLon - halfLon);
+            const double localMaxLon = std::min(180.0, req.hitLon + halfLon);
+
+            std::vector<DataPoint> mergedPts;
+            if (req.ds && req.baseCfg.useSensorData &&
+                req.baseCfg.mode != BaselineMode::CloudCover) {
+                std::vector<DataPoint> localPts;
+                {
+                    std::lock_guard<std::mutex> fetchLock(viewportFetchMutex);
+                    req.ds->fetchViewportGrid(localMinLat, localMaxLat,
+                                              localMinLon, localMaxLon,
+                                              ".cache/data", localPts);
+                }
+                if (std::dynamic_pointer_cast<MultiVarDataset>(req.ds) &&
+                    !localPts.empty()) {
+                    mergedPts = std::move(localPts);
+                } else {
+                    if (req.rawPoints) {
+                        mergedPts = *req.rawPoints;
+                    }
+                    mergedPts.insert(mergedPts.end(), localPts.begin(),
+                                     localPts.end());
+                }
+            } else if (req.rawPoints) {
+                mergedPts = *req.rawPoints;
+            }
+            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                continue;
+            }
+
+            if ((req.baseCfg.mode == BaselineMode::SolarClearSky &&
+                 req.baseCfg.solarUseCloudBaseline) ||
+                req.baseCfg.mode == BaselineMode::CloudCover) {
+                if (cloudBaseline) {
+                    cloudBaseline->refreshLocalPatchSync(
+                        localMinLat, localMaxLat, localMinLon, localMaxLon);
+                }
+            }
+            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                continue;
+            }
+
+            // Stage 3: Detrend & QC local stations at 1 km resolution
+            reportInspectProgress(req.seq, 0.65f,
+                                  "Detrending & QC local stations...");
+            const GeoBounds localBounds{localMinLat, localMaxLat, localMinLon,
+                                        localMaxLon};
+            double localRho = req.baseCfg.solarCloudRho;
+            std::vector<KrigingSample> localSamples;
+            if (req.baseCfg.useSensorData &&
+                req.baseCfg.mode != BaselineMode::CloudCover &&
+                !mergedPts.empty()) {
+                localSamples = buildDetrendedSamples(
+                    mergedPts, req.baseCfg.mode, chelsaBaseline, windBaseline,
+                    req.ts, false, &localBounds, elevationService,
+                    cloudBaseline, req.baseCfg.solarUseCloudBaseline,
+                    &localRho);
+                applySpatialMadQc(localSamples, req.baseCfg.mode);
+            }
+            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                continue;
+            }
+
+            OverlayBaselineConfig localBaseCfg = req.baseCfg;
+            if (req.baseCfg.mode == BaselineMode::SolarClearSky) {
+                localBaseCfg.solarCloudRho = localRho;
+            }
+
+            // Stage 4: Fit dedicated local Kriging model & reconstruct
+            reportInspectProgress(req.seq, 0.85f,
+                                  "Fitting local kriging model...");
+            KrigingResult detRaw{};
+            if (localBaseCfg.useSensorData && !localSamples.empty()) {
+                LocalKriging localModel;
+                const ElevationPrior ep =
+                    elevationPriorForMode(localBaseCfg.mode, req.cfg);
+                const LocalKriging::HyperparamPriors priors =
+                    hyperparamPriorsForMode(localBaseCfg.mode);
+                VariogramParams localVp = req.baseVp;
+                localVp.timeRangeHours = priors.timeRangeMeanHours;
+                localModel.build(localSamples, localVp, ep);
+                if (req.allowAutoRange && localSamples.size() >= 12) {
+                    VariogramParams fittedLocal = localModel.fitVariogramLOOCV(
+                        req.hitLat, req.hitLon, priors);
+                    if (fittedLocal.timeRangeHours <= 0.0) {
+                        fittedLocal.timeRangeHours = priors.timeRangeMeanHours;
+                        localModel.setVariogramParams(fittedLocal);
+                    }
+                }
+                detRaw = (req.ts > 0)
+                             ? localModel.querySpatioTemporalAt(
+                                   req.hitLat, req.hitLon, detElev, req.ts, 24)
+                             : localModel.query(req.hitLat, req.hitLon, detElev,
+                                                24);
+            } else {
+                detRaw = queryModelOrBaseline(nullptr, localBaseCfg, req.hitLat,
+                                              req.hitLon, detElev);
+            }
+            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                continue;
+            }
+
+            KrigingResult detRec = reconstructKrigingResult(
+                localBaseCfg, detRaw, req.hitLat, req.hitLon, detElev, req.ts,
+                computedHp ? &hp : nullptr, false);
+            if (localBaseCfg.mode == BaselineMode::SolarClearSky &&
+                detRec.mean <= 0.0 && !mergedPts.empty()) {
+                const glm::dvec3 qUnit =
+                    kriging_math::latLonToUnitSphere(req.hitLat, req.hitLon);
+                double minChord = 1e9;
+                for (const auto &rp : mergedPts) {
+                    const double d = kriging_math::chordalDistance(
+                        qUnit,
+                        kriging_math::latLonToUnitSphere(rp.latDeg, rp.lonDeg));
+                    if (d < minChord) minChord = d;
+                }
+                if (minChord < 1e8) {
+                    detRec.nearestKm = minChord * 6371.0;
+                    detRec.stationsUsed = 0;
+                }
+            }
+
+            CloudSample csCloud{};
+            bool hasCloud = false;
+            double cloudTrans = 1.0;
+            if (cloudBaseline) {
+                csCloud = cloudBaseline->sample(req.hitLat, req.hitLon, req.ts);
+                if (csCloud.valid) {
+                    hasCloud = true;
+                    const SolarAngles sa =
+                        computeSolarAngles(req.hitLat, req.hitLon, req.ts);
+                    const double sinElev = std::sin(std::max(0.0, sa.elevRad));
+                    const double albedo = estimateSurfaceAlbedo(
+                        req.hitLat, detElev,
+                        ChelsaBaseline::dayOfYearFromTimestamp(req.ts));
+                    cloudTrans =
+                        evaluateCloudTransmission(csCloud.low, csCloud.mid,
+                                                  csCloud.high, sinElev, albedo)
+                            .ktCloud;
+                }
+            }
+            if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
+                continue;
+            }
+
+            // Stage 5: Publish high-precision result
+            {
+                std::lock_guard<std::mutex> lock(inspectUpdate.mutex);
+                if (inspectSeq.load(std::memory_order_acquire) == req.seq) {
+                    inspectUpdate.seq = req.seq;
+                    inspectUpdate.elevM = detElev;
+                    inspectUpdate.horizon = hp;
+                    inspectUpdate.hasHorizon = computedHp;
+                    inspectUpdate.res = detRec;
+                    inspectUpdate.cloudSample = csCloud;
+                    inspectUpdate.hasCloudSample = hasCloud;
+                    inspectUpdate.cloudTransmittance = cloudTrans;
+                    inspectUpdate.ready = true;
+                }
+            }
+            reportInspectProgress(req.seq, 1.0f, "Done");
+        }
+    });
+
+    // Async folder browse dialog state
+    FolderDialogState folderDialog;
+    FolderDialogState solarFolderDialog;
+
+    // Async cloud baseline / toggle Kriging rebuild worker
+    struct CloudRebuildRequest {
+        uint64_t gen{0};
+        std::shared_ptr<const LocalKriging> currentModel;
+        std::shared_ptr<const std::vector<DataPoint>> rawPoints;
+        DatasetDisplayConfig cfg;
+        int64_t snapshotTs{0};
+        bool solarUseCloud{true};
+    };
+    std::mutex cloudRebuildCvMutex;
+    std::condition_variable cloudRebuildCv;
+    std::optional<CloudRebuildRequest> cloudRebuildPendingReq;
+    bool cloudRebuildStop = false;
+    std::thread cloudRebuildThread([&]() {
+        while (true) {
+            CloudRebuildRequest req;
+            {
+                std::unique_lock<std::mutex> lock(cloudRebuildCvMutex);
+                cloudRebuildCv.wait(lock, [&]() {
+                    return cloudRebuildStop || cloudRebuildPendingReq.has_value();
+                });
+                if (cloudRebuildStop) {
+                    return;
+                }
+                req = std::move(*cloudRebuildPendingReq);
+                cloudRebuildPendingReq.reset();
+            }
+            if (loadGen.load(std::memory_order_acquire) != req.gen ||
+                !req.rawPoints || req.rawPoints->empty()) {
+                continue;
+            }
+            double reRho = 1.0;
+            auto reSamples = buildDetrendedSamples(
+                *req.rawPoints, BaselineMode::SolarClearSky, chelsaBaseline,
+                windBaseline, req.snapshotTs, true, nullptr, elevationService,
+                cloudBaseline, req.solarUseCloud, &reRho);
+            applySpatialMadQc(reSamples, BaselineMode::SolarClearSky);
+            if (loadGen.load(std::memory_order_acquire) != req.gen ||
+                reSamples.empty()) {
+                continue;
+            }
+            const ElevationPrior ep = elevationPriorForMode(
+                BaselineMode::SolarClearSky, req.cfg);
+            auto reModel = std::make_shared<LocalKriging>();
+            VariogramParams vp =
+                (req.currentModel && req.currentModel->isBuilt())
+                    ? req.currentModel->variogramParams()
+                    : VariogramParams{};
+            vp.timeRangeHours =
+                hyperparamPriorsForMode(BaselineMode::SolarClearSky)
+                    .timeRangeMeanHours;
+            reModel->build(reSamples, vp, ep);
+            OverlayBaselineConfig baseCfg{};
+            {
+                std::lock_guard<std::mutex> lock(modelMutex);
+                if (loadGen.load(std::memory_order_acquire) != req.gen) {
+                    continue;
+                }
+                activeModel = reModel;
+                activeSolarCloudRho.store(reRho, std::memory_order_release);
+                pendingStatus = "Ready";
+                pendingModelReady = true;
+                ++modelVersion;
+                baseCfg = makeBaselineConfig(BaselineMode::SolarClearSky,
+                                             req.snapshotTs);
+            }
+            dataOverlay.triggerGlobalRebuild(reModel, elevationService,
+                                             baseCfg);
+        }
+    });
+
+    // Async CSV spatio-temporal export state
+    struct ExportSyncState {
+        std::mutex mutex;
+        std::atomic<bool> active{false};
+        std::atomic<bool> cancelRequested{false};
+        std::atomic<float> progress{0.0f};
+        std::string status;
+        std::vector<float> previewValues;
+        std::string previewLabel;
+        bool finished{false};
+    } exportSync;
+    std::thread exportThread;
+    SolarAnalysisState solarState;
+    std::thread solarThread;
+    std::atomic<bool> solarCancelFlag{false};
+    std::mutex solarSyncMutex;
+    float solarSyncProgress{0.0f};
+    std::string solarSyncStatus;
+    std::string solarSyncPdfPath;
+    bool solarSyncRunning{false};
+
+    std::thread searchThread;
+    std::mutex searchSyncMutex;
+    bool searchSyncRunning{false};
+    bool searchSyncReady{false};
+    std::string searchSyncStatus;
+    std::vector<UiControlState::SearchResult> searchSyncResults;
+
+    auto applyPvConfigToUi = [](const pv::PvSystemConfig &cfg, SolarAnalysisState &s) {
+        s.planes.clear();
+        for (const auto &p : cfg.planes) {
+            SolarAnalysisState::RoofSide rs;
+            std::snprintf(rs.name, sizeof(rs.name), "%s", p.name.c_str());
+            rs.tiltDeg = static_cast<float>(p.tilt_deg);
+            rs.azimuthDeg = static_cast<float>(p.azimuth_deg);
+            rs.ratedKwp = static_cast<float>(p.rated_kwp);
+            s.planes.push_back(rs);
+        }
+        if (s.planes.empty()) {
+            s.planes.push_back(SolarAnalysisState::RoofSide{});
+        }
+        if (cfg.mounting_type == "ventilated_roof") {
+            s.mountingTypeIndex = 1;
+        } else if (cfg.mounting_type == "flush_bipv") {
+            s.mountingTypeIndex = 2;
+        } else {
+            s.mountingTypeIndex = 0;
+        }
+        s.noctOverrideEnabled = (cfg.noct_override_c > 0.0);
+        s.noctOverrideC = static_cast<float>(
+            cfg.noct_override_c > 0.0 ? cfg.noct_override_c : 45.0);
+        s.tempCoeffPctPerC = static_cast<float>(cfg.temp_coeff_pct_per_c);
+        s.iamB0 = static_cast<float>(cfg.iam_b0);
+        s.systemLossPct = static_cast<float>(cfg.system_loss_pct);
+        s.inverterEffPct = static_cast<float>(cfg.inverter_eff_pct);
+        s.inverterAcMaxKw = static_cast<float>(cfg.inverter_ac_max_kw);
+        s.annualDegradationPct = static_cast<float>(cfg.annual_degradation_pct);
+        s.lifetimeYears = cfg.lifetime_years;
+        s.mcSamples = cfg.mc_samples;
+        s.co2KgPerKwh = static_cast<float>(cfg.co2_kg_per_kwh);
+        s.moduleEffPct = static_cast<float>(cfg.module_eff_pct);
+        s.vocTempCoeffPctPerC = static_cast<float>(cfg.voc_temp_coeff_pct_per_c);
+        s.economicsEnabled = cfg.economics.enabled;
+        s.installedCostEurPerKwp = static_cast<float>(cfg.economics.installed_cost_eur_per_kwp);
+        s.electricityPriceEurPerKwh = static_cast<float>(cfg.economics.electricity_price_eur_per_kwh);
+        s.selfConsumptionPct = static_cast<float>(cfg.economics.self_consumption_pct);
+        s.feedInTariffEurPerKwh = static_cast<float>(cfg.economics.feed_in_tariff_eur_per_kwh);
+        s.discountRatePct = static_cast<float>(cfg.economics.discount_rate_pct);
+        s.omEurPerKwpYr = static_cast<float>(cfg.economics.om_eur_per_kwp_yr);
+        s.inverterReplacementYear = cfg.economics.inverter_replacement_year;
+        s.inverterReplacementEurPerKw = static_cast<float>(cfg.economics.inverter_replacement_eur_per_kw);
+        s.tariffEscalationPct = static_cast<float>(cfg.economics.tariff_escalation_pct);
+        s.subsidyPct = static_cast<float>(cfg.economics.subsidy_pct);
+        s.taxCreditPct = static_cast<float>(cfg.economics.tax_credit_pct);
+        s.taxCreditYears = cfg.economics.tax_credit_years;
+        s.exportEnabled = cfg.economics.export_enabled;
+        s.batteryKwh = static_cast<float>(cfg.economics.battery.capacity_kwh);
+        s.batteryCostEurPerKwh = static_cast<float>(cfg.economics.battery.cost_eur_per_kwh);
+        s.batteryRtEffPct = static_cast<float>(cfg.economics.battery.round_trip_eff_pct);
+        s.batteryReplYear = cfg.economics.battery.replacement_year;
+        s.loadProfileEnabled = cfg.economics.load.enabled;
+        s.annualLoadKwh = static_cast<float>(cfg.economics.load.annual_kwh);
+        for (int i = 0; i < 12; ++i) s.monthlyLoadKwh[i] = static_cast<float>(cfg.economics.load.monthly_kwh[i]);
+        for (int i = 0; i < 24; ++i) s.hourlyLoadWeights[i] = static_cast<float>(cfg.economics.load.hourly_weights[i]);
+        s.houseFrameEnabled = true;
+        s.housePrimaryAzDeg = static_cast<float>(pv::normalizeHouseNorthAzimuth(cfg.house_frame.north_azimuth_deg));
+        s.compassMapRadiusM = static_cast<float>(std::clamp(cfg.compass_map_radius_m, 10.0, 250.0));
+        s.mcpEnabled = cfg.mcp.enabled;
+        s.mcpGroundYears = std::clamp(cfg.mcp.ground_years, 0, 5);
+        s.mcpEra5Years = std::clamp(cfg.mcp.era5_years, 0, 30);
+        if (!cfg.planes.empty()) {
+            s.baseTiltDeg = static_cast<float>(cfg.planes[0].tilt_deg);
+            s.systemRatedKwp = static_cast<float>(cfg.planes[0].rated_kwp);
+        } else {
+            s.baseTiltDeg = 30.0f;
+            s.systemRatedKwp = 6.0f;
+        }
+    };
+    {
+        pv::PvSystemConfig loadedCfg;
+        if (pv::loadSolarDefaults(".cache/solar_defaults.cfg", loadedCfg)) {
+            applyPvConfigToUi(loadedCfg, solarState);
+        }
+    }
+
+    EarthCamera camera;
+    UnitSystem units = UnitSystem::Metric;
+    MapStyle style;
+    uint64_t currentStyleVer = tileCache.setStyle(style);
+    std::vector<const MapLabel *> candidateLabels;
+    candidateLabels.reserve(512);
+
+    const double perfFreq = static_cast<double>(SDL_GetPerformanceFrequency());
+    Uint64 lastCounter = SDL_GetPerformanceCounter();
+    bool running = true;
+
+    uint64_t lastCloudVer = cloudBaseline->version();
+    bool lastSolarUseCloud = controls.solarUseCloudBaseline;
+    std::vector<ReadyTile> deferredTiles;
+
+    struct InspectSignature {
+        int datasetIdx{-1};
+        BaselineMode mode{BaselineMode::None};
+        bool solarUseCloud{true};
+        bool useSensorData{true};
+        bool solarTerrainTilted{true};
+        int cloudLayerMode{0};
+        bool windHub100m{false};
+        bool operator==(const InspectSignature &o) const = default;
+    };
+    InspectSignature lastInspectSig{};
+
+    auto enqueueInspect = [&](double lat, double lon,
+                              const std::shared_ptr<IDataset> &ds,
+                              const DatasetDisplayConfig &cfg,
+                              const std::shared_ptr<const LocalKriging> &model,
+                              const std::shared_ptr<const std::vector<DataPoint>> &rawPts,
+                              const OverlayBaselineConfig &baseCfg,
+                              int64_t tsSec) {
+        const double quickElev = elevationService->sampleGlobal(lat, lon);
+        if ((model && model->isBuilt()) ||
+            baseCfg.mode == BaselineMode::SolarClearSky ||
+            baseCfg.mode == BaselineMode::CloudCover) {
+            KrigingResult quickRaw =
+                queryModelOrBaseline(model, baseCfg, lat, lon, quickElev);
+            const KrigingResult quickRec = reconstructKrigingResult(
+                baseCfg, quickRaw, lat, lon, quickElev, tsSec, nullptr, true);
+            applyKrigingResultToInspector(inspector, quickElev, quickRec);
+            populateInspectorCloudInfo(inspector, cloudBaseline, lat, lon,
+                                       quickElev, tsSec);
+        } else {
+            inspector.elevationM = quickElev;
+            inspector.valid = false;
+        }
+
+        inspector.refining = true;
+        inspector.refineProgress = 0.05f;
+        inspector.refineStatus = "Starting high-precision query...";
+        inspector.refinedHighPrecision = false;
+        lastInspectSig = InspectSignature{activeDatasetIdx,
+                                          baseCfg.mode,
+                                          baseCfg.solarUseCloudBaseline,
+                                          baseCfg.useSensorData,
+                                          baseCfg.solarTerrainTilted,
+                                          baseCfg.cloudLayerMode,
+                                          baseCfg.windHubHeight100m};
+
+        const uint64_t seq =
+            inspectSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const VariogramParams baseVp{};
+        {
+            std::lock_guard<std::mutex> lock(inspectCvMutex);
+            inspectPendingReq = InspectRequest{
+                seq, lat, lon, ds, cfg, baseVp, true, rawPts, baseCfg, tsSec};
+        }
+        inspectCv.notify_one();
+    };
+
+    while (running) {
+        const Uint64 nowCounter = SDL_GetPerformanceCounter();
+        const double dt = static_cast<double>(nowCounter - lastCounter) / perfFreq;
+        lastCounter = nowCounter;
+
+        // Pull any completed background data/model load
+        std::shared_ptr<const LocalKriging> currentModel;
+        std::shared_ptr<const std::vector<DataPoint>> currentRawPoints;
+        std::shared_ptr<IDataset> currentDataset;
+        BaselineMode currentBaselineMode = BaselineMode::None;
+        DatasetDisplayConfig currentCfg{};
+        int64_t currentSnapshotTs = 0;
+        uint64_t currentModelVer = 0;
+        bool modelJustUpdated = false;
+        {
+            std::lock_guard<std::mutex> lock(modelMutex);
+            if (pendingModelReady) {
+                pendingModelReady = false;
+                modelJustUpdated = true;
+                controls.datasetUnit = activeCfg.unit;
+                controls.minVal = activeCfg.minVal;
+                controls.maxVal = activeCfg.maxVal;
+                controls.datasetStatus = pendingStatus;
+                controls.sourceBreakdown = pendingBreakdown;
+                if (activeModel && activeModel->isBuilt()) {
+                    controls.stationCount =
+                        static_cast<int>(activeRawPoints
+                                             ? activeRawPoints->size()
+                                             : activeModel->sampleCount());
+                    controls.rangeKm =
+                        static_cast<float>(pendingFittedParams.rangeKm);
+                    controls.timeRangeHours =
+                        static_cast<float>(pendingFittedParams.timeRangeHours);
+                    controls.nugget =
+                        static_cast<float>(pendingFittedParams.nugget);
+                    controls.sill =
+                        static_cast<float>(pendingFittedParams.sill);
+                } else {
+                    controls.stationCount =
+                        static_cast<int>(activeRawPoints
+                                             ? activeRawPoints->size()
+                                             : 0);
+                }
+            }
+            currentModel = activeModel;
+            currentRawPoints = activeRawPoints;
+            currentDataset = activeDatasetPtr;
+            currentBaselineMode = activeBaselineMode;
+            currentCfg = activeCfg;
+            currentSnapshotTs = activeSnapshotTimeSec;
+            currentModelVer = modelVersion;
+        }
+
+        controls.stationCount =
+            currentRawPoints ? static_cast<int>(currentRawPoints->size()) : 0;
+        const bool isSyncing =
+            (inFlightSyncs.load(std::memory_order_acquire) > 0) ||
+            vpQueued.load(std::memory_order_acquire) ||
+            (loaderDoneGen.load(std::memory_order_acquire) !=
+             loadGen.load(std::memory_order_acquire));
+        controls.lastLiveSyncSec =
+            lastLiveSyncTimeSec.load(std::memory_order_acquire);
+        if (isSyncing) {
+            controls.syncPhase = SyncPhase::Syncing;
+        } else if (networkOffline.load(std::memory_order_acquire)) {
+            controls.syncPhase = (controls.stationCount > 0)
+                                     ? SyncPhase::OfflineCached
+                                     : SyncPhase::OfflineEmpty;
+        } else {
+            controls.syncPhase = SyncPhase::Ready;
+        }
+
+        OverlayBaselineConfig currentBaseCfg =
+            makeBaselineConfig(currentBaselineMode, currentSnapshotTs);
+
+        // Re-query pinned inspector only when dataset/baseline signature changed (never clobber on zoom/pan)
+        if (modelJustUpdated && inspector.open) {
+            const InspectSignature curSig{activeDatasetIdx,
+                                            currentBaseCfg.mode,
+                                            currentBaseCfg.solarUseCloudBaseline,
+                                            currentBaseCfg.useSensorData,
+                                            currentBaseCfg.solarTerrainTilted,
+                                            currentBaseCfg.cloudLayerMode,
+                                            currentBaseCfg.windHubHeight100m};
+            if (curSig != lastInspectSig ||
+                (!inspector.refinedHighPrecision && !inspector.refining)) {
+                enqueueInspect(inspector.latDeg, inspector.lonDeg, currentDataset,
+                               currentCfg, currentModel, currentRawPoints,
+                               currentBaseCfg, currentSnapshotTs);
+            }
+        }
+
+        // Pull any completed folder browse selection
+        {
+            std::lock_guard<std::mutex> lock(folderDialog.mutex);
+            if (folderDialog.hasSelection) {
+                folderDialog.hasSelection = false;
+                std::snprintf(inspector.exportDir, sizeof(inspector.exportDir),
+                              "%s", folderDialog.selectedDir.c_str());
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(solarFolderDialog.mutex);
+            if (solarFolderDialog.hasSelection) {
+                solarFolderDialog.hasSelection = false;
+                std::snprintf(solarState.outputDir, sizeof(solarState.outputDir),
+                              "%s", solarFolderDialog.selectedDir.c_str());
+            }
+        }
+
+        // Pull async inspection progress & completed high-precision result
+        {
+            std::lock_guard<std::mutex> lock(inspectProgress.mutex);
+            if (inspectProgress.dirty &&
+                inspectProgress.seq ==
+                    inspectSeq.load(std::memory_order_acquire)) {
+                inspectProgress.dirty = false;
+                inspector.refineProgress = inspectProgress.progress;
+                inspector.refineStatus = inspectProgress.status;
+                if (inspectProgress.progress < 1.0f) {
+                    inspector.refining = true;
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(inspectUpdate.mutex);
+            if (inspectUpdate.ready &&
+                inspectUpdate.seq == inspectSeq.load(std::memory_order_acquire)) {
+                inspectUpdate.ready = false;
+                if (inspectUpdate.hasHorizon) {
+                    (void)inspectUpdate.horizon;
+                }
+                applyKrigingResultToInspector(inspector, inspectUpdate.elevM,
+                                              inspectUpdate.res);
+                if (inspectUpdate.hasCloudSample) {
+                    inspector.hasCloudInfo = true;
+                    inspector.cloudTotalPct =
+                        inspectUpdate.cloudSample.total * 100.0;
+                    inspector.cloudLowPct =
+                        inspectUpdate.cloudSample.low * 100.0;
+                    inspector.cloudMidPct =
+                        inspectUpdate.cloudSample.mid * 100.0;
+                    inspector.cloudHighPct =
+                        inspectUpdate.cloudSample.high * 100.0;
+                    inspector.cloudTransmittance =
+                        inspectUpdate.cloudTransmittance;
+                } else {
+                    inspector.hasCloudInfo = false;
+                }
+                inspector.refining = false;
+                inspector.refineProgress = 1.0f;
+                inspector.refineStatus = "Done";
+                inspector.refinedHighPrecision = true;
+            }
+        }
+
+        // Pull async CSV export progress & completion
+        if (inspector.requestOpenSolarAnalysis) {
+            inspector.requestOpenSolarAnalysis = false;
+            solarState.latDeg = inspector.latDeg;
+            solarState.lonDeg = inspector.lonDeg;
+            solarState.elevationM = inspector.elevationM;
+            std::snprintf(solarState.startDate, sizeof(solarState.startDate), "%s",
+                          inspector.startDate);
+            std::snprintf(solarState.endDate, sizeof(solarState.endDate), "%s",
+                          inspector.endDate);
+            solarState.stepIndex = inspector.stepIndex;
+            solarState.houseCenterLatDeg = inspector.latDeg;
+            solarState.houseCenterLonDeg = inspector.lonDeg;
+            solarState.open = true;
+        }
+
+        if (solarState.requestResetDefaults) {
+            solarState.requestResetDefaults = false;
+            applyPvConfigToUi(pv::PvSystemConfig{}, solarState);
+            solarState.status = "Reset to built-in defaults.";
+        }
+
+        if (solarState.requestBrowseOutputDir) {
+            solarState.requestBrowseOutputDir = false;
+            const char *defaultLoc =
+                (solarState.outputDir[0] != '\0') ? solarState.outputDir
+                                                  : nullptr;
+            SDL_ShowOpenFolderDialog(onFolderDialogComplete, &solarFolderDialog,
+                                     window, defaultLoc, false);
+        }
+
+        if (solarState.requestOpenPdf && !solarState.lastPdfPath.empty()) {
+            solarState.requestOpenPdf = false;
+            std::string cmd = "open \"" + solarState.lastPdfPath + "\"";
+            std::system(cmd.c_str());
+        }
+
+        if (solarState.requestCancel) {
+            solarState.requestCancel = false;
+            solarCancelFlag.store(true, std::memory_order_release);
+        }
+
+        if (solarState.requestAnalyze && !solarState.running) {
+            solarState.requestAnalyze = false;
+            if (solarThread.joinable()) {
+                solarThread.join();
+            }
+            solarCancelFlag.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(solarSyncMutex);
+                solarSyncRunning = true;
+                solarSyncProgress = 0.05f;
+                solarSyncStatus = "Stage 1/5: Preparing time window & fetching station history...";
+                solarSyncPdfPath.clear();
+            }
+            solarState.running = true;
+            solarState.progress = 0.05f;
+            solarState.status = "Stage 1/5: Preparing time window & fetching station history...";
+            solarState.lastPdfPath.clear();
+
+            const SolarAnalysisState cfgSnap = solarState;
+            solarThread = std::thread([&, cfgSnap]() {
+                auto setStage = [&](float prog, const std::string &msg) {
+                    std::lock_guard<std::mutex> lock(solarSyncMutex);
+                    solarSyncProgress = prog;
+                    solarSyncStatus = msg;
+                };
+
+                // Stage 1: Compute startUtc, endUtc, stepSec & fetch station history
+                const int64_t stepSecs[] = {900, 1800, 3600, 21600, 86400};
+                const int64_t stepSec = stepSecs[std::clamp(cfgSnap.stepIndex, 0, 4)];
+                int64_t endUtc = static_cast<int64_t>(std::time(nullptr));
+                int64_t startUtc = endUtc - 365 * 86400;
+                std::string startStr = cfgSnap.startDate;
+                std::string endStr = cfgSnap.endDate;
+                if (cfgSnap.timePresetIndex != 6) {
+                    const int daysBack[] = {30, 90, 180, 365, 730, 3652};
+                    const int d = daysBack[std::clamp(cfgSnap.timePresetIndex, 0, 5)];
+                    startUtc = endUtc - static_cast<int64_t>(d) * 86400;
+                    char b1[16], b2[16];
+                    std::tm tm1{}, tm2{};
+                    std::time_t sT = static_cast<std::time_t>(startUtc);
+                    std::time_t eT = static_cast<std::time_t>(endUtc);
+                    gmtime_r(&sT, &tm1);
+                    gmtime_r(&eT, &tm2);
+                    std::strftime(b1, sizeof(b1), "%Y-%m-%d", &tm1);
+                    std::strftime(b2, sizeof(b2), "%Y-%m-%d", &tm2);
+                    startStr = b1;
+                    endStr = b2;
+                } else {
+                    std::tm tm1{}, tm2{};
+                    if (std::sscanf(cfgSnap.startDate, "%d-%d-%d", &tm1.tm_year, &tm1.tm_mon, &tm1.tm_mday) == 3) {
+                        tm1.tm_year -= 1900; tm1.tm_mon -= 1;
+                        startUtc = timegm(&tm1);
+                    }
+                    if (std::sscanf(cfgSnap.endDate, "%d-%d-%d", &tm2.tm_year, &tm2.tm_mon, &tm2.tm_mday) == 3) {
+                        tm2.tm_year -= 1900; tm2.tm_mon -= 1;
+                        endUtc = timegm(&tm2) + 86399;
+                    }
+                }
+
+                const int reqGroundYears = cfgSnap.mcpEnabled
+                                             ? std::clamp(cfgSnap.mcpGroundYears, 0, 5)
+                                             : (cfgSnap.useGroundSensors ? -1 : 0);
+                const int reqEra5Years = cfgSnap.mcpEnabled
+                                           ? std::clamp(cfgSnap.mcpEra5Years, 0, 30)
+                                           : 0;
+                const bool fetchGround = cfgSnap.mcpEnabled
+                                             ? (reqGroundYears > 0)
+                                             : cfgSnap.useGroundSensors;
+                if (cfgSnap.mcpEnabled && reqGroundYears > 0 && cfgSnap.timePresetIndex != 6) {
+                    startUtc = endUtc - static_cast<int64_t>(reqGroundYears) * 365 * 86400;
+                    char b1[16], b2[16];
+                    std::tm tm1{}, tm2{};
+                    std::time_t sT = static_cast<std::time_t>(startUtc);
+                    std::time_t eT = static_cast<std::time_t>(endUtc);
+                    gmtime_r(&sT, &tm1);
+                    gmtime_r(&eT, &tm2);
+                    std::strftime(b1, sizeof(b1), "%Y-%m-%d", &tm1);
+                    std::strftime(b2, sizeof(b2), "%Y-%m-%d", &tm2);
+                    startStr = b1;
+                    endStr = b2;
+                }
+
+                const uint64_t rateLimitBefore = http_utils::HttpMetrics::global().snapshot().http429Count;
+                LocalKriging stSolarKriging, stTempKriging;
+                VariogramParams stSolarVp, stTempVp;
+                std::vector<KrigingSample> sSamples, tSamples;
+                if (fetchGround && stationPool) {
+                    setStage(0.05f, "Stage 1/5: Loading backbone & regional weather stations...");
+                    stationPool->fetchAllLatest(".cache/data", false, nullptr, &solarCancelFlag);
+                    if (solarCancelFlag.load(std::memory_order_acquire)) {
+                        std::lock_guard<std::mutex> lock(solarSyncMutex);
+                        solarSyncRunning = false;
+                        solarSyncStatus = "Cancelled.";
+                        return;
+                    }
+                    const GeoBounds siteVp{std::max(-85.0, cfgSnap.latDeg - 1.5),
+                                           std::min(85.0, cfgSnap.latDeg + 1.5),
+                                           cfgSnap.lonDeg - 2.0,
+                                           cfgSnap.lonDeg + 2.0};
+                    std::vector<DataPoint> tmpPts;
+                    stationPool->fetchViewportFor(siteVp, ".cache/data", WeatherVar::SolarGhi, tmpPts);
+                    stationPool->fetchViewportFor(siteVp, ".cache/data", WeatherVar::Temperature, tmpPts);
+
+                    auto prepareVar = [&](WeatherVar var, BaselineMode bMode,
+                                          const LocalKriging::HyperparamPriors &priors,
+                                          LocalKriging &outModel, VariogramParams &outVp,
+                                          std::vector<KrigingSample> &outSamples,
+                                          float progBase, float progSpan, const char *label) {
+                        std::vector<DataPoint> varPts;
+                        stationPool->extractVariable(var, varPts);
+                        std::vector<std::pair<double, std::string>> dists;
+                        dists.reserve(varPts.size());
+                        const glm::dvec3 sitePos = kriging_math::latLonToUnitSphere(cfgSnap.latDeg, cfgSnap.lonDeg);
+                        for (const auto &pt : varPts) {
+                            if (pt.stationId.empty()) continue;
+                            double d = kriging_math::chordalDistance(
+                                sitePos, kriging_math::latLonToUnitSphere(pt.latDeg, pt.lonDeg));
+                            dists.emplace_back(d, pt.stationId);
+                        }
+                        std::sort(dists.begin(), dists.end(),
+                                  [](const auto &a, const auto &b) { return a.first < b.first; });
+                        const size_t k = std::min<size_t>(24, dists.size());
+                        std::vector<std::string> stnIds;
+                        stnIds.reserve(k);
+                        for (size_t i = 0; i < k; ++i) {
+                            stnIds.push_back(dists[i].second);
+                        }
+                        std::vector<DataPoint> histPts;
+                        auto progressCb = [&](float frac) {
+                            setStage(progBase + progSpan * 0.7f * std::clamp(frac, 0.0f, 1.0f),
+                                     std::string("Stage 1/5: Fetching ") + label + " history...");
+                        };
+                        stationPool->fetchHistory(stnIds, var, startUtc, endUtc, ".cache/data",
+                                                  histPts, progressCb, &solarCancelFlag);
+                        if (solarCancelFlag.load(std::memory_order_acquire) || histPts.empty()) {
+                            return;
+                        }
+                        outSamples = buildDetrendedSamples(histPts, bMode, chelsaBaseline, windBaseline, startUtc, false, &siteVp, elevationService);
+                        std::sort(outSamples.begin(), outSamples.end(),
+                                  [](const auto &a, const auto &b) { return a.timestampSec < b.timestampSec; });
+                        if (outSamples.empty()) return;
+                        std::vector<KrigingSample> seed;
+                        const size_t stride = std::max<size_t>(1, outSamples.size() / 512);
+                        for (size_t i = 0; i < outSamples.size(); i += stride) {
+                            seed.push_back(outSamples[i]);
+                        }
+                        DatasetDisplayConfig dCfg = MultiVarDataset::configForVariable(var);
+                        ElevationPrior ep = elevationPriorForMode(bMode, dCfg);
+                        outModel.build(seed, outVp, ep);
+                        if (outSamples.size() >= 16) {
+                            setStage(progBase + progSpan * 0.85f,
+                                     std::string("Stage 1/5: Fitting ") + label + " spatio-temporal LOOCV...");
+                            outVp = outModel.fitSpatioTemporalLOOCV(outSamples, priors);
+                            if (var == WeatherVar::SolarGhi) {
+                                outVp.sill = std::max(outVp.sill, 1e-4);
+                            }
+                        }
+                    };
+
+                    prepareVar(WeatherVar::SolarGhi, BaselineMode::SolarClearSky,
+                               LocalKriging::HyperparamPriors::forSolarKt(),
+                               stSolarKriging, stSolarVp, sSamples, 0.12f, 0.18f, "Solar");
+                    if (solarCancelFlag.load(std::memory_order_acquire)) {
+                        std::lock_guard<std::mutex> lock(solarSyncMutex);
+                        solarSyncRunning = false;
+                        solarSyncStatus = "Cancelled.";
+                        return;
+                    }
+                    prepareVar(WeatherVar::Temperature, BaselineMode::ChelsaTemp,
+                               LocalKriging::HyperparamPriors::forTemperature(),
+                               stTempKriging, stTempVp, tSamples, 0.30f, 0.18f, "Temperature");
+                }
+
+                const uint64_t rateLimitAfter = http_utils::HttpMetrics::global().snapshot().http429Count;
+                const bool wasRateLimited = (rateLimitAfter > rateLimitBefore);
+                const bool groundFailed = fetchGround && sSamples.empty();
+
+                // Stage 2: Compute 10m DEM elevation & 36-sector horizon + reconstruct time series
+                setStage(0.48f, "Stage 2/5: Computing 10m DEM horizon & reconstructing time series...");
+                if (solarCancelFlag.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lock(solarSyncMutex);
+                    solarSyncRunning = false;
+                    solarSyncStatus = "Cancelled.";
+                    return;
+                }
+
+                const double siteElevM = elevationService->sampleDetailed(cfgSnap.latDeg, cfgSnap.lonDeg, 14);
+                const HorizonProfile horizon = computeHorizonProfile(cfgSnap.latDeg, cfgSnap.lonDeg, *elevationService);
+
+                pv::SiteData siteData;
+                siteData.meta.lat_deg = cfgSnap.latDeg;
+                siteData.meta.lon_deg = cfgSnap.lonDeg;
+                siteData.meta.elev_m = siteElevM;
+                siteData.meta.svf = horizon.svf;
+                for (int i = 0; i < 36; ++i) {
+                    siteData.meta.horizon_deg_36[i] = horizon.horizonElevRad[i] * (180.0 / 3.14159265358979323846);
+                }
+                siteData.meta.timezone = cfgSnap.timezone;
+                siteData.meta.use_ground_sensors = fetchGround;
+                siteData.step_hours = static_cast<double>(stepSec) / 3600.0;
+                if (fetchGround) {
+                    siteData.meta.solar_kernel = "matern32";
+                    siteData.meta.temp_kernel = "matern32";
+                    siteData.meta.solar_range_km = stSolarVp.rangeKm;
+                    siteData.meta.solar_time_range_h = stSolarVp.timeRangeHours;
+                    siteData.meta.solar_nugget = stSolarVp.nugget;
+                    siteData.meta.solar_sill = stSolarVp.sill;
+                    siteData.meta.temp_range_km = stTempVp.rangeKm;
+                    siteData.meta.temp_time_range_h = stTempVp.timeRangeHours;
+                    siteData.meta.temp_nugget = stTempVp.nugget;
+                    siteData.meta.temp_sill = stTempVp.sill;
+                } else {
+                    siteData.meta.solar_kernel = "baseline_only";
+                    siteData.meta.temp_kernel = "baseline_only";
+                }
+
+                const int64_t solarWinSec = static_cast<int64_t>(std::max(1.0, stSolarVp.timeRangeHours) * 3600.0 * 3.0);
+                const int64_t tempWinSec = static_cast<int64_t>(std::max(1.0, stTempVp.timeRangeHours) * 3600.0 * 3.0);
+                std::vector<KrigingSample> winBuf;
+                auto cmpTs = [](const KrigingSample &s, int64_t ts) { return s.timestampSec < ts; };
+                auto cmpTsUpper = [](int64_t ts, const KrigingSample &s) { return ts < s.timestampSec; };
+
+                for (int64_t t = startUtc; (fetchGround || reqEra5Years == 0) && t <= endUtc; t += stepSec) {
+                    if (solarCancelFlag.load(std::memory_order_acquire)) {
+                        std::lock_guard<std::mutex> lock(solarSyncMutex);
+                        solarSyncRunning = false;
+                        solarSyncStatus = "Cancelled.";
+                        return;
+                    }
+                    pv::SiteTimestep ts;
+                    char isoBuf[32];
+                    std::tm tmUtc{};
+                    std::time_t tSec = static_cast<std::time_t>(t);
+                    gmtime_r(&tSec, &tmUtc);
+                    std::strftime(isoBuf, sizeof(isoBuf), "%Y-%m-%dT%H:%M:%SZ", &tmUtc);
+                    ts.timestamp_utc = isoBuf;
+                    ts.timestamp_sec = t;
+
+                    double tempC = chelsaBaseline
+                        ? chelsaBaseline->sampleAtTimestamp(cfgSnap.latDeg, cfgSnap.lonDeg, t, siteElevM)
+                        : ChelsaBaseline::fallbackTempC(cfgSnap.latDeg, siteElevM);
+                    double tempStd = 0.0;
+                    int tempN = 0;
+                    double tempNearest = 0.0;
+                    if (fetchGround && stTempKriging.isBuilt() && !tSamples.empty()) {
+                        auto itLo = std::lower_bound(tSamples.begin(), tSamples.end(), t - tempWinSec, cmpTs);
+                        auto itHi = std::upper_bound(tSamples.begin(), tSamples.end(), t + tempWinSec, cmpTsUpper);
+                        winBuf.assign(itLo, itHi);
+                        if (!winBuf.empty()) {
+                            const auto rawT = stTempKriging.querySpatioTemporal(cfgSnap.latDeg, cfgSnap.lonDeg, siteElevM, t, winBuf);
+                            if (rawT.valid) {
+                                tempC += rawT.mean;
+                                tempStd = rawT.stdDev;
+                                tempN = rawT.stationsUsed;
+                                tempNearest = rawT.nearestKm;
+                            }
+                        }
+                    }
+
+                    const SolarAngles eph = computeSolarAngles(cfgSnap.latDeg, cfgSnap.lonDeg, t);
+                    double ktMean = fetchGround ? 0.65 : 1.0;
+                    double ktStd = fetchGround ? std::sqrt(std::max(0.0, stSolarVp.sill + stSolarVp.nugget)) : 0.0;
+                    int solarN = 0;
+                    double solarNearest = -1.0;
+                    if (eph.elevRad > 0.0 && fetchGround && stSolarKriging.isBuilt() && !sSamples.empty()) {
+                        auto itLo = std::lower_bound(sSamples.begin(), sSamples.end(), t - solarWinSec, cmpTs);
+                        auto itHi = std::upper_bound(sSamples.begin(), sSamples.end(), t + solarWinSec, cmpTsUpper);
+                        winBuf.assign(itLo, itHi);
+                        if (!winBuf.empty()) {
+                            const auto kr = stSolarKriging.querySpatioTemporal(cfgSnap.latDeg, cfgSnap.lonDeg, siteElevM, t, winBuf);
+                            if (kr.valid) {
+                                ktMean = std::clamp(kr.mean, 0.0, 1.35);
+                                ktStd = kr.stdDev;
+                                solarN = kr.stationsUsed;
+                                solarNearest = kr.nearestKm;
+                            }
+                        }
+                    }
+
+                    const ClearnessReconstruction irr = (eph.elevRad > 0.0)
+                        ? reconstructSolarIrradiance(
+                              cfgSnap.latDeg, cfgSnap.lonDeg, siteElevM, t, ktMean, ktStd, horizon, false, tempC)
+                        : ClearnessReconstruction{};
+                    ts.ghi_wm2 = irr.ghiHoriz;
+                    ts.dni_wm2 = irr.dni;
+                    ts.dhi_wm2 = irr.dhi;
+                    ts.clearness_kt = (irr.ghiHoriz > 0.0) ? ktMean : 0.0;
+                    ts.kt_std = (irr.ghiHoriz > 0.0) ? ktStd : 0.0;
+                    ts.solar_poa_std_wm2 = irr.stdDev;
+                    ts.solar_elev_deg = eph.elevRad * (180.0 / 3.14159265358979323846);
+                    ts.solar_az_deg = eph.azRad * (180.0 / 3.14159265358979323846);
+                    ts.beam_vis = irr.beamVis;
+                    ts.albedo = irr.albedo;
+                    ts.solar_n_stations = solarN;
+                    ts.solar_nearest_km = solarNearest;
+                    ts.temp_c = tempC;
+                    ts.temp_std_c = tempStd;
+                    ts.temp_n_stations = tempN;
+                    ts.temp_nearest_km = tempNearest;
+                    siteData.steps.push_back(std::move(ts));
+                }
+
+                // Stage 2b: ERA5 MCP Long-Term Extension / Rate-Limit Fallback / 0-yr Handling
+                if (wasRateLimited || groundFailed) {
+                    const int fbYears = (reqEra5Years > 0) ? reqEra5Years : 10;
+                    setStage(0.52f, "Warning: Ground station API rate-limited/unavailable — switching to ERA5 archive...");
+                    std::vector<pv::Era5HourlyStep> era5Steps;
+                    std::string eraErr;
+                    std::tm tmNow{};
+                    std::time_t tNow = static_cast<std::time_t>(endUtc);
+                    gmtime_r(&tNow, &tmNow);
+                    if (pv::fetchEra5HourlyArchive(cfgSnap.latDeg, cfgSnap.lonDeg, fbYears,
+                                                   tmNow.tm_year + 1900, ".cache/data", era5Steps, &eraErr)) {
+                        pv::SiteData mcpSite;
+                        pv::McpDiagnostics mcpDiag;
+                        pv::SiteData emptyGround;
+                        emptyGround.meta = siteData.meta;
+                        if (pv::applyEra5Mcp(emptyGround, era5Steps, horizon, 0, fbYears, mcpSite, mcpDiag)) {
+                            mcpDiag.rate_limited = wasRateLimited;
+                            mcpDiag.warning = wasRateLimited
+                                ? "Ground station API rate-limited (HTTP 429); automatically switched to ERA5 archive."
+                                : "Ground station history unavailable; automatically switched to ERA5 archive.";
+                            mcpSite.meta.mcp = mcpDiag;
+                            siteData = std::move(mcpSite);
+                        }
+                    } else {
+                        siteData.meta.mcp.mode = "baseline_only";
+                        siteData.meta.mcp.rate_limited = wasRateLimited;
+                        siteData.meta.mcp.warning = "Ground station API rate-limited and ERA5 unavailable; using baseline.";
+                    }
+                } else if (reqEra5Years > 0) {
+                    setStage(0.52f, "Stage 2b/5: Fetching ERA5 archive & calibrating MCP...");
+                    std::vector<pv::Era5HourlyStep> era5Steps;
+                    std::string eraErr;
+                    std::tm tmNow{};
+                    std::time_t tNow = static_cast<std::time_t>(endUtc);
+                    gmtime_r(&tNow, &tmNow);
+                    if (pv::fetchEra5HourlyArchive(cfgSnap.latDeg, cfgSnap.lonDeg, reqEra5Years,
+                                                   tmNow.tm_year + 1900, ".cache/data", era5Steps, &eraErr)) {
+                        pv::SiteData mcpSite;
+                        pv::McpDiagnostics mcpDiag;
+                        const int gYrs = (reqGroundYears > 0) ? reqGroundYears : (fetchGround ? 1 : 0);
+                        if (pv::applyEra5Mcp(siteData, era5Steps, horizon, gYrs, reqEra5Years, mcpSite, mcpDiag)) {
+                            siteData = std::move(mcpSite);
+                        }
+                    } else if (fetchGround) {
+                        siteData.meta.mcp.mode = "ground_only";
+                        siteData.meta.mcp.warning = "ERA5 archive unavailable; fell back to local ground-station Kriging.";
+                    }
+                } else if (reqGroundYears == 0 && reqEra5Years == 0) {
+                    siteData.meta.mcp.mode = "baseline_only";
+                    siteData.meta.mcp.warning = "Both Ground Kriging and ERA5 set to 0 yr; using clear-sky/CHELSA baseline.";
+                } else {
+                    siteData.meta.mcp.mode = "ground_only";
+                    siteData.meta.mcp.ground_years = (reqGroundYears > 0) ? reqGroundYears : 1;
+                }
+
+                if (!siteData.steps.empty()) {
+                    startStr = siteData.steps.front().timestamp_utc.substr(0, 10);
+                    endStr = siteData.steps.back().timestamp_utc.substr(0, 10);
+                }
+
+                // Stage 3: Build PvSystemConfig, run native C++ analysis, write JSON & defaults
+                setStage(0.55f, "Stage 3/5: Running native C++ PV simulation & UQ...");
+                pv::PvSystemConfig pvCfg;
+                pvCfg.planes.clear();
+                for (const auto &rs : cfgSnap.planes) {
+                    pv::PlaneConfig pc;
+                    pc.name = rs.name;
+                    pc.tilt_deg = rs.tiltDeg;
+                    pc.azimuth_deg = rs.azimuthDeg;
+                    pc.rated_kwp = rs.ratedKwp;
+                    pvCfg.planes.push_back(pc);
+                }
+                const char *kMountStrs[] = {"open_rack", "ventilated_roof", "flush_bipv"};
+                pvCfg.mounting_type = kMountStrs[std::clamp(cfgSnap.mountingTypeIndex, 0, 2)];
+                pvCfg.noct_override_c = cfgSnap.noctOverrideEnabled ? cfgSnap.noctOverrideC : 0.0;
+                pvCfg.temp_coeff_pct_per_c = cfgSnap.tempCoeffPctPerC;
+                pvCfg.iam_b0 = cfgSnap.iamB0;
+                pvCfg.system_loss_pct = cfgSnap.systemLossPct;
+                pvCfg.inverter_eff_pct = cfgSnap.inverterEffPct;
+                pvCfg.inverter_ac_max_kw = cfgSnap.inverterAcMaxKw;
+                pvCfg.annual_degradation_pct = cfgSnap.annualDegradationPct;
+                pvCfg.lifetime_years = cfgSnap.lifetimeYears;
+                pvCfg.mc_samples = cfgSnap.mcSamples;
+                pvCfg.co2_kg_per_kwh = cfgSnap.co2KgPerKwh;
+                pvCfg.module_eff_pct = cfgSnap.moduleEffPct;
+                pvCfg.voc_temp_coeff_pct_per_c = cfgSnap.vocTempCoeffPctPerC;
+                pvCfg.economics.enabled = cfgSnap.economicsEnabled;
+                pvCfg.economics.installed_cost_eur_per_kwp = cfgSnap.installedCostEurPerKwp;
+                pvCfg.economics.electricity_price_eur_per_kwh = cfgSnap.electricityPriceEurPerKwh;
+                pvCfg.economics.self_consumption_pct = cfgSnap.selfConsumptionPct;
+                pvCfg.economics.feed_in_tariff_eur_per_kwh = cfgSnap.feedInTariffEurPerKwh;
+                pvCfg.economics.discount_rate_pct = cfgSnap.discountRatePct;
+                pvCfg.economics.om_eur_per_kwp_yr = cfgSnap.omEurPerKwpYr;
+                pvCfg.economics.inverter_replacement_year = cfgSnap.inverterReplacementYear;
+                pvCfg.economics.inverter_replacement_eur_per_kw = cfgSnap.inverterReplacementEurPerKw;
+                pvCfg.economics.tariff_escalation_pct = cfgSnap.tariffEscalationPct;
+                pvCfg.economics.subsidy_pct = cfgSnap.subsidyPct;
+                pvCfg.economics.tax_credit_pct = cfgSnap.taxCreditPct;
+                pvCfg.economics.tax_credit_years = cfgSnap.taxCreditYears;
+                pvCfg.economics.export_enabled = cfgSnap.exportEnabled;
+                pvCfg.economics.battery.capacity_kwh = cfgSnap.batteryKwh;
+                pvCfg.economics.battery.cost_eur_per_kwh = cfgSnap.batteryCostEurPerKwh;
+                pvCfg.economics.battery.round_trip_eff_pct = cfgSnap.batteryRtEffPct;
+                pvCfg.economics.battery.replacement_year = cfgSnap.batteryReplYear;
+                pvCfg.economics.load.enabled = cfgSnap.loadProfileEnabled;
+                pvCfg.economics.load.annual_kwh = cfgSnap.annualLoadKwh;
+                for (int i = 0; i < 12; ++i) pvCfg.economics.load.monthly_kwh[i] = cfgSnap.monthlyLoadKwh[i];
+                for (int i = 0; i < 24; ++i) pvCfg.economics.load.hourly_weights[i] = cfgSnap.hourlyLoadWeights[i];
+                pvCfg.house_frame.enabled = true;
+                pvCfg.house_frame.center_lat_deg = cfgSnap.houseCenterLatDeg;
+                pvCfg.house_frame.center_lon_deg = cfgSnap.houseCenterLonDeg;
+                const double hNorth = pv::normalizeHouseNorthAzimuth(cfgSnap.housePrimaryAzDeg);
+                pvCfg.house_frame.north_azimuth_deg = hNorth;
+                pvCfg.compass_map_radius_m =
+                    std::clamp(static_cast<double>(cfgSnap.compassMapRadiusM), 10.0, 250.0);
+                pvCfg.mcp.enabled = cfgSnap.mcpEnabled;
+                pvCfg.mcp.ground_years = std::clamp(cfgSnap.mcpGroundYears, 0, 5);
+                pvCfg.mcp.era5_years = std::clamp(cfgSnap.mcpEra5Years, 0, 30);
+
+                auto wrap360d = [](double a) {
+                    double r = std::fmod(a, 360.0);
+                    return r < 0.0 ? r + 360.0 : r;
+                };
+                const double azS = wrap360d(hNorth + 180.0);
+                const double azE = wrap360d(hNorth + 90.0);
+                const double azW = wrap360d(hNorth + 270.0);
+                const double azN = wrap360d(hNorth);
+                if (pvCfg.planes.size() <= 1) {
+                    pvCfg.planes.clear();
+                    if (cfgSnap.selectedRefSide == 0) {
+                        pvCfg.house_frame.auto_select_best_side = true;
+                        pvCfg.planes.push_back(pv::PlaneConfig{
+                            "Ref S (Auto)", cfgSnap.baseTiltDeg, azS, cfgSnap.systemRatedKwp});
+                    } else {
+                        pvCfg.house_frame.auto_select_best_side = false;
+                        const char *labels[] = {"Ref S", "Ref E", "Ref W", "Ref N"};
+                        const double azs[] = {azS, azE, azW, azN};
+                        const int idx = std::clamp(cfgSnap.selectedRefSide - 1, 0, 3);
+                        pvCfg.planes.push_back(pv::PlaneConfig{
+                            labels[idx], cfgSnap.baseTiltDeg, azs[idx], cfgSnap.systemRatedKwp});
+                    }
+                } else {
+                    pvCfg.house_frame.auto_select_best_side = false;
+                }
+
+                std::filesystem::create_directories(".cache/solar_report_build");
+                pv::saveSolarDefaults(".cache/solar_defaults.cfg", pvCfg);
+
+                pv::PvAnalysisResult res = pv::runPvAnalysis(siteData, pvCfg);
+                const std::string jsonPath = ".cache/solar_report_build/analysis_results.json";
+                std::string jsonErr;
+                pv::writeSolarAnalysisJson(jsonPath, res, &jsonErr);
+
+                if (solarCancelFlag.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lock(solarSyncMutex);
+                    solarSyncRunning = false;
+                    solarSyncStatus = "Cancelled.";
+                    return;
+                }
+
+                // Stage 4: Invoke Python report builder
+                setStage(0.80f, "Stage 4/5: Rendering vector PDFs & compiling LaTeX report...");
+                std::filesystem::create_directories(cfgSnap.outputDir);
+                char pdfName[256];
+                std::snprintf(pdfName, sizeof(pdfName),
+                              "%s/solar_report_%.3f_%.3f_%s_%s.pdf",
+                              cfgSnap.outputDir, cfgSnap.latDeg, cfgSnap.lonDeg,
+                              startStr.c_str(), endStr.c_str());
+                const std::string pyBin =
+                    std::filesystem::exists(".venv/bin/python3") ? ".venv/bin/python3" : "python3";
+                const std::string cmd = pyBin + " scripts/build_solar_report.py \"" +
+                                        jsonPath + "\" -o \"" + std::string(pdfName) + "\"";
+                const int rc = std::system(cmd.c_str());
+
+                std::lock_guard<std::mutex> lock(solarSyncMutex);
+                solarSyncRunning = false;
+                solarSyncProgress = 1.0f;
+                if (rc == 0 && std::filesystem::exists(pdfName)) {
+                    solarSyncPdfPath = pdfName;
+                    solarSyncStatus = std::string("Stage 5/5: Report ready: ") + pdfName;
+                    if (cfgSnap.autoOpenPdf) {
+                        std::string openCmd = std::string("open \"") + pdfName + "\"";
+                        std::system(openCmd.c_str());
+                    }
+                } else {
+                    solarSyncStatus = "Report generation failed (exit " + std::to_string(rc) + ").";
+                }
+            });
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(solarSyncMutex);
+            solarState.running = solarSyncRunning;
+            solarState.progress = solarSyncProgress;
+            if (!solarSyncStatus.empty()) {
+                solarState.status = solarSyncStatus;
+            }
+            if (!solarSyncPdfPath.empty()) {
+                solarState.lastPdfPath = solarSyncPdfPath;
+            }
+        }
+
+        if (inspector.requestCancelExport) {
+            inspector.requestCancelExport = false;
+            exportSync.cancelRequested.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(exportSync.mutex);
+            exportSync.status = "Cancelling...";
+        }
+        if (exportSync.active.load(std::memory_order_acquire)) {
+            inspector.exporting = true;
+            inspector.exportProgress =
+                exportSync.progress.load(std::memory_order_acquire);
+            std::lock_guard<std::mutex> lock(exportSync.mutex);
+            inspector.exportStatus = exportSync.status;
+        } else {
+            std::lock_guard<std::mutex> lock(exportSync.mutex);
+            if (exportSync.finished) {
+                exportSync.finished = false;
+                inspector.exporting = false;
+                inspector.exportProgress =
+                    exportSync.progress.load(std::memory_order_acquire);
+                inspector.exportStatus = exportSync.status;
+                inspector.previewValues = exportSync.previewValues;
+                inspector.previewLabel = exportSync.previewLabel;
+            }
+        }
+
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            ui.processEvent(event);
+
+            if (event.type == SDL_EVENT_QUIT) {
+                if (exportSync.active.load(std::memory_order_acquire) ||
+                    solarState.running) {
+                    closePrompt.open = true;
+                } else {
+                    running = false;
+                }
+            } else if (event.type == SDL_EVENT_KEY_DOWN &&
+                       !ui.wantCaptureKeyboard()) {
+                switch (event.key.key) {
+                case SDLK_ESCAPE:
+                    if (solarState.houseFrameAlignMode) {
+                        solarState.houseFrameAlignMode = false;
+                        solarState.houseDragMode = 0;
+                    } else if (exportSync.active.load(
+                                   std::memory_order_acquire) ||
+                               solarState.running) {
+                        closePrompt.open = true;
+                    } else {
+                        running = false;
+                    }
+                    break;
+                case SDLK_R:
+                    camera.reset();
+                    break;
+                case SDLK_S:
+                    controls.showStations = !controls.showStations;
+                    break;
+                case SDLK_U:
+                    units = (units == UnitSystem::Metric)
+                                ? UnitSystem::Imperial
+                                : UnitSystem::Metric;
+                    break;
+                case SDLK_V:
+                    if (datasetRegistry.size() >= 2) {
+                        controls.activeDatasetIndex =
+                            (controls.activeDatasetIndex == 0) ? 1 : 0;
+                        controls.datasetChanged = true;
+                    }
+                    break;
+                case SDLK_1:
+                    style.nextTheme();
+                    currentStyleVer = tileCache.setStyle(style);
+                    break;
+                case SDLK_2:
+                    style.showBoundaries = !style.showBoundaries;
+                    currentStyleVer = tileCache.setStyle(style);
+                    break;
+                case SDLK_3:
+                    style.showRoads = !style.showRoads;
+                    currentStyleVer = tileCache.setStyle(style);
+                    break;
+                case SDLK_4:
+                case SDLK_G:
+                    style.showGrid = !style.showGrid;
+                    break;
+                case SDLK_5:
+                case SDLK_L:
+                    style.showLabels = !style.showLabels;
+                    break;
+                default:
+                    break;
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+                       event.button.button == SDL_BUTTON_LEFT &&
+                       solarState.open && solarState.houseFrameAlignMode &&
+                       !ui.wantCaptureMouse()) {
+                const float mx = event.button.x;
+                const float my = event.button.y;
+                const float cx = solarState.houseCenterScreenX;
+                const float cy = solarState.houseCenterScreenY;
+                const float dx = mx - cx;
+                const float dy = my - cy;
+                const float dist = std::hypot(dx, dy);
+                if (solarState.houseCenterVisible && dist <= 16.0f) {
+                    solarState.houseDragMode = 2; // move center
+                } else if (solarState.houseCenterVisible &&
+                           std::fabs(dist - solarState.houseRadiusPx) <= 24.0f) {
+                    solarState.houseDragMode = 1; // rotate
+                    float az = std::atan2(dx, -dy) * (180.0f / 3.14159265f);
+                    if (az < 0.0f) az += 360.0f;
+                    solarState.housePrimaryAzDeg = az;
+                    solarState.houseFrameEnabled = true;
+                } else {
+                    solarState.houseDragMode = 3; // free trace line
+                    solarState.houseDrawStartX = mx;
+                    solarState.houseDrawStartY = my;
+                    solarState.houseDrawCurX = mx;
+                    solarState.houseDrawCurY = my;
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP &&
+                       event.button.button == SDL_BUTTON_LEFT &&
+                       solarState.houseDragMode != 0) {
+                solarState.houseDragMode = 0;
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+                       event.button.button == SDL_BUTTON_RIGHT &&
+                       !ui.wantCaptureMouse()) {
+                int winW = 0;
+                int winH = 0;
+                SDL_GetWindowSize(window, &winW, &winH);
+                double hitLat = 0.0;
+                double hitLon = 0.0;
+                if (camera.screenToLatLon(event.button.x, event.button.y, winW,
+                                          winH, hitLat, hitLon)) {
+                    inspector.open = true;
+                    inspector.latDeg = hitLat;
+                    inspector.lonDeg = hitLon;
+                    if (solarState.open) {
+                        solarState.latDeg = hitLat;
+                        solarState.lonDeg = hitLon;
+                        solarState.houseCenterLatDeg = hitLat;
+                        solarState.houseCenterLonDeg = hitLon;
+                    }
+                    inspector.valid = false;
+                    inspector.selectedStationInfo.clear();
+                    if (controls.showStations && currentRawPoints &&
+                        !currentRawPoints->empty()) {
+                        const double tolDeg = std::clamp(
+                            camera.visibleVerticalDegrees() * 0.025, 0.01, 0.5);
+                        double bestDist2 = tolDeg * tolDeg;
+                        const DataPoint *bestPt = nullptr;
+                        for (const auto &pt : *currentRawPoints) {
+                            const double dLat = pt.latDeg - hitLat;
+                            const double dLon =
+                                std::remainder(pt.lonDeg - hitLon, 360.0);
+                            const double d2 = dLat * dLat + dLon * dLon;
+                            if (d2 < bestDist2) {
+                                bestDist2 = d2;
+                                bestPt = &pt;
+                            }
+                        }
+                        if (bestPt) {
+                            std::string ageSuffix;
+                            if (bestPt->timestampSec > 0) {
+                                const int64_t nowTs =
+                                    static_cast<int64_t>(std::time(nullptr));
+                                const int64_t ageSec = std::max<int64_t>(
+                                    0, nowTs - bestPt->timestampSec);
+                                const std::time_t obsTime =
+                                    static_cast<std::time_t>(
+                                        bestPt->timestampSec);
+                                std::tm tmObs{};
+                                gmtime_r(&obsTime, &tmObs);
+                                char ageBuf[64];
+                                const int64_t mins = ageSec / 60;
+                                if (mins < 60) {
+                                    std::snprintf(
+                                        ageBuf, sizeof(ageBuf),
+                                        " @ %02d:%02d UTC (%lldm ago)",
+                                        tmObs.tm_hour, tmObs.tm_min,
+                                        static_cast<long long>(mins));
+                                } else {
+                                    const int64_t hrs = mins / 60;
+                                    const int64_t remMins = mins % 60;
+                                    std::snprintf(
+                                        ageBuf, sizeof(ageBuf),
+                                        " @ %02d:%02d UTC (%lldh %lldm ago)",
+                                        tmObs.tm_hour, tmObs.tm_min,
+                                        static_cast<long long>(hrs),
+                                        static_cast<long long>(remMins));
+                                }
+                                ageSuffix = ageBuf;
+                            }
+                            char buf[256];
+                            std::snprintf(
+                                buf, sizeof(buf),
+                                "Station %s (%.3f, %.3f, %.0f m): %.2f %s%s",
+                                bestPt->stationId.c_str(), bestPt->latDeg,
+                                bestPt->lonDeg, bestPt->elevationM,
+                                bestPt->value, controls.datasetUnit.c_str(),
+                                ageSuffix.c_str());
+                            inspector.selectedStationInfo = buf;
+                        }
+                    }
+                    inspector.previewValues.clear();
+                    inspector.previewLabel.clear();
+
+                    enqueueInspect(hitLat, hitLon, currentDataset, currentCfg,
+                                   currentModel, currentRawPoints,
+                                   currentBaseCfg, currentSnapshotTs);
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_MOTION &&
+                       !ui.wantCaptureMouse()) {
+                if (solarState.open && solarState.houseFrameAlignMode &&
+                    solarState.houseDragMode != 0 &&
+                    (event.motion.state & SDL_BUTTON_LMASK) != 0) {
+                    int winW = 0;
+                    int winH = 0;
+                    SDL_GetWindowSize(window, &winW, &winH);
+                    const float mx = event.motion.x;
+                    const float my = event.motion.y;
+                    if (solarState.houseDragMode == 1) {
+                        const float dx = mx - solarState.houseCenterScreenX;
+                        const float dy = my - solarState.houseCenterScreenY;
+                        float az = std::atan2(dx, -dy) * (180.0f / 3.14159265f);
+                        if ((SDL_GetModState() & SDL_KMOD_SHIFT) != 0) {
+                            az = std::round(az / 5.0f) * 5.0f;
+                        }
+                        if (az < 0.0f) az += 360.0f;
+                        if (az >= 360.0f) az -= 360.0f;
+                        solarState.housePrimaryAzDeg = az;
+                        solarState.houseFrameEnabled = true;
+                    } else if (solarState.houseDragMode == 2) {
+                        double lat = 0.0, lon = 0.0;
+                        if (camera.screenToLatLon(mx, my, winW, winH, lat, lon)) {
+                            solarState.houseCenterLatDeg = lat;
+                            solarState.houseCenterLonDeg = lon;
+                            solarState.latDeg = lat;
+                            solarState.lonDeg = lon;
+                            inspector.latDeg = lat;
+                            inspector.lonDeg = lon;
+                            solarState.houseFrameEnabled = true;
+                        }
+                    } else if (solarState.houseDragMode == 3) {
+                        solarState.houseDrawCurX = mx;
+                        solarState.houseDrawCurY = my;
+                        const float vx = mx - solarState.houseDrawStartX;
+                        const float vy = my - solarState.houseDrawStartY;
+                        if (std::hypot(vx, vy) >= 8.0f) {
+                            const float midX = 0.5f * (solarState.houseDrawStartX + mx);
+                            const float midY = 0.5f * (solarState.houseDrawStartY + my);
+                            double lat = 0.0, lon = 0.0;
+                            if (camera.screenToLatLon(midX, midY, winW, winH, lat, lon)) {
+                                solarState.houseCenterLatDeg = lat;
+                                solarState.houseCenterLonDeg = lon;
+                                solarState.latDeg = lat;
+                                solarState.lonDeg = lon;
+                                inspector.latDeg = lat;
+                                inspector.lonDeg = lon;
+                            }
+                            float az = std::atan2(vx, -vy) * (180.0f / 3.14159265f);
+                            if (az < 0.0f) az += 360.0f;
+                            solarState.housePrimaryAzDeg = az;
+                            solarState.houseFrameEnabled = true;
+                        }
+                    }
+                } else if ((event.motion.state & SDL_BUTTON_LMASK) != 0) {
+                    int winW = 0;
+                    int winH = 0;
+                    SDL_GetWindowSize(window, &winW, &winH);
+                    camera.rotate(static_cast<double>(event.motion.xrel),
+                                  static_cast<double>(event.motion.yrel),
+                                  static_cast<double>(winH));
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_WHEEL &&
+                       !ui.wantCaptureMouse()) {
+                camera.zoom(static_cast<double>(event.wheel.y));
+            }
+        }
+
+        camera.update(dt);
+        controls.camLatDeg = camera.latDeg();
+        controls.camLonDeg = camera.lonDeg();
+        controls.camAltM = camera.altitudeMeters();
+
+        // Live solar position & daily solar arc for HUD compass
+        {
+            const double refLat = solarState.open ? solarState.latDeg : controls.camLatDeg;
+            const double refLon = solarState.open ? solarState.lonDeg : controls.camLonDeg;
+            const int64_t nowTs = currentSnapshotTs;
+            const SolarAngles eph = computeSolarAngles(refLat, refLon, nowTs);
+            constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+            double azDeg = std::fmod(eph.azRad * kRadToDeg, 360.0);
+            if (azDeg < 0.0) azDeg += 360.0;
+            controls.sunAzDeg = azDeg;
+            controls.sunElevDeg = eph.elevRad * kRadToDeg;
+
+            static int64_t cachedSunDay = -1;
+            static int cachedSunLat10 = 999999;
+            static int cachedSunLon10 = 999999;
+            const int64_t dayIdx = nowTs / 86400;
+            const int lat10 = static_cast<int>(std::llround(refLat * 10.0));
+            const int lon10 = static_cast<int>(std::llround(refLon * 10.0));
+            if (dayIdx != cachedSunDay || lat10 != cachedSunLat10 || lon10 != cachedSunLon10) {
+                cachedSunDay = dayIdx;
+                cachedSunLat10 = lat10;
+                cachedSunLon10 = lon10;
+                const int64_t dayStart = dayIdx * 86400;
+                bool found = false;
+                double firstAz = 110.0, lastAz = 250.0;
+                for (int s = 0; s < 96; ++s) {
+                    const SolarAngles se = computeSolarAngles(refLat, refLon, dayStart + s * 900);
+                    if (se.elevRad > 0.0) {
+                        double saz = std::fmod(se.azRad * kRadToDeg, 360.0);
+                        if (saz < 0.0) saz += 360.0;
+                        if (!found) {
+                            firstAz = saz;
+                            found = true;
+                        }
+                        lastAz = saz;
+                    }
+                }
+                controls.hasSunArc = found;
+                if (found) {
+                    controls.sunArcStartAzDeg = firstAz;
+                    controls.sunArcEndAzDeg = lastAz;
+                }
+            }
+        }
+
+        if (!solarState.open) {
+            solarState.houseFrameAlignMode = false;
+            solarState.houseDragMode = 0;
+        } else if (solarState.houseFrameEnabled || solarState.houseFrameAlignMode) {
+            int winW = 0;
+            int winH = 0;
+            SDL_GetWindowSize(window, &winW, &winH);
+            double sx = 0.0;
+            double sy = 0.0;
+            solarState.houseCenterVisible = camera.latLonToScreen(
+                solarState.houseCenterLatDeg, solarState.houseCenterLonDeg,
+                static_cast<double>(winW), static_cast<double>(winH), sx, sy);
+            solarState.houseCenterScreenX = static_cast<float>(sx);
+            solarState.houseCenterScreenY = static_cast<float>(sy);
+        } else {
+            solarState.houseCenterVisible = false;
+        }
+
+        // Build ImGui frame
+        controls.isLightTheme = (style.theme == ThemePreset::CartoLight);
+        controls.computingGlobal = dataOverlay.isComputingGlobal();
+        controls.computingLocal = dataOverlay.isComputingLocal();
+        if (closePrompt.open || closePrompt.waitingToClose) {
+            const bool exportActive =
+                exportSync.active.load(std::memory_order_acquire) ||
+                solarState.running;
+            if (exportSync.active.load(std::memory_order_acquire)) {
+                closePrompt.progress = inspector.exportProgress;
+                closePrompt.status = inspector.exportStatus;
+            } else if (solarState.running) {
+                closePrompt.progress = solarState.progress;
+                closePrompt.status = solarState.status;
+            }
+            if (closePrompt.confirmCloseNow) {
+                running = false;
+            } else if (closePrompt.cancelClose) {
+                closePrompt.open = false;
+                closePrompt.waitingToClose = false;
+                closePrompt.cancelClose = false;
+            } else if (closePrompt.waitingToClose && !exportActive) {
+                running = false;
+            } else if (closePrompt.open && !exportActive) {
+                closePrompt.open = false;
+            }
+        }
+
+        ui.buildFrame(controls, inspector, solarState, &closePrompt);
+
+        if (controls.requestResetCamera) {
+            controls.requestResetCamera = false;
+            camera.reset();
+        }
+
+        if (controls.search.requestSearch && !controls.search.searching) {
+            controls.search.requestSearch = false;
+            const std::string q = controls.search.query;
+            if (!q.empty()) {
+                if (searchThread.joinable()) {
+                    searchThread.join();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(searchSyncMutex);
+                    searchSyncRunning = true;
+                    searchSyncReady = false;
+                    searchSyncStatus = "Searching...";
+                    searchSyncResults.clear();
+                }
+                controls.search.searching = true;
+                controls.search.status = "Searching...";
+                controls.search.results.clear();
+
+                searchThread = std::thread([&, q]() {
+                    std::vector<UiControlState::SearchResult> out;
+                    std::string status;
+                    double pLat = 0.0, pLon = 0.0;
+                    if (std::sscanf(q.c_str(), " %lf , %lf", &pLat, &pLon) == 2 ||
+                        std::sscanf(q.c_str(), " %lf %lf", &pLat, &pLon) == 2) {
+                        UiControlState::SearchResult r;
+                        char buf[64];
+                        std::snprintf(buf, sizeof(buf), "%.4f, %.4f", pLat, pLon);
+                        r.displayName = buf;
+                        r.latDeg = pLat;
+                        r.lonDeg = pLon;
+                        out.push_back(r);
+                    } else {
+                        std::string encoded;
+                        for (unsigned char c : q) {
+                            if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+                                encoded += static_cast<char>(c);
+                            } else if (c == ' ') {
+                                encoded += '+';
+                            } else {
+                                char hex[4];
+                                std::snprintf(hex, sizeof(hex), "%%%02X", c);
+                                encoded += hex;
+                            }
+                        }
+                        const size_t h = std::hash<std::string>{}(q);
+                        const std::string cachePath =
+                            ".cache/data/geocode/" + std::to_string(h) + ".json";
+                        std::string body;
+                        const std::string url =
+                            "https://nominatim.openstreetmap.org/search?format=json&limit=5&q=" +
+                            encoded;
+                        if (http_utils::httpGetCached(url, cachePath, 86400, body, 10) &&
+                            !body.empty()) {
+                            size_t pos = 0;
+                            while (out.size() < 5) {
+                                size_t latPos = body.find("\"lat\":\"", pos);
+                                size_t lonPos = body.find("\"lon\":\"", pos);
+                                size_t namePos = body.find("\"display_name\":\"", pos);
+                                if (latPos == std::string::npos || lonPos == std::string::npos ||
+                                    namePos == std::string::npos) {
+                                    break;
+                                }
+                                latPos += 7;
+                                lonPos += 7;
+                                namePos += 16;
+                                size_t latEnd = body.find('"', latPos);
+                                size_t lonEnd = body.find('"', lonPos);
+                                size_t nameEnd = body.find('"', namePos);
+                                if (latEnd == std::string::npos || lonEnd == std::string::npos ||
+                                    nameEnd == std::string::npos) {
+                                    break;
+                                }
+                                UiControlState::SearchResult r;
+                                r.latDeg = std::stod(body.substr(latPos, latEnd - latPos));
+                                r.lonDeg = std::stod(body.substr(lonPos, lonEnd - lonPos));
+                                r.displayName = body.substr(namePos, nameEnd - namePos);
+                                out.push_back(std::move(r));
+                                pos = std::max({latEnd, lonEnd, nameEnd}) + 1;
+                            }
+                        }
+                        if (out.empty()) {
+                            status = "No results found.";
+                        }
+                    }
+                    std::lock_guard<std::mutex> lock(searchSyncMutex);
+                    searchSyncRunning = false;
+                    searchSyncReady = true;
+                    searchSyncStatus = status;
+                    searchSyncResults = std::move(out);
+                });
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(searchSyncMutex);
+            controls.search.searching = searchSyncRunning;
+            if (searchSyncReady) {
+                searchSyncReady = false;
+                controls.search.status = searchSyncStatus;
+                controls.search.results = std::move(searchSyncResults);
+                if (controls.search.results.size() == 1) {
+                    controls.search.selectedResultIndex = 0;
+                }
+            }
+        }
+
+        if (controls.search.selectedResultIndex >= 0 &&
+            controls.search.selectedResultIndex <
+                static_cast<int>(controls.search.results.size())) {
+            const auto r = controls.search.results[controls.search.selectedResultIndex];
+            controls.search.selectedResultIndex = -1;
+            camera.flyTo(r.latDeg, r.lonDeg, 25000.0);
+            inspector.latDeg = r.latDeg;
+            inspector.lonDeg = r.lonDeg;
+            inspector.open = true;
+            inspector.valid = false;
+            inspector.selectedStationInfo.clear();
+            inspector.previewValues.clear();
+            inspector.previewLabel.clear();
+
+            enqueueInspect(r.latDeg, r.lonDeg, currentDataset, currentCfg,
+                           currentModel, currentRawPoints, currentBaseCfg,
+                           currentSnapshotTs);
+        }
+
+        // Handle UI actions
+        if (controls.datasetChanged) {
+            controls.datasetChanged = false;
+            if (exportSync.active.load(std::memory_order_acquire)) {
+                controls.activeDatasetIndex = activeDatasetIdx;
+                inspector.exportStatus =
+                    "Wait for export to finish before switching dataset";
+            } else {
+                inspector.previewValues.clear();
+                inspector.previewLabel.clear();
+                requestDatasetLoad(controls.activeDatasetIndex, false);
+            }
+        }
+
+        if (controls.requestRefreshData ||
+            reconnectRefreshRequested.exchange(false, std::memory_order_acq_rel)) {
+            controls.requestRefreshData = false;
+            if (!exportSync.active.load(std::memory_order_acquire)) {
+                requestDatasetLoad(activeDatasetIdx, true);
+            }
+        }
+
+        const uint64_t curCloudVer = cloudBaseline->version();
+        const bool cloudUpdated = (curCloudVer != lastCloudVer);
+        const bool solarCloudToggled =
+            (controls.solarUseCloudBaseline != lastSolarUseCloud);
+        if (cloudUpdated || solarCloudToggled) {
+            lastCloudVer = curCloudVer;
+            lastSolarUseCloud = controls.solarUseCloudBaseline;
+            if (currentBaselineMode == BaselineMode::CloudCover) {
+                controls.datasetStatus = cloudBaseline->statusSummary();
+                controls.paramsChanged = true;
+            } else if (currentBaselineMode == BaselineMode::SolarClearSky) {
+                if (currentRawPoints && !currentRawPoints->empty() &&
+                    controls.useSensorData) {
+                    const uint64_t gen = loadGen.load(std::memory_order_acquire);
+                    {
+                        std::lock_guard<std::mutex> lock(cloudRebuildCvMutex);
+                        cloudRebuildPendingReq = CloudRebuildRequest{
+                            gen, currentModel, currentRawPoints, currentCfg,
+                            currentSnapshotTs, controls.solarUseCloudBaseline};
+                    }
+                    cloudRebuildCv.notify_one();
+                } else {
+                    controls.paramsChanged = true;
+                }
+            }
+        }
+
+        if (controls.paramsChanged &&
+            ((currentModel && currentModel->isBuilt()) ||
+             currentBaselineMode == BaselineMode::SolarClearSky ||
+             currentBaselineMode == BaselineMode::CloudCover)) {
+            controls.paramsChanged = false;
+            {
+                std::lock_guard<std::mutex> lock(modelMutex);
+                ++modelVersion;
+                currentModelVer = modelVersion;
+            }
+            const OverlayBaselineConfig updatedBaseCfg =
+                makeBaselineConfig(currentBaselineMode, currentSnapshotTs);
+            currentBaseCfg = updatedBaseCfg;
+            dataOverlay.triggerGlobalRebuild(currentModel, elevationService,
+                                             updatedBaseCfg);
+
+            if (inspector.open) {
+                enqueueInspect(inspector.latDeg, inspector.lonDeg, currentDataset,
+                               currentCfg, currentModel, currentRawPoints,
+                               updatedBaseCfg, currentSnapshotTs);
+            }
+        }
+
+        if (inspector.requestBrowseExportDir) {
+            inspector.requestBrowseExportDir = false;
+            const char *defaultLoc =
+                (inspector.exportDir[0] != '\0') ? inspector.exportDir : nullptr;
+            SDL_ShowOpenFolderDialog(onFolderDialogComplete, &folderDialog,
+                                     window, defaultLoc, false);
+        }
+
+        if (inspector.requestExport &&
+            !exportSync.active.load(std::memory_order_acquire)) {
+            inspector.requestExport = false;
+            int64_t startUtc = 0;
+            int64_t endUtc = 0;
+            const bool canExport =
+                (inspector.exportIncludeSolar || inspector.exportIncludeTemp) ||
+                (!controls.useSensorData &&
+                 currentBaselineMode != BaselineMode::None) ||
+                (currentModel && currentModel->isBuilt()) ||
+                (currentBaselineMode == BaselineMode::SolarClearSky &&
+                 currentRawPoints && !currentRawPoints->empty());
+            if (!canExport) {
+                inspector.exportStatus = "Model not ready yet";
+            } else if (!parseUtcDateYmd(inspector.startDate, false, startUtc) ||
+                       !parseUtcDateYmd(inspector.endDate, true, endUtc) ||
+                       endUtc <= startUtc) {
+                inspector.exportStatus = "Invalid date range (YYYY-MM-DD)";
+            } else {
+                constexpr int64_t kStepsSec[5] = {900, 1800, 3600, 21600,
+                                                  86400};
+                const int stepIdx = std::clamp(inspector.stepIndex, 0, 4);
+                const int64_t stepSec = kStepsSec[stepIdx];
+
+                const double latDeg = inspector.latDeg;
+                const double lonDeg = inspector.lonDeg;
+                const double elevM = inspector.elevationM;
+                const std::string startStr(inspector.startDate);
+                const std::string endStr(inspector.endDate);
+                const std::string exportDirStr(
+                    inspector.exportDir[0] != '\0' ? inspector.exportDir
+                                                   : "exports");
+                const OverlayBaselineConfig exportBaseCfg =
+                    makeBaselineConfig(currentBaselineMode, currentSnapshotTs);
+                const bool incSolar = inspector.exportIncludeSolar;
+                const bool incTemp = inspector.exportIncludeTemp;
+                const bool isUnifiedWeather = (incSolar || incTemp);
+
+                if (exportThread.joinable()) {
+                    exportThread.join();
+                }
+                exportSync.cancelRequested.store(false,
+                                                 std::memory_order_release);
+                exportSync.active.store(true, std::memory_order_release);
+                exportSync.progress.store(0.02f, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(exportSync.mutex);
+                    exportSync.status = isUnifiedWeather
+                                            ? "Loading stations & history..."
+                                            : (controls.useSensorData
+                                                   ? "Fetching station history..."
+                                                   : "Evaluating baseline model...");
+                    exportSync.finished = false;
+                }
+
+                exportThread = std::thread(
+                    [&, model = currentModel, rawPts = currentRawPoints,
+                     exportDataset = currentDataset, cfg = currentCfg,
+                     exportBaseCfg, latDeg, lonDeg, elevM, startUtc, endUtc,
+                     stepSec, startStr, endStr, exportDirStr, incSolar, incTemp,
+                     isUnifiedWeather]() {
+                        if (isUnifiedWeather) {
+                            const GeoBounds siteVp{
+                                std::max(-85.0, latDeg - 1.5),
+                                std::min(85.0, latDeg + 1.5),
+                                lonDeg - 2.0,
+                                lonDeg + 2.0};
+                            if (stationPool) {
+                                stationPool->fetchAllLatest(
+                                    ".cache/data", false, nullptr,
+                                    &exportSync.cancelRequested);
+                                std::vector<DataPoint> tmpVpPts;
+                                if (incSolar) {
+                                    stationPool->fetchViewportFor(
+                                        siteVp, ".cache/data",
+                                        WeatherVar::SolarGhi, tmpVpPts);
+                                }
+                                if (incTemp &&
+                                    !exportSync.cancelRequested.load(
+                                        std::memory_order_acquire)) {
+                                    stationPool->fetchViewportFor(
+                                        siteVp, ".cache/data",
+                                        WeatherVar::Temperature, tmpVpPts);
+                                }
+                            }
+
+                            auto prepareVar = [&](WeatherVar var,
+                                                  BaselineMode bMode,
+                                                  LocalKriging &outModel,
+                                                  VariogramParams &outVp,
+                                                  std::vector<KrigingSample>
+                                                      &outSamples) {
+                                if (!stationPool) return;
+                                std::vector<DataPoint> varPts;
+                                stationPool->extractVariable(var, varPts);
+                                std::vector<std::string> stnIds;
+                                const glm::dvec3 qUnit =
+                                    kriging_math::latLonToUnitSphere(latDeg,
+                                                                     lonDeg);
+                                std::vector<std::pair<double, size_t>> dists;
+                                dists.reserve(varPts.size());
+                                for (size_t i = 0; i < varPts.size(); ++i) {
+                                    if (varPts[i].stationId.empty()) continue;
+                                    const double d =
+                                        kriging_math::chordalDistance(
+                                            qUnit,
+                                            kriging_math::latLonToUnitSphere(
+                                                varPts[i].latDeg,
+                                                varPts[i].lonDeg));
+                                    dists.emplace_back(d, i);
+                                }
+                                const size_t k =
+                                    std::min<size_t>(24, dists.size());
+                                std::partial_sort(
+                                    dists.begin(),
+                                    dists.begin() + static_cast<ptrdiff_t>(k),
+                                    dists.end());
+                                for (size_t i = 0; i < k; ++i) {
+                                    stnIds.push_back(
+                                        varPts[dists[i].second].stationId);
+                                }
+                                std::vector<DataPoint> histPts;
+                                if (!stnIds.empty() &&
+                                    !exportSync.cancelRequested.load(
+                                        std::memory_order_acquire)) {
+                                    stationPool->fetchHistory(
+                                        stnIds, var, startUtc, endUtc,
+                                        ".cache/data", histPts, nullptr,
+                                        &exportSync.cancelRequested);
+                                }
+                                if (!histPts.empty()) {
+                                    outSamples = buildDetrendedSamples(
+                                        histPts, bMode, chelsaBaseline,
+                                        windBaseline, startUtc, false, &siteVp,
+                                        elevationService);
+                                    std::sort(outSamples.begin(),
+                                              outSamples.end(),
+                                              [](const KrigingSample &a,
+                                                 const KrigingSample &b) {
+                                                  return a.timestampSec <
+                                                         b.timestampSec;
+                                              });
+                                }
+                                DatasetDisplayConfig dCfg =
+                                    MultiVarDataset::configForVariable(var);
+                                ElevationPrior ep =
+                                    elevationPriorForMode(bMode, dCfg);
+                                if (!outSamples.empty()) {
+                                    std::vector<KrigingSample> seed;
+                                    const size_t stride = std::max<size_t>(
+                                        1, outSamples.size() / 512);
+                                    for (size_t i = 0; i < outSamples.size();
+                                         i += stride) {
+                                        seed.push_back(outSamples[i]);
+                                    }
+                                    outModel.build(seed, outVp, ep);
+                                    if (outSamples.size() >= 16 &&
+                                        !exportSync.cancelRequested.load(
+                                            std::memory_order_acquire)) {
+                                        const auto priors =
+                                            (bMode ==
+                                             BaselineMode::SolarClearSky)
+                                                ? LocalKriging::HyperparamPriors::
+                                                      forSolarKt()
+                                                : LocalKriging::HyperparamPriors::
+                                                      forTemperature();
+                                        outVp = outModel.fitSpatioTemporalLOOCV(
+                                            outSamples, priors);
+                                    }
+                                } else {
+                                    outVp.sill = 0.08;
+                                    outVp.nugget = 0.015;
+                                    outVp.rangeKm = 120.0;
+                                    outVp.timeRangeHours = 4.0;
+                                    outModel.setVariogramParams(outVp);
+                                    outModel.setElevationPrior(ep);
+                                }
+                                if (bMode == BaselineMode::SolarClearSky) {
+                                    outVp.sill = std::max(outVp.sill, 1e-4);
+                                    outModel.setVariogramParams(outVp);
+                                }
+                            };
+
+                            LocalKriging solarModel, tempModel;
+                            VariogramParams solarVp{}, tempVp{};
+                            std::vector<KrigingSample> solarSamples,
+                                tempSamples;
+                            if (incSolar) {
+                                prepareVar(WeatherVar::SolarGhi,
+                                           BaselineMode::SolarClearSky,
+                                           solarModel, solarVp, solarSamples);
+                            }
+                            if (incTemp && !exportSync.cancelRequested.load(
+                                               std::memory_order_acquire)) {
+                                prepareVar(WeatherVar::Temperature,
+                                           BaselineMode::ChelsaTemp, tempModel,
+                                           tempVp, tempSamples);
+                            }
+                            if (exportSync.cancelRequested.load(
+                                    std::memory_order_acquire)) {
+                                std::lock_guard<std::mutex> lock(
+                                    exportSync.mutex);
+                                exportSync.status = "Export cancelled";
+                                exportSync.finished = true;
+                                exportSync.active.store(
+                                    false, std::memory_order_release);
+                                return;
+                            }
+
+                            double exportElevM = elevM;
+                            HorizonProfile exportHp{};
+                            std::vector<double> horizonDeg36;
+                            if (elevationService) {
+                                exportElevM = elevationService->sampleDetailed(
+                                    latDeg, lonDeg, 14);
+                            }
+                            if (incSolar && elevationService) {
+                                exportHp = computeHorizonProfile(
+                                    latDeg, lonDeg, *elevationService);
+                                horizonDeg36.reserve(HorizonProfile::kNumSectors);
+                                constexpr double kR2D =
+                                    180.0 / 3.14159265358979323846;
+                                for (double rad : exportHp.horizonElevRad) {
+                                    horizonDeg36.push_back(rad * kR2D);
+                                }
+                            }
+
+                            const int64_t totalSteps = std::max<int64_t>(
+                                1, (endUtc - startUtc) / stepSec + 1);
+                            std::vector<UnifiedExportRow> uRows;
+                            uRows.reserve(static_cast<size_t>(totalSteps));
+
+                            const int64_t solarWinSec = static_cast<int64_t>(
+                                std::max(2.5 * solarVp.timeRangeHours * 3600.0,
+                                         6.0 * 3600.0));
+                            const int64_t tempWinSec = static_cast<int64_t>(
+                                std::max(2.5 * tempVp.timeRangeHours * 3600.0,
+                                         6.0 * 3600.0));
+                            std::vector<KrigingSample> winBuf;
+                            winBuf.reserve(256);
+
+                            const bool hasSolarSensors =
+                                !solarSamples.empty() && solarModel.isBuilt();
+                            const bool hasTempSensors =
+                                !tempSamples.empty() && tempModel.isBuilt();
+
+                            const int64_t nowSec =
+                                static_cast<int64_t>(std::time(nullptr));
+                            int64_t cloudHistStartUtc = 0;
+                            std::vector<CloudSample> cloudHistHourly;
+                            if (incSolar && cloudBaseline && startUtc <= endUtc) {
+                                cloudBaseline->fetchHistoricalSeries(
+                                    latDeg, lonDeg, startUtc, endUtc,
+                                    cloudHistStartUtc, cloudHistHourly);
+                            }
+                            auto sampleCloudAt = [&](int64_t t) -> CloudSample {
+                                if (!cloudHistHourly.empty()) {
+                                    const int64_t maxOff =
+                                        static_cast<int64_t>(
+                                            cloudHistHourly.size() - 1) *
+                                        3600;
+                                    if (t >= cloudHistStartUtc &&
+                                        t <= cloudHistStartUtc + maxOff) {
+                                        const double hF =
+                                            static_cast<double>(
+                                                t - cloudHistStartUtc) /
+                                            3600.0;
+                                        const double hC = std::clamp(
+                                            hF, 0.0,
+                                            static_cast<double>(
+                                                cloudHistHourly.size() - 1));
+                                        const size_t i0 =
+                                            static_cast<size_t>(std::floor(hC));
+                                        const size_t i1 = std::min(
+                                            cloudHistHourly.size() - 1, i0 + 1);
+                                        const double f =
+                                            hC - static_cast<double>(i0);
+                                        CloudSample cs;
+                                        cs.total =
+                                            cloudHistHourly[i0].total +
+                                            f * (cloudHistHourly[i1].total -
+                                                 cloudHistHourly[i0].total);
+                                        cs.low =
+                                            cloudHistHourly[i0].low +
+                                            f * (cloudHistHourly[i1].low -
+                                                 cloudHistHourly[i0].low);
+                                        cs.mid =
+                                            cloudHistHourly[i0].mid +
+                                            f * (cloudHistHourly[i1].mid -
+                                                 cloudHistHourly[i0].mid);
+                                        cs.high =
+                                            cloudHistHourly[i0].high +
+                                            f * (cloudHistHourly[i1].high -
+                                                 cloudHistHourly[i0].high);
+                                        cs.valid = true;
+                                        return cs;
+                                    }
+                                }
+                                if (cloudBaseline &&
+                                    t >= nowSec - 24 * 3600 &&
+                                    t <= nowSec + 48 * 3600) {
+                                    return cloudBaseline->sample(latDeg, lonDeg,
+                                                                 t);
+                                }
+                                return CloudSample{};
+                            };
+                            const bool usedCloudBaseline =
+                                !cloudHistHourly.empty() ||
+                                (cloudBaseline &&
+                                 cloudBaseline->hasGlobalData() &&
+                                 endUtc >= nowSec - 24 * 3600);
+
+                            int64_t stepCount = 0;
+                            for (int64_t t = startUtc; t <= endUtc;
+                                 t += stepSec) {
+                                if (exportSync.cancelRequested.load(
+                                        std::memory_order_acquire)) {
+                                    break;
+                                }
+                                UnifiedExportRow ur{};
+                                ur.timestampSec = t;
+
+                                const double baseT =
+                                    chelsaBaseline
+                                        ? chelsaBaseline->sampleAtTimestamp(
+                                              latDeg, lonDeg, t, exportElevM)
+                                        : ChelsaBaseline::fallbackTempC(
+                                              latDeg, exportElevM);
+
+                                if (incSolar) {
+                                    const SolarAngles sa =
+                                        computeSolarAngles(latDeg, lonDeg, t);
+                                    constexpr double kR2D =
+                                        180.0 / 3.14159265358979323846;
+                                    ur.solarElevDeg = sa.elevRad * kR2D;
+                                    ur.solarAzDeg = sa.azRad * kR2D;
+
+                                    if (sa.elevRad > 0.0) {
+                                        const CloudSample csCloud =
+                                            sampleCloudAt(t);
+                                        double baseKt = 1.0;
+                                        double baseDiffFloor = 0.0;
+                                        if (csCloud.valid) {
+                                            const double sinElev = std::sin(
+                                                std::max(0.0, sa.elevRad));
+                                            const double albedo =
+                                                estimateSurfaceAlbedo(
+                                                    latDeg, exportElevM,
+                                                    ChelsaBaseline::
+                                                        dayOfYearFromTimestamp(
+                                                            t),
+                                                    baseT);
+                                            const CloudTransmission ct =
+                                                evaluateCloudTransmission(
+                                                    csCloud.low, csCloud.mid,
+                                                    csCloud.high, sinElev,
+                                                    albedo);
+                                            baseKt = ct.ktCloud;
+                                            baseDiffFloor = ct.diffuseFloor;
+                                        }
+                                        const ClearnessReconstruction baseRec =
+                                            reconstructSolarIrradiance(
+                                                latDeg, lonDeg, exportElevM, t,
+                                                baseKt, 0.0, exportHp,
+                                                exportBaseCfg.solarTerrainTilted,
+                                                baseT, baseDiffFloor);
+                                        ur.solarPoaBaselineWm2 = baseRec.mean;
+                                        ur.ghiBaselineWm2 = baseRec.ghiHoriz;
+
+                                        KrigingResult rawKt{};
+                                        bool usingFallbackBaseline = false;
+                                        if (!hasSolarSensors) {
+                                            rawKt.valid = true;
+                                            rawKt.mean = baseKt;
+                                            usingFallbackBaseline = true;
+                                        } else {
+                                            auto itLo = std::lower_bound(
+                                                solarSamples.begin(),
+                                                solarSamples.end(),
+                                                t - solarWinSec,
+                                                [](const KrigingSample &s,
+                                                   int64_t v) {
+                                                    return s.timestampSec < v;
+                                                });
+                                            auto itHi = std::upper_bound(
+                                                itLo, solarSamples.end(),
+                                                t + solarWinSec,
+                                                [](int64_t v,
+                                                   const KrigingSample &s) {
+                                                    return v < s.timestampSec;
+                                                });
+                                            winBuf.assign(itLo, itHi);
+                                            if (!winBuf.empty()) {
+                                                rawKt =
+                                                    solarModel.querySpatioTemporal(
+                                                        latDeg, lonDeg,
+                                                        exportElevM, t, winBuf);
+                                            } else {
+                                                rawKt.valid = true;
+                                                rawKt.mean = baseKt;
+                                                rawKt.stdDev = std::sqrt(
+                                                    std::max(solarVp.sill +
+                                                                 solarVp.nugget,
+                                                             1e-4));
+                                                usingFallbackBaseline = true;
+                                            }
+                                        }
+                                        const ClearnessReconstruction rec =
+                                            reconstructSolarIrradiance(
+                                                latDeg, lonDeg, exportElevM, t,
+                                                rawKt.mean, rawKt.stdDev,
+                                                exportHp,
+                                                exportBaseCfg.solarTerrainTilted,
+                                                baseT,
+                                                usingFallbackBaseline
+                                                    ? baseDiffFloor
+                                                    : 0.0);
+                                        ur.solarPoaWm2 = rec.mean;
+                                        ur.solarPoaStdWm2 =
+                                            hasSolarSensors ? rec.stdDev : 0.0;
+                                        ur.solarPoaCi95Low =
+                                            hasSolarSensors ? rec.ci95Low
+                                                            : rec.mean;
+                                        ur.solarPoaCi95High =
+                                            hasSolarSensors ? rec.ci95High
+                                                            : rec.mean;
+                                        ur.ghiWm2 = rec.ghiHoriz;
+                                        ur.dniWm2 = rec.dni;
+                                        ur.dhiWm2 = rec.dhi;
+                                        ur.clearnessKt =
+                                            (rec.mean > 0.0)
+                                                ? std::clamp(rawKt.mean, 0.0,
+                                                             1.35)
+                                                : 0.0;
+                                        ur.ktStd =
+                                            (rec.mean > 0.0 && hasSolarSensors)
+                                                ? rawKt.stdDev
+                                                : 0.0;
+                                        ur.beamVis = rec.beamVis;
+                                        ur.albedo = rec.albedo;
+                                        ur.solarNStations =
+                                            hasSolarSensors
+                                                ? rawKt.stationsUsed
+                                                : 0;
+                                        ur.solarNearestKm =
+                                            hasSolarSensors ? rawKt.nearestKm
+                                                            : -1.0;
+                                    } else {
+                                        ur.solarNStations = 0;
+                                        ur.solarNearestKm = -1.0;
+                                    }
+                                }
+
+                                if (incTemp) {
+                                    ur.tempBaselineC = baseT;
+                                    KrigingResult rawT{};
+                                    if (!hasTempSensors) {
+                                        rawT.valid = true;
+                                        rawT.mean = 0.0;
+                                    } else {
+                                        auto itLo = std::lower_bound(
+                                            tempSamples.begin(),
+                                            tempSamples.end(), t - tempWinSec,
+                                            [](const KrigingSample &s,
+                                               int64_t v) {
+                                                return s.timestampSec < v;
+                                            });
+                                        auto itHi = std::upper_bound(
+                                            itLo, tempSamples.end(),
+                                            t + tempWinSec,
+                                            [](int64_t v,
+                                               const KrigingSample &s) {
+                                                return v < s.timestampSec;
+                                            });
+                                        winBuf.assign(itLo, itHi);
+                                        if (!winBuf.empty()) {
+                                            rawT =
+                                                tempModel.querySpatioTemporal(
+                                                    latDeg, lonDeg, exportElevM,
+                                                    t, winBuf);
+                                        } else {
+                                            rawT.valid = true;
+                                            rawT.mean = 0.0;
+                                            rawT.stdDev = std::sqrt(std::max(
+                                                tempVp.sill + tempVp.nugget,
+                                                1e-4));
+                                        }
+                                    }
+                                    ur.tempC = rawT.mean + baseT;
+                                    ur.tempStdC =
+                                        hasTempSensors ? rawT.stdDev : 0.0;
+                                    ur.tempCi95Low =
+                                        ur.tempC - 1.96 * ur.tempStdC;
+                                    ur.tempCi95High =
+                                        ur.tempC + 1.96 * ur.tempStdC;
+                                    ur.tempNStations =
+                                        hasTempSensors ? rawT.stationsUsed : 0;
+                                    ur.tempNearestKm =
+                                        hasTempSensors ? rawT.nearestKm : -1.0;
+                                }
+
+                                uRows.push_back(ur);
+                                ++stepCount;
+                                if ((stepCount & 15) == 0 ||
+                                    stepCount == totalSteps) {
+                                    exportSync.progress.store(
+                                        0.50f +
+                                            0.48f *
+                                                (static_cast<float>(stepCount) /
+                                                 static_cast<float>(
+                                                     totalSteps)),
+                                        std::memory_order_release);
+                                }
+                            }
+
+                            if (exportSync.cancelRequested.load(
+                                    std::memory_order_acquire)) {
+                                std::lock_guard<std::mutex> lock(
+                                    exportSync.mutex);
+                                exportSync.status = "Export cancelled";
+                                exportSync.finished = true;
+                                exportSync.active.store(
+                                    false, std::memory_order_release);
+                                return;
+                            }
+
+                            char fname[256];
+                            std::snprintf(fname, sizeof(fname),
+                                          "site_%.3f_%.3f_%s_%s.csv", latDeg,
+                                          lonDeg, startStr.c_str(),
+                                          endStr.c_str());
+                            const std::filesystem::path outPath =
+                                std::filesystem::path(exportDirStr) / fname;
+                            const bool wrote = exportUnifiedSiteCsv(
+                                outPath.string(), latDeg, lonDeg, exportElevM,
+                                exportHp.svf, horizonDeg36, incSolar, incTemp,
+                                hasSolarSensors || hasTempSensors,
+                                hasSolarSensors ? kernelName(solarVp.kernel)
+                                                : "baseline_only",
+                                hasSolarSensors ? solarVp.rangeKm : 0.0,
+                                hasSolarSensors ? solarVp.timeRangeHours : 0.0,
+                                hasSolarSensors ? solarVp.nugget : 0.0,
+                                hasSolarSensors ? solarVp.sill : 0.0,
+                                hasTempSensors ? kernelName(tempVp.kernel)
+                                               : "baseline_only",
+                                hasTempSensors ? tempVp.rangeKm : 0.0,
+                                hasTempSensors ? tempVp.timeRangeHours : 0.0,
+                                hasTempSensors ? tempVp.nugget : 0.0,
+                                hasTempSensors ? tempVp.sill : 0.0, uRows,
+                                usedCloudBaseline ? "cloud_nwp" : "clear_sky");
+
+                            std::lock_guard<std::mutex> lock(exportSync.mutex);
+                            if (wrote) {
+                                exportSync.progress.store(
+                                    1.0f, std::memory_order_release);
+                                exportSync.status =
+                                    "Exported " + std::to_string(uRows.size()) +
+                                    " rows -> " + outPath.string();
+                                exportSync.previewValues.clear();
+                                exportSync.previewValues.reserve(uRows.size());
+                                for (const auto &r : uRows) {
+                                    exportSync.previewValues.push_back(
+                                        static_cast<float>(
+                                            incSolar ? r.solarPoaWm2
+                                                     : r.tempC));
+                                }
+                                exportSync.previewLabel =
+                                    incSolar ? "Solar POA (W/m2)" : "Temp (C)";
+                            } else {
+                                exportSync.status =
+                                    "Failed to write " + outPath.string();
+                            }
+                            exportSync.finished = true;
+                            exportSync.active.store(false,
+                                                    std::memory_order_release);
+                            return;
+                        }
+                        const bool useSensors = exportBaseCfg.useSensorData;
+                        std::vector<KrigingSample> spaceTimeSamples;
+                        LocalKriging exportModel;
+                        VariogramParams vp{};
+
+                        if (useSensors) {
+                            // Pick 24 nearest stations from raw points (works even at night for Solar!)
+                            std::vector<std::string> stationIds;
+                            const glm::dvec3 queryUnit =
+                                kriging_math::latLonToUnitSphere(latDeg, lonDeg);
+                            if (rawPts && !rawPts->empty()) {
+                                std::vector<std::pair<double, size_t>> dists;
+                                dists.reserve(rawPts->size());
+                                for (size_t i = 0; i < rawPts->size(); ++i) {
+                                    const auto &p = (*rawPts)[i];
+                                    if (p.stationId.empty()) continue;
+                                    const double d = kriging_math::chordalDistance(
+                                        queryUnit,
+                                        kriging_math::latLonToUnitSphere(p.latDeg,
+                                                                         p.lonDeg));
+                                    dists.emplace_back(d, i);
+                                }
+                                const size_t k = std::min<size_t>(24, dists.size());
+                                std::partial_sort(
+                                    dists.begin(),
+                                    dists.begin() + static_cast<ptrdiff_t>(k),
+                                    dists.end());
+                                stationIds.reserve(k);
+                                for (size_t i = 0; i < k; ++i) {
+                                    stationIds.push_back(
+                                        (*rawPts)[dists[i].second].stationId);
+                                }
+                            } else if (model && model->isBuilt()) {
+                                const auto nearestIdx =
+                                    model->nearestIndices(latDeg, lonDeg, 24);
+                                stationIds.reserve(nearestIdx.size());
+                                for (size_t idx : nearestIdx) {
+                                    const auto &sid =
+                                        model->samples()[idx].stationId;
+                                    if (!sid.empty()) {
+                                        stationIds.push_back(sid);
+                                    }
+                                }
+                            }
+
+                            std::vector<DataPoint> historyPts;
+                            if (exportDataset && exportDataset->supportsHistory() &&
+                                !stationIds.empty() &&
+                                !exportSync.cancelRequested.load(
+                                    std::memory_order_acquire)) {
+                                auto progressCb = [&](float p) {
+                                    exportSync.progress.store(
+                                        0.05f + 0.40f * std::clamp(p, 0.0f, 1.0f),
+                                        std::memory_order_release);
+                                };
+                                if (auto mv = std::dynamic_pointer_cast<
+                                        MultiVarDataset>(exportDataset)) {
+                                    stationPool->fetchHistory(
+                                        stationIds, mv->variable(), startUtc,
+                                        endUtc, ".cache/data", historyPts,
+                                        progressCb,
+                                        &exportSync.cancelRequested);
+                                } else {
+                                    exportDataset->fetchStationHistory(
+                                        stationIds, startUtc, endUtc,
+                                        ".cache/data", historyPts, progressCb);
+                                }
+                            }
+
+                            if (exportSync.cancelRequested.load(
+                                    std::memory_order_acquire)) {
+                                std::lock_guard<std::mutex> lock(
+                                    exportSync.mutex);
+                                exportSync.status = "Export cancelled";
+                                exportSync.finished = true;
+                                exportSync.active.store(
+                                    false, std::memory_order_release);
+                                return;
+                            }
+
+                            if (!historyPts.empty()) {
+                                spaceTimeSamples = buildDetrendedSamples(
+                                    historyPts, exportBaseCfg.mode, chelsaBaseline,
+                                    windBaseline, startUtc, false);
+                            }
+
+                            // Sort historical samples by timestamp for O(log N) temporal windowing
+                            std::sort(spaceTimeSamples.begin(),
+                                      spaceTimeSamples.end(),
+                                      [](const KrigingSample &a,
+                                         const KrigingSample &b) {
+                                          return a.timestampSec < b.timestampSec;
+                                      });
+
+                            // Build or copy export LocalKriging and optimize 4D spatio-temporal
+                            // variogram (rangeKm, timeRangeHours, sill, nugget) via LOOCV
+                            if (model && model->isBuilt()) {
+                                exportModel = *model;
+                                vp = exportModel.variogramParams();
+                            } else {
+                                ElevationPrior ep =
+                                    elevationPriorForMode(exportBaseCfg.mode, cfg);
+                                if (!spaceTimeSamples.empty()) {
+                                    std::vector<KrigingSample> seed;
+                                    const size_t stride = std::max<size_t>(
+                                        1, spaceTimeSamples.size() / 512);
+                                    for (size_t i = 0; i < spaceTimeSamples.size();
+                                         i += stride) {
+                                        seed.push_back(spaceTimeSamples[i]);
+                                    }
+                                    exportModel.build(seed, vp, ep);
+                                } else {
+                                    vp.sill = 0.08;
+                                    vp.nugget = 0.015;
+                                    vp.rangeKm = 120.0;
+                                    vp.timeRangeHours = 4.0;
+                                    exportModel.setVariogramParams(vp);
+                                    exportModel.setElevationPrior(ep);
+                                }
+                            }
+
+                            if (spaceTimeSamples.size() >= 16 &&
+                                !exportSync.cancelRequested.load(
+                                    std::memory_order_acquire)) {
+                                {
+                                    std::lock_guard<std::mutex> lock(
+                                        exportSync.mutex);
+                                    exportSync.status =
+                                        "Optimizing spatio-temporal variogram "
+                                        "(LOOCV)...";
+                                }
+                                const LocalKriging::HyperparamPriors stPriors =
+                                    (exportBaseCfg.mode ==
+                                     BaselineMode::SolarClearSky)
+                                        ? LocalKriging::HyperparamPriors::
+                                              forSolarKt()
+                                    : (exportBaseCfg.mode ==
+                                       BaselineMode::WindLogRatio)
+                                        ? LocalKriging::HyperparamPriors::forWind()
+                                        : LocalKriging::HyperparamPriors::
+                                              forTemperature();
+                                vp = exportModel.fitSpatioTemporalLOOCV(
+                                    spaceTimeSamples, stPriors);
+                            }
+
+                            // Ensure Solar K_t variogram has a safe sill floor
+                            if (exportBaseCfg.mode == BaselineMode::SolarClearSky) {
+                                vp.sill = std::max(vp.sill, 1e-4);
+                                exportModel.setVariogramParams(vp);
+                            }
+                        }
+
+                        if (exportSync.cancelRequested.load(
+                                std::memory_order_acquire)) {
+                            std::lock_guard<std::mutex> lock(exportSync.mutex);
+                            exportSync.status = "Export cancelled";
+                            exportSync.finished = true;
+                            exportSync.active.store(false,
+                                                    std::memory_order_release);
+                            return;
+                        }
+
+                        HorizonProfile exportHp{};
+                        bool hasExportHp = false;
+                        double exportElevM = elevM;
+                        if (exportBaseCfg.mode == BaselineMode::SolarClearSky) {
+                            {
+                                std::lock_guard<std::mutex> lock(
+                                    exportSync.mutex);
+                                exportSync.status =
+                                    "Computing 360-deg DEM horizon...";
+                            }
+                            if (elevationService) {
+                                exportElevM = elevationService->sampleDetailed(
+                                    latDeg, lonDeg, 14);
+                                exportHp = computeHorizonProfile(
+                                    latDeg, lonDeg, *elevationService);
+                                hasExportHp = true;
+                            }
+                        }
+
+                        {
+                            std::lock_guard<std::mutex> lock(exportSync.mutex);
+                            exportSync.status =
+                                useSensors
+                                    ? "Evaluating spatio-temporal kriging..."
+                                    : "Evaluating baseline model...";
+                        }
+
+                        const int64_t totalSteps = std::max<int64_t>(
+                            1, (endUtc - startUtc) / stepSec + 1);
+                        std::vector<ExportRow> rows;
+                        rows.reserve(static_cast<size_t>(totalSteps));
+
+                        // Strict temporal window around each timestamp t (never include samples from months away)
+                        const int64_t windowSec = static_cast<int64_t>(
+                            std::max(2.5 * vp.timeRangeHours * 3600.0,
+                                     6.0 * 3600.0));
+                        const double priorStd =
+                            std::sqrt(std::max(vp.sill + vp.nugget, 1e-4));
+
+                        std::vector<KrigingSample> windowSamples;
+                        windowSamples.reserve(256);
+
+                        int64_t stepCount = 0;
+                        for (int64_t t = startUtc; t <= endUtc; t += stepSec) {
+                            const int64_t tLo = t - windowSec;
+                            const int64_t tHi = t + windowSec;
+                            auto itLo = std::lower_bound(
+                                spaceTimeSamples.begin(),
+                                spaceTimeSamples.end(), tLo,
+                                [](const KrigingSample &s, int64_t val) {
+                                    return s.timestampSec < val;
+                                });
+                            auto itHi = std::upper_bound(
+                                itLo, spaceTimeSamples.end(), tHi,
+                                [](int64_t val, const KrigingSample &s) {
+                                    return val < s.timestampSec;
+                                });
+
+                            windowSamples.assign(itLo, itHi);
+
+                            KrigingResult rec{};
+                            double gapMin = 0.0;
+                            double rawKt = 0.0;
+
+                            if (!useSensors) {
+                                KrigingResult baseRaw{};
+                                baseRaw.valid = true;
+                                baseRaw.mean =
+                                    (exportBaseCfg.mode ==
+                                     BaselineMode::SolarClearSky)
+                                        ? 1.0
+                                        : 0.0;
+                                rawKt = baseRaw.mean;
+                                baseRaw.stdDev = 0.0;
+                                baseRaw.ci95Low = baseRaw.mean;
+                                baseRaw.ci95High = baseRaw.mean;
+                                baseRaw.stationsUsed = 0;
+                                baseRaw.nearestKm = -1.0;
+                                rec = reconstructKrigingResult(
+                                    exportBaseCfg, baseRaw, latDeg, lonDeg,
+                                    exportElevM, t,
+                                    hasExportHp ? &exportHp : nullptr);
+                                rec.stdDev = 0.0;
+                                rec.ci95Low = rec.mean;
+                                rec.ci95High = rec.mean;
+                                rec.stationsUsed = 0;
+                                rec.nearestKm = -1.0;
+                                gapMin = 0.0;
+                            } else if (!windowSamples.empty()) {
+                                const KrigingResult rawRes =
+                                    exportModel.querySpatioTemporal(
+                                        latDeg, lonDeg, exportElevM, t,
+                                        windowSamples);
+                                rawKt = std::clamp(rawRes.mean, 0.0, 1.35);
+                                rec = reconstructKrigingResult(
+                                    exportBaseCfg, rawRes, latDeg, lonDeg,
+                                    exportElevM, t,
+                                    hasExportHp ? &exportHp : nullptr);
+
+                                double minGapSec = 1e12;
+                                for (const auto &s : windowSamples) {
+                                    const double dtAbs = std::abs(
+                                        static_cast<double>(s.timestampSec - t));
+                                    if (dtAbs < minGapSec) {
+                                        minGapSec = dtAbs;
+                                    }
+                                }
+                                gapMin = minGapSec / 60.0;
+                            } else {
+                                // Honest prior fallback when 0 stations exist within temporal window
+                                KrigingResult priorRaw{};
+                                priorRaw.valid = true;
+                                priorRaw.mean =
+                                    (exportBaseCfg.mode ==
+                                     BaselineMode::SolarClearSky)
+                                        ? 0.65
+                                        : 0.0;
+                                rawKt = priorRaw.mean;
+                                priorRaw.stdDev = priorStd;
+                                priorRaw.ci95Low =
+                                    priorRaw.mean - 1.96 * priorStd;
+                                priorRaw.ci95High =
+                                    priorRaw.mean + 1.96 * priorStd;
+                                priorRaw.stationsUsed = 0;
+                                priorRaw.nearestKm = -1.0;
+                                rec = reconstructKrigingResult(
+                                    exportBaseCfg, priorRaw, latDeg, lonDeg,
+                                    exportElevM, t,
+                                    hasExportHp ? &exportHp : nullptr);
+                                rec.stationsUsed = 0;
+                                gapMin = static_cast<double>(windowSec) / 60.0;
+                            }
+
+                            if (exportSync.cancelRequested.load(
+                                    std::memory_order_acquire)) {
+                                break;
+                            }
+                            ExportRow row{};
+                            row.timestampSec = t;
+                            row.estimate = rec.mean;
+                            row.stdDev = rec.stdDev;
+                            row.ci95Low = rec.ci95Low;
+                            row.ci95High = rec.ci95High;
+                            row.localLapsePerKm = rec.localLapsePerKm;
+                            row.nStations = rec.stationsUsed;
+                            row.nearestKm = rec.nearestKm;
+                            row.maxTimeGapMin = gapMin;
+                            if (exportBaseCfg.mode ==
+                                BaselineMode::SolarClearSky) {
+                                const SolarAngles sa =
+                                    computeSolarAngles(latDeg, lonDeg, t);
+                                row.clearnessIndex =
+                                    (rec.mean > 0.0) ? rawKt : 0.0;
+                                constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+                                row.solarElevDeg = sa.elevRad * kRadToDeg;
+                                row.solarAzDeg = sa.azRad * kRadToDeg;
+                                row.hasSolarMeta = true;
+                            }
+                            rows.push_back(row);
+
+                            ++stepCount;
+                            if ((stepCount & 15) == 0 ||
+                                stepCount == totalSteps) {
+                                const float frac =
+                                    static_cast<float>(stepCount) /
+                                    static_cast<float>(totalSteps);
+                                exportSync.progress.store(
+                                    0.50f + 0.48f * frac,
+                                    std::memory_order_release);
+                            }
+                        }
+
+                        char fname[256];
+                        std::snprintf(fname, sizeof(fname),
+                                      "%s_%.3f_%.3f_%s_%s.csv",
+                                      cfg.id.empty() ? "series" : cfg.id.c_str(),
+                                      latDeg, lonDeg, startStr.c_str(),
+                                      endStr.c_str());
+                        const std::filesystem::path outPath =
+                            std::filesystem::path(exportDirStr) / fname;
+
+                        const bool cancelled = exportSync.cancelRequested.load(
+                            std::memory_order_acquire);
+                        bool wrote = false;
+                        if (!cancelled) {
+                            wrote = exportTimeSeriesCsv(
+                                outPath.string(), cfg, latDeg, lonDeg,
+                                exportElevM,
+                                useSensors ? kernelName(vp.kernel)
+                                           : "baseline_only",
+                                useSensors ? vp.rangeKm : 0.0,
+                                useSensors ? vp.timeRangeHours : 0.0,
+                                useSensors ? vp.nugget : 0.0,
+                                useSensors ? vp.sill : 0.0, rows);
+                        }
+
+                        std::lock_guard<std::mutex> lock(exportSync.mutex);
+                        exportSync.previewValues.clear();
+                        if (!cancelled && wrote) {
+                            exportSync.previewValues.reserve(rows.size());
+                            for (const auto &r : rows) {
+                                exportSync.previewValues.push_back(
+                                    static_cast<float>(r.estimate));
+                            }
+                            exportSync.previewLabel =
+                                cfg.name + " (" + cfg.unit + ")";
+                            exportSync.progress.store(
+                                1.0f, std::memory_order_release);
+                            exportSync.status =
+                                "Exported " + std::to_string(rows.size()) +
+                                " rows -> " + outPath.string();
+                        } else if (cancelled) {
+                            exportSync.status = "Export cancelled.";
+                        } else {
+                            exportSync.status =
+                                "Failed to write " + outPath.string();
+                        }
+                        exportSync.finished = true;
+                        exportSync.active.store(false,
+                                                std::memory_order_release);
+                    });
+            }
+        }
+
+        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(device);
+        if (!cmd) {
+            std::cerr << "SDL_AcquireGPUCommandBuffer failed: " << SDL_GetError()
+                      << '\n';
+            break;
+        }
+
+        SDL_GPUTexture *swapchainTex = nullptr;
+        uint32_t swapW = 0;
+        uint32_t swapH = 0;
+        if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchainTex,
+                                                   &swapW, &swapH)) {
+            std::cerr << "SDL_WaitAndAcquireGPUSwapchainTexture failed: "
+                      << SDL_GetError() << '\n';
+            SDL_CancelGPUCommandBuffer(cmd);
+            break;
+        }
+
+        if (swapchainTex && swapW > 0 && swapH > 0) {
+            int winW = 0;
+            int winH = 0;
+            SDL_GetWindowSize(window, &winW, &winH);
+            const double logicalW = std::max(winW, 1);
+            const double logicalH = std::max(winH, 1);
+            const double aspect =
+                static_cast<double>(swapW) / static_cast<double>(swapH);
+
+            // 0. Update local Kriging viewport refinement & upload pending textures
+            if (controls.showDataOverlay &&
+                ((currentModel && currentModel->isBuilt()) ||
+                 currentBaselineMode == BaselineMode::SolarClearSky ||
+                 currentBaselineMode == BaselineMode::CloudCover)) {
+                dataOverlay.updateLocalRefinement(dt, camera, aspect,
+                                                  currentModel,
+                                                  elevationService,
+                                                  currentModelVer,
+                                                  currentBaseCfg);
+                if (camera.altitudeMeters() < 1'500'000.0 &&
+                    (currentBaselineMode == BaselineMode::CloudCover ||
+                     (currentBaselineMode == BaselineMode::SolarClearSky &&
+                      controls.solarUseCloudBaseline))) {
+                    const double halfLat = std::clamp(
+                        camera.visibleVerticalDegrees() * 0.65, 0.25, 15.0);
+                    const double cosLat = std::max(
+                        std::cos(camera.latDeg() * 3.141592653589793 / 180.0),
+                        0.18);
+                    const double halfLon = std::clamp(
+                        (halfLat * std::max(aspect, 1.0)) / cosLat, 0.25, 25.0);
+                    cloudBaseline->refreshViewportAsync(
+                        camera.latDeg() - halfLat, camera.latDeg() + halfLat,
+                        camera.lonDeg() - halfLon, camera.lonDeg() + halfLon);
+                } else if (camera.altitudeMeters() > 1'800'000.0) {
+                    cloudBaseline->clearLocalPatch();
+                }
+            }
+            dataOverlay.uploadPending(cmd);
+
+            // 0b. Viewport-adaptive ground-station refinement (GHCNh / BrightSky)
+            if (currentDataset && currentDataset->supportsViewportRefinement() &&
+                ((currentModel && currentModel->isBuilt()) ||
+                 currentBaselineMode == BaselineMode::SolarClearSky) &&
+                camera.altitudeMeters() < 4'000'000.0) {
+                const double curLat = camera.latDeg();
+                const double curLon = camera.lonDeg();
+                const double curAlt = camera.altitudeMeters();
+                const bool camMoved =
+                    (std::abs(curLat - vpLastCamLat) > 1e-4) ||
+                    (std::abs(curLon - vpLastCamLon) > 1e-4) ||
+                    (std::abs(curAlt - vpLastCamAlt) >
+                     std::max(100.0, curAlt * 1e-3));
+                if (camMoved) {
+                    vpLastCamLat = curLat;
+                    vpLastCamLon = curLon;
+                    vpLastCamAlt = curAlt;
+                    vpSteadySeconds = 0.0;
+                } else {
+                    vpSteadySeconds += std::clamp(dt, 0.0, 0.1);
+                }
+
+                if (vpSteadySeconds >= 0.30) {
+                    const double halfLat = std::clamp(
+                        camera.visibleVerticalDegrees() * 0.65, 0.16, 25.0);
+                    const double cosLat = std::max(
+                        std::cos(curLat * 3.141592653589793 / 180.0), 0.18);
+                    const double halfLon = std::clamp(
+                        (halfLat * std::max(aspect, 1.0)) / cosLat, 0.16, 45.0);
+                    const double minLat = std::max(-85.0, curLat - halfLat);
+                    const double maxLat = std::min(85.0, curLat + halfLat);
+                    const double minLon = curLon - halfLon;
+                    const double maxLon = curLon + halfLon;
+
+                    const double span =
+                        std::max(maxLat - minLat, maxLon - minLon);
+                    const double q = std::clamp(span * 0.10, 0.02, 0.5);
+                    char keyBuf[128];
+                    std::snprintf(
+                        keyBuf, sizeof(keyBuf), "%d_%.2f_%.2f_%.2f_%.2f",
+                        activeDatasetIdx, std::floor(minLat / q) * q,
+                        std::ceil(maxLat / q) * q, std::floor(minLon / q) * q,
+                        std::ceil(maxLon / q) * q);
+                    const std::string vpKey(keyBuf);
+                    const uint64_t curGen =
+                        loadGen.load(std::memory_order_acquire);
+                    const uint64_t doneGen =
+                        loaderDoneGen.load(std::memory_order_acquire);
+
+                    if (doneGen == curGen && doneGen > 0 &&
+                        (vpKey != vpLastKey || vpLastLoadGen != curGen)) {
+                        const bool forceNet =
+                            (vpLastLoadGen != curGen) &&
+                            vpForceRefreshNext.exchange(
+                                false, std::memory_order_acq_rel);
+                        vpLastKey = vpKey;
+                        vpLastLoadGen = curGen;
+
+                        const uint64_t myVpSeq =
+                            vpSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+                        const VariogramParams baseVp =
+                            (currentModel && currentModel->isBuilt())
+                                ? currentModel->variogramParams()
+                                : VariogramParams{};
+                        const bool allowAutoRange = true;
+                        const double viewportSpanKm =
+                            (maxLat - minLat) * 111.32;
+
+                        {
+                            std::lock_guard<std::mutex> lock(vpCvMutex);
+                            vpQueued.store(true, std::memory_order_release);
+                            vpPendingReq = VpRequest{myVpSeq,
+                                                     curGen,
+                                                     activeDatasetIdx,
+                                                     currentDataset,
+                                                     currentCfg,
+                                                     currentBaseCfg,
+                                                     currentSnapshotTs,
+                                                     baseVp,
+                                                     allowAutoRange,
+                                                     viewportSpanKm,
+                                                     minLat,
+                                                     maxLat,
+                                                     minLon,
+                                                     maxLon,
+                                                     forceNet};
+                        }
+                        vpCv.notify_one();
+                    }
+                }
+            } else {
+                vpSteadySeconds = 0.0;
+            }
+
+            // 0c. Auto-Contrast Colorbar
+            if (controls.autoContrast) {
+                double visMin = currentCfg.minVal;
+                double visMax = currentCfg.maxVal;
+                if (dataOverlay.computeVisibleRange(camera, visMin, visMax,
+                                                    aspect)) {
+                    if (currentCfg.minVal >= 0.0) {
+                        visMin = std::max(0.0, visMin);
+                    }
+                    if (visMax - visMin < 1.0) {
+                        visMax = visMin + 1.0;
+                    }
+                    controls.minVal = visMin;
+                    controls.maxVal = visMax;
+                }
+            }
+
+            // 1. Visible tile selection & async fetch/restyle requests
+            uint8_t targetZoom = 1;
+            const std::vector<TileId> visible =
+                computeVisibleTiles(camera, logicalW, logicalH, targetZoom);
+            tileAtlas.touchTiles(visible);
+
+            std::vector<TileId> missing;
+            for (uint32_t y = 0; y < 2; ++y) {
+                for (uint32_t x = 0; x < 2; ++x) {
+                    TileId anchor{1, x, y};
+                    if (!tileAtlas.hasTileAtStyle(anchor, currentStyleVer)) {
+                        missing.push_back(anchor);
+                    }
+                }
+            }
+            for (const TileId &id : visible) {
+                if (!tileAtlas.hasTileAtStyle(id, currentStyleVer)) {
+                    missing.push_back(id);
+                }
+            }
+            if (!missing.empty()) {
+                tileCache.requestTiles(missing);
+            }
+
+            // 2. Upload & rasterize up to 2 pre-triangulated tiles per frame (plus deferred)
+            std::vector<ReadyTile> readyTiles = std::move(deferredTiles);
+            deferredTiles.clear();
+            {
+                std::vector<ReadyTile> popped = tileCache.popReady(2);
+                readyTiles.insert(readyTiles.end(),
+                                  std::make_move_iterator(popped.begin()),
+                                  std::make_move_iterator(popped.end()));
+            }
+            deferredTiles = tileAtlas.rasterizeReadyTiles(
+                cmd, readyTiles, style, currentStyleVer);
+
+            // 3. Prepare FreeType screen-space map labels
+            tileAtlas.collectLabels(visible, candidateLabels);
+            labelRenderer.prepareFrame(cmd, camera, candidateLabels, targetZoom,
+                                       style, static_cast<float>(logicalW),
+                                       static_cast<float>(logicalH));
+
+            // 4. Build 16x16 O(1) lookup grid with ancestor fallback
+            const double centerTx = lonToTileX(camera.lonDeg(), targetZoom);
+            const double centerTy = latToTileY(camera.latDeg(), targetZoom);
+            const TileLookupGrid lookupGrid =
+                tileAtlas.buildLookupGrid(targetZoom, centerTx, centerTy);
+
+            // 5. Build HUD + optional station markers and upload before render pass
+            HudState hudState{};
+            hudState.metersPerPixel = camera.metersPerPixel(logicalH);
+            hudState.altitudeMeters = camera.altitudeMeters();
+            hudState.latDeg = camera.latDeg();
+            hudState.lonDeg = camera.lonDeg();
+            hudState.units = units;
+            hudState.themeName = style.themeName();
+            hudState.showBoundaries = style.showBoundaries;
+            hudState.showRoads = style.showRoads;
+            hudState.showGrid = style.showGrid;
+            hudState.showLabels = style.showLabels;
+            hudState.viewportWidth = static_cast<float>(logicalW);
+            hudState.viewportHeight = static_cast<float>(logicalH);
+
+            std::vector<HudVertex> hudVerts = buildHudGeometry(hudState);
+            if (controls.showStations && controls.useSensorData &&
+                currentRawPoints && !currentRawPoints->empty()) {
+                const int64_t refNowTs =
+                    static_cast<int64_t>(std::time(nullptr));
+                const double staleAgeSec =
+                    (currentBaselineMode == BaselineMode::SolarClearSky)
+                        ? 5400.0
+                        : 10800.0;
+                DataOverlay::appendStationMarkers(
+                    hudVerts, camera, logicalW, logicalH, *currentRawPoints,
+                    controls.minVal, controls.maxVal, refNowTs, staleAgeSec);
+            }
+            const uint32_t hudVertCount = static_cast<uint32_t>(
+                std::min<size_t>(hudVerts.size(), kMaxHudVertices));
+
+            if (hudVertCount > 0) {
+                const uint32_t uploadBytes = hudVertCount * sizeof(HudVertex);
+                void *mapped = SDL_MapGPUTransferBuffer(device, hudTransfer, true);
+                if (mapped) {
+                    std::memcpy(mapped, hudVerts.data(), uploadBytes);
+                    SDL_UnmapGPUTransferBuffer(device, hudTransfer);
+
+                    SDL_GPUCopyPass *copyPass = SDL_BeginGPUCopyPass(cmd);
+                    SDL_GPUTransferBufferLocation srcLoc{};
+                    srcLoc.transfer_buffer = hudTransfer;
+                    srcLoc.offset = 0;
+                    SDL_GPUBufferRegion dstReg{};
+                    dstReg.buffer = hudVertexBuffer;
+                    dstReg.offset = 0;
+                    dstReg.size = uploadBytes;
+                    SDL_UploadToGPUBuffer(copyPass, &srcLoc, &dstReg, true);
+                    SDL_EndGPUCopyPass(copyPass);
+                }
+            }
+
+            // Prepare Dear ImGui GPU buffers BEFORE starting render pass
+            ui.prepareDrawData(cmd);
+
+            // 6. Push uniforms for sphere & HUD
+            const double h = camera.altitudeRadiusUnits();
+            const double c = h * (h + 2.0);
+            const glm::dvec3 east = camera.localEast();
+            const glm::dvec3 north = camera.localNorth();
+            const glm::dvec3 normal = camera.surfaceNormal();
+            const glm::vec3 sunDir =
+                glm::normalize(glm::vec3(1.4f, 0.8f, 1.1f));
+
+            const GridSelection grid =
+                selectGridSteps(camera.visibleVerticalDegrees());
+            const double lat0Deg = camera.latDeg();
+            const double lon0Deg = camera.lonDeg();
+            const bool useLocalPatch = (h <= 0.01);
+
+            const bool drawOverlay =
+                controls.showDataOverlay && dataOverlay.hasGlobalData();
+
+            SphereUniforms sphereU{};
+            sphereU.camEast = glm::vec4(glm::vec3(east), static_cast<float>(h));
+            sphereU.camNorth = glm::vec4(glm::vec3(north), static_cast<float>(c));
+            sphereU.camNormal = glm::vec4(
+                glm::vec3(normal),
+                static_cast<float>(std::tan(camera.fovYRad() * 0.5)));
+            sphereU.lightDir =
+                glm::vec4(sunDir, static_cast<float>(aspect));
+            sphereU.gridParams = glm::vec4(
+                static_cast<float>(grid.majorDeg),
+                static_cast<float>(grid.minorDeg), grid.minorFade,
+                static_cast<float>(camera.latRad()));
+            sphereU.phaseMajor = glm::vec4(
+                static_cast<float>(std::fmod(lat0Deg, grid.majorDeg)),
+                static_cast<float>(std::fmod(lon0Deg, grid.majorDeg)),
+                static_cast<float>(lat0Deg), static_cast<float>(lon0Deg));
+            sphereU.phaseMinor = glm::vec4(
+                static_cast<float>(std::fmod(lat0Deg, grid.minorDeg)),
+                static_cast<float>(std::fmod(lon0Deg, grid.minorDeg)),
+                useLocalPatch ? 1.0f : 0.0f, style.showGrid ? 1.0f : 0.0f);
+            sphereU.tileParams = glm::vec4(
+                static_cast<float>(1u << lookupGrid.zoom),
+                static_cast<float>(lookupGrid.originX),
+                static_cast<float>(lookupGrid.originY),
+                hasStarfield ? 1.0f : 0.0f);
+            sphereU.tileCenter = glm::vec4(
+                static_cast<float>(centerTx - lookupGrid.originX),
+                static_cast<float>(centerTy - lookupGrid.originY), 0.0f, 0.0f);
+            sphereU.oceanFallback = glm::vec4(style.oceanFallbackColor(), 0.0f);
+            sphereU.polarNorth = glm::vec4(style.polarNorthColor(), 0.0f);
+            sphereU.polarSouth = glm::vec4(style.polarSouthColor(), 0.0f);
+            sphereU.dataParams = glm::vec4(
+                drawOverlay ? 1.0f : 0.0f,
+                controls.showUncertaintyFade ? 1.0f : 0.0f,
+                static_cast<float>(controls.minVal),
+                static_cast<float>(controls.maxVal));
+            const bool showHouseCompass =
+                solarState.open &&
+                (solarState.houseFrameEnabled || solarState.houseFrameAlignMode);
+            sphereU.dataExtra = glm::vec4(
+                static_cast<float>(currentCfg.uncertaintyFadeScale),
+                dataOverlay.hasLocalPatch() ? 1.0f : 0.0f,
+                (inspector.open && !showHouseCompass) ? 1.0f : 0.0f,
+                (currentBaselineMode == BaselineMode::CloudCover) ? 1.0f
+                                                                  : 0.0f);
+            sphereU.localBounds = dataOverlay.localBounds();
+            sphereU.inspectorPin = glm::vec4(
+                static_cast<float>(inspector.latDeg),
+                static_cast<float>(inspector.lonDeg), 0.0f, 0.0f);
+
+            SDL_PushGPUFragmentUniformData(cmd, 0, &sphereU, sizeof(sphereU));
+            SDL_PushGPUFragmentUniformData(cmd, 1, lookupGrid.entries,
+                                           sizeof(lookupGrid.entries));
+
+            HudUniforms hudU{};
+            hudU.viewportSize = glm::vec2(static_cast<float>(logicalW),
+                                          static_cast<float>(logicalH));
+            SDL_PushGPUVertexUniformData(cmd, 0, &hudU, sizeof(hudU));
+
+            // 7. Main render pass: Sphere -> Map Labels -> HUD & Stations -> ImGui
+            SDL_GPUColorTargetInfo colorTarget{};
+            colorTarget.texture = swapchainTex;
+            colorTarget.clear_color = SDL_FColor{0.010f, 0.018f, 0.038f, 1.0f};
+            colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
+            colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+            SDL_GPURenderPass *pass =
+                SDL_BeginGPURenderPass(cmd, &colorTarget, 1, nullptr);
+
+            SDL_BindGPUGraphicsPipeline(pass, spherePipeline);
+            SDL_GPUTextureSamplerBinding fragSamplers[5]{};
+            fragSamplers[0] = {tileAtlas.baseTexture(), tileAtlas.sampler()};
+            fragSamplers[1] = {tileAtlas.overlayTexture(), tileAtlas.sampler()};
+            fragSamplers[2] = {starfieldTex, starSampler};
+            fragSamplers[3] = {dataOverlay.globalTexture(),
+                               dataOverlay.sampler()};
+            fragSamplers[4] = {dataOverlay.localTexture(),
+                               dataOverlay.localSampler()};
+            SDL_BindGPUFragmentSamplers(pass, 0, fragSamplers, 5);
+            SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+
+            labelRenderer.draw(pass, cmd, static_cast<float>(logicalW),
+                               static_cast<float>(logicalH));
+
+            if (hudVertCount > 0) {
+                SDL_BindGPUGraphicsPipeline(pass, hudPipeline);
+                SDL_GPUBufferBinding vbBinding{};
+                vbBinding.buffer = hudVertexBuffer;
+                vbBinding.offset = 0;
+                SDL_BindGPUVertexBuffers(pass, 0, &vbBinding, 1);
+                SDL_DrawGPUPrimitives(pass, hudVertCount, 1, 0, 0);
+            }
+
+            ui.renderDrawData(cmd, pass);
+
+            SDL_EndGPURenderPass(pass);
+        }
+
+        SDL_SubmitGPUCommandBuffer(cmd);
+    }
+
+    // Hide window immediately, abort in-flight HTTP requests, and join workers
+    SDL_HideWindow(window);
+    http_utils::requestGlobalShutdown();
+    loadGen.fetch_add(1, std::memory_order_acq_rel);
+    vpSeq.fetch_add(1, std::memory_order_acq_rel);
+    inspectSeq.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(loaderCvMutex);
+        loaderStop = true;
+    }
+    loaderCv.notify_one();
+    {
+        std::lock_guard<std::mutex> lock(vpCvMutex);
+        vpStop = true;
+    }
+    vpCv.notify_one();
+    {
+        std::lock_guard<std::mutex> lock(inspectCvMutex);
+        inspectStop = true;
+    }
+    inspectCv.notify_one();
+    {
+        std::lock_guard<std::mutex> lock(cloudRebuildCvMutex);
+        cloudRebuildStop = true;
+    }
+    cloudRebuildCv.notify_one();
+    {
+        std::lock_guard<std::mutex> lock(reconnectMutex);
+        reconnectStop = true;
+    }
+    reconnectCv.notify_one();
+    exportSync.cancelRequested.store(true, std::memory_order_release);
+    solarCancelFlag.store(true, std::memory_order_release);
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        std::_Exit(0);
+    }).detach();
+    if (reconnectThread.joinable()) reconnectThread.join();
+    if (vpThread.joinable()) vpThread.join();
+    if (exportThread.joinable()) exportThread.join();
+    if (solarThread.joinable()) solarThread.join();
+    if (searchThread.joinable()) searchThread.join();
+    if (inspectThread.joinable()) inspectThread.join();
+    if (cloudRebuildThread.joinable()) cloudRebuildThread.join();
+    if (loaderThread.joinable()) loaderThread.join();
+
+    SDL_WaitForGPUIdle(device);
+    ui.destroy();
+    dataOverlay.destroy();
+    SDL_ReleaseGPUTransferBuffer(device, hudTransfer);
+    SDL_ReleaseGPUBuffer(device, hudVertexBuffer);
+    SDL_ReleaseGPUSampler(device, starSampler);
+    SDL_ReleaseGPUTexture(device, starfieldTex);
+    labelRenderer.destroy();
+    tileAtlas.destroy();
+    SDL_ReleaseGPUGraphicsPipeline(device, hudPipeline);
+    SDL_ReleaseGPUGraphicsPipeline(device, spherePipeline);
+    SDL_ReleaseWindowFromGPUDevice(device, window);
+    SDL_DestroyGPUDevice(device);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return 0;
+}

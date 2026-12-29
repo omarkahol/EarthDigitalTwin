@@ -1,0 +1,92 @@
+{
+  "providers": [
+    {
+      "id": "iem_uscrn",
+      "name": "USCRN",
+      "enabled": false,
+      "adapter": "generic_json",
+      "url": "https://mesonet.agron.iastate.edu/api/1/currents.json?network=USCRN",
+      "bounds": { "min_lat": 18.0, "max_lat": 72.0, "min_lon": -170.0, "max_lon": -65.0 },
+      "vars": ["temp", "solar", "wind"],
+      "provider_tier": "startup_backbone",
+      "quality_tier": "reference_pyranometer",
+      "solar_unit": "wm2",
+      "temp_unit": "f",
+      "wind_unit": "kt",
+      "fields": {
+        "items": "data",
+        "id": "station",
+        "lat": "lat",
+        "lon": "lon",
+        "elev": "elevation",
+        "temp": "tmpf",
+        "solar": "srad",
+        "wind": "sknt",
+        "time": "utc_valid"
+      }
+    },
+    {
+      "id": "iem_scan",
+      "name": "SCAN",
+      "enabled": false,
+      "adapter": "generic_json",
+      "url": "https://mesonet.agron.iastate.edu/api/1/currents.json?network=SCAN",
+      "bounds": { "min_lat": 18.0, "max_lat": 65.0, "min_lon": -165.0, "max_lon": -65.0 },
+      "vars": ["temp", "solar", "wind"],
+      "provider_tier": "startup_backbone",
+      "quality_tier": "reference_pyranometer",
+      "solar_unit": "wm2",
+      "temp_unit": "f",
+      "wind_unit": "kt",
+      "fields": {
+        "items": "data",
+        "id": "station",
+        "lat": "lat",
+        "lon": "lon",
+        "elev": "elevation",
+        "temp": "tmpf",
+        "solar": "srad",
+        "wind": "sknt",
+        "time": "utc_valid"
+      }
+    },
+    {
+      "id": "dmi_obs",
+      "name": "DMI",
+      "adapter": "ogc_features",
+      "url": "https://opendataapi.dmi.dk/v2/metObs/collections/observation/items?period=latest-hour&limit=10000",
+      "bounds": { "min_lat": 54.0, "max_lat": 84.0, "min_lon": -75.0, "max_lon": 16.0 },
+      "vars": ["temp", "solar", "wind"],
+      "provider_tier": "regional_lazy",
+      "quality_tier": "official_nmhs",
+      "solar_unit": "wm2",
+      "fields": {
+        "items": "features",
+        "id": "properties.stationId",
+        "lat": "geometry.coordinates.1",
+        "lon": "geometry.coordinates.0",
+        "time": "properties.observed"
+      }
+    },
+    {
+      "id": "eccc_swob",
+      "name": "ECCC-SWOB",
+      "enabled": false,
+      "adapter": "ogc_features",
+      "url": "https://api.weather.gc.ca/collections/swob-realtime/items?f=json&limit=2500",
+      "bounds": { "min_lat": 41.0, "max_lat": 84.0, "min_lon": -142.0, "max_lon": -52.0 },
+      "vars": ["temp", "wind", "humidity", "pressure"],
+      "provider_tier": "regional_lazy",
+      "quality_tier": "official_nmhs",
+      "fields": {
+        "items": "features",
+        "id": "properties.msc_id-value",
+        "lat": "geometry.coordinates.1",
+        "lon": "geometry.coordinates.0",
+        "temp": "properties.air_temp",
+        "wind": "properties.avg_wnd_spd_10m_pst10mt",
+        "time": "properties.date_tm-value"
+      }
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+# Build artifacts
+build/
+output/
+*.o
+*.d
+*.a
+*.so
+*.dylib
+*.dSYM/
+
+# Tooling & OS
+compile_commands.json
+.cache/
+.env
+.DS_Store
+.venv/
+__pycache__/
+*.pyc
+exports/
+.vscode/
+.system_generated/

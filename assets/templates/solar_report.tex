@@ -1,0 +1,421 @@
+\PassOptionsToPackage{table}{xcolor}
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+
+\usepackage[a4paper,margin=14mm,top=17mm,bottom=15mm]{geometry}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usepackage[most]{tcolorbox}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{microtype}
+\usepackage{lastpage}
+\usepackage[hidelinks]{hyperref}
+
+% Palette
+\definecolor{Navy}{HTML}{0F2942}
+\definecolor{Amber}{HTML}{D97706}
+\definecolor{Emerald}{HTML}{059669}
+\definecolor{Sky}{HTML}{0284C7}
+\definecolor{Slate}{HTML}{475569}
+\definecolor{Ice}{HTML}{F4F7FA}
+\definecolor{BorderGray}{HTML}{CBD5E1}
+
+% Page style
+\setlength{\headheight}{19pt}
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{BorderGray}\leaders\hrule height \headrulewidth\hfill}}
+\fancyhead[L]{\footnotesize\color{Slate}\textbf{Solar PV Bankability \& Resource Assessment} \textbar\ @@LAT_LON_SHORT@@}
+\fancyhead[R]{\footnotesize\color{Slate}@@PERIOD_BADGE@@}
+\fancyfoot[L]{\footnotesize\color{Slate}Generated @@GENERATED_UTC@@}
+\fancyfoot[R]{\footnotesize\color{Slate}Page \thepage\ of \pageref{LastPage}}
+
+% Section styling
+\titleformat{\section}
+  {\large\bfseries\color{Navy}}
+  {\thesection.}{0.5em}{}
+  [\vspace{-4pt}{\color{Amber}\rule{\textwidth}{1.2pt}}]
+\titlespacing*{\section}{0pt}{7pt}{5pt}
+
+\titleformat{\subsection}
+  {\normalsize\bfseries\color{Navy}}
+  {\thesubsection}{0.5em}{}
+\titlespacing*{\subsection}{0pt}{5pt}{3pt}
+
+% tcolorbox styles
+\tcbset{
+  kpicard/.style={
+    enhanced,
+    colback=Ice,
+    colframe=BorderGray,
+    boxrule=0.5pt,
+    arc=3pt,
+    left=6pt,right=6pt,top=5pt,bottom=5pt,
+    boxsep=0pt
+  },
+  callout/.style={
+    enhanced,
+    colback=Ice,
+    colframe=Navy,
+    leftrule=3pt,rightrule=0.4pt,toprule=0.4pt,bottomrule=0.4pt,
+    arc=2pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt,
+    boxsep=0pt
+  }
+}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3.5pt}
+\renewcommand{\arraystretch}{1.15}
+
+\begin{document}
+
+% ==================== PAGE 1: EXECUTIVE SUMMARY & SITE PROFILE ====================
+\thispagestyle{empty}
+
+\begin{tcolorbox}[enhanced,colback=Navy,colframe=Navy,arc=3pt,left=10pt,right=10pt,top=8pt,bottom=8pt]
+  \begin{minipage}[c]{0.72\textwidth}
+    {\LARGE\bfseries\color{white} Solar PV Resource \& Bankability Report}\\[3pt]
+    {\small\color{Ice} Site: @@LAT_DEG@@$^\circ$, @@LON_DEG@@$^\circ$ \textbar\ Elevation: @@ELEV_M@@\,m \textbar\ Period: @@START_DATE@@ to @@END_DATE@@ (@@SPAN_DAYS@@ days)}
+  \end{minipage}%
+  \begin{minipage}[c]{0.27\textwidth}
+    \raggedleft
+    \begin{tcolorbox}[enhanced,colback=Amber,colframe=Amber,arc=2pt,left=6pt,right=6pt,top=3pt,bottom=3pt,hbox]
+      \footnotesize\bfseries\color{white} @@PERIOD_BADGE@@
+    \end{tcolorbox}\par\vspace{2pt}
+    {\footnotesize\color{Ice} @@TOTAL_RATED_KWP@@\,kWp DC / @@INVERTER_AC_MAX_KW@@\,kW AC}
+  \end{minipage}
+\end{tcolorbox}
+
+\vspace{4pt}
+
+% 4 KPI Cards
+\noindent
+\begin{minipage}[t]{0.242\textwidth}
+  \begin{tcolorbox}[kpicard,colframe=Navy,leftrule=3pt]
+    {\scriptsize\color{Slate}\textbf{@@YIELD_LABEL_PREFIX@@ P50 YIELD}}\\[2pt]
+    {\Large\bfseries\color{Navy} @@KWH_P50@@\,kWh}\\[1pt]
+    {\scriptsize\color{Emerald} Specific: @@SPEC_YIELD_P50@@\,kWh/kWp}
+  \end{tcolorbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.242\textwidth}
+  \begin{tcolorbox}[kpicard,colframe=Amber,leftrule=3pt]
+    {\scriptsize\color{Slate}\textbf{BANKABLE P90 YIELD}}\\[2pt]
+    {\Large\bfseries\color{Navy} @@KWH_P90@@\,kWh}\\[1pt]
+    {\scriptsize\color{Amber} P50--P90 Spread: @@BANKABILITY_SPREAD_PCT@@\%}
+  \end{tcolorbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.242\textwidth}
+  \begin{tcolorbox}[kpicard,colframe=Emerald,leftrule=3pt]
+    {\scriptsize\color{Slate}\textbf{PERFORMANCE RATIO}}\\[2pt]
+    {\Large\bfseries\color{Navy} @@PR_PCT@@\%}\\[1pt]
+    {\scriptsize\color{Slate} Cap. Factor: @@CF_PCT@@\%}
+  \end{tcolorbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.242\textwidth}
+  \begin{tcolorbox}[kpicard,colframe=Sky,leftrule=3pt]
+    {\scriptsize\color{Slate}\textbf{PEAK AC / CLIPPING}}\\[2pt]
+    {\Large\bfseries\color{Navy} @@PEAK_AC_KW@@\,kW}\\[1pt]
+    {\scriptsize\color{Slate} Clipped: @@CLIPPED_HOURS@@\,h (ILR @@ILR@@)}
+  \end{tcolorbox}
+\end{minipage}
+
+\vspace{3pt}
+
+\section{Site Profile \& Data Confidence}
+\noindent
+\begin{minipage}[c]{0.50\textwidth}
+  \includegraphics[width=\textwidth]{@@FIG_SITE_MAP@@}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.48\textwidth}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}l X@{}}
+    \toprule
+    \textbf{Parameter} & \textbf{Value} \\
+    \midrule
+    Coordinates / Elev. & @@LAT_DEG@@$^\circ$, @@LON_DEG@@$^\circ$ / @@ELEV_M@@\,m \\
+    Sky View Factor & @@SVF@@ \\
+    Time Step / Local TZ & @@STEP_HOURS@@\,h / @@LOCAL_TZ_LABEL@@ \\
+    Mounting / NOCT & @@MOUNTING_TYPE@@ (@@EFFECTIVE_NOCT_C@@\,$^\circ$C) \\
+    System / Inv. Eff. & @@SYSTEM_LOSS_PCT@@\% loss / @@INVERTER_EFF_PCT@@\% \\
+    Solar Kriging & @@SOLAR_KERNEL@@ (@@SOLAR_RANGE_KM@@\,km, @@SOLAR_SENSOR_BACKED_PCT@@\% backed) \\
+    Temp. Kriging & @@TEMP_KERNEL@@ (@@TEMP_RANGE_KM@@\,km, @@TEMP_SENSOR_BACKED_PCT@@\% backed) \\
+    Nearest Stations & Solar @@SOLAR_NEAREST_KM@@\,km / Temp @@TEMP_NEAREST_KM@@\,km \\
+    @@MCP_PROFILE_ROW@@
+    \bottomrule
+  \end{tabularx}
+\end{minipage}
+
+\section{Executive Summary}
+\begin{tcolorbox}[callout]
+  \footnotesize\color{Navy}
+  @@EXEC_SUMMARY_TEXT@@
+\end{tcolorbox}
+
+\newpage
+
+% ==================== PAGE 2: GEOMETRY & HOUSE FRAME ====================
+\section{Array Configuration, Orientation Compass \& Tilt Geometry}
+{\footnotesize\color{Slate} @@GUIDE_SEC_GEOMETRY@@}
+
+\par\vspace{4pt}\noindent
+\begin{minipage}[c]{0.46\textwidth}
+  \includegraphics[width=\textwidth]{@@FIG_ORIENTATION_COMPASS@@}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.52\textwidth}
+  \includegraphics[width=\textwidth]{@@FIG_HOUSE_TILT_GEOMETRY@@}
+\end{minipage}
+\vspace{4pt}
+\footnotesize
+\rowcolors{2}{Ice!55}{white}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r r r r r@{}}
+  \toprule
+  \textbf{Plane} & \textbf{Tilt} & \textbf{Azimuth} & \textbf{Rated (kWp)} & \textbf{P50 Yield (kWh)} & \textbf{\% of Opt} & \textbf{Share} \\
+  \midrule
+  @@PLANES_ROWS@@
+  \bottomrule
+\end{tabularx}
+\rowcolors{2}{}{}
+
+@@HOUSE_FRAME_SECTION@@
+
+\vspace{4pt}
+\begin{tcolorbox}[callout]
+  \footnotesize\color{Navy}
+  \textbf{Geometry \& Orientation Note:} @@ORIENTATION_TAKEAWAY@@ Optimal tilt $\beta = @@OPT_P50_TILT@@^\circ$ at $@@OPT_P50_AZ@@^\circ$ azimuth balances high summer solar elevation against low winter sun to maximize annual Plane-of-Array irradiance. @@ROOF_AREA_NOTE@@
+\end{tcolorbox}
+
+\newpage
+
+% ==================== PAGE 3: HORIZON & SOLAR RESOURCE ====================
+\section{Terrain Horizon Shading \& Sun-Path Geometry}
+{\footnotesize\color{Slate} @@GUIDE_SEC_HORIZON@@}
+\begin{center}
+  \includegraphics[width=\textwidth]{@@FIG_HORIZON_SUNPATH@@}
+\end{center}
+
+\section{Solar Resource \& Weather Regimes}
+{\footnotesize\color{Slate} @@GUIDE_SEC_RESOURCE@@}
+\begin{center}
+  \includegraphics[width=\textwidth]{@@FIG_RESOURCE_CLIMATE@@}
+\end{center}
+
+\begin{tcolorbox}[callout]
+  \footnotesize\color{Navy}
+  \textbf{Resource Highlights:} Total GHI: \textbf{@@TOTAL_GHI@@\,kWh/m$^2$} \textbar\ Total POA: \textbf{@@TOTAL_POA@@\,kWh/m$^2$} \textbar\ Mean Daytime $K_c$: \textbf{@@MEAN_KT@@} \textbar\ Sunshine Hours: \textbf{@@SUNSHINE_HOURS@@\,h}. \textit{Note: Horizon shading reflects 10\,m DEM terrain; near-field obstacles (trees, chimneys, adjacent buildings) require an on-site shade audit.}
+\end{tcolorbox}
+
+\newpage
+
+% ==================== PAGE 4: THERMAL & ORIENTATION SENSITIVITY ====================
+\section{Ambient Temperature \& Cell Thermal Derating}
+{\footnotesize\color{Slate} @@GUIDE_SEC_THERMAL@@}
+\begin{center}
+  \includegraphics[width=\textwidth]{@@FIG_TEMP_THERMAL@@}
+\end{center}
+
+\begin{tcolorbox}[kpicard]
+  \footnotesize\centering
+  \textbf{Climate Extremes:} Min \textbf{@@TEMP_MIN_C@@\,$^\circ$C} (@@TEMP_MIN_DATE@@) \textbar\ Mean \textbf{@@TEMP_MEAN_C@@\,$^\circ$C} \textbar\ Max \textbf{@@TEMP_MAX_C@@\,$^\circ$C} (@@TEMP_MAX_DATE@@) \textbar\ Frost Hours: \textbf{@@FROST_HOURS@@\,h} \textbar\ HDD18: \textbf{@@HDD18@@} \textbar\ CDD18: \textbf{@@CDD18@@}.
+\end{tcolorbox}
+
+\section{Tilt \& Azimuth Orientation Sensitivity}
+{\footnotesize\color{Slate} @@GUIDE_SEC_ORIENTATION@@}
+\begin{center}
+  \includegraphics[width=\textwidth]{@@FIG_ORIENTATION_SENSITIVITY@@}
+\end{center}
+{\scriptsize\color{Slate} @@ORIENTATION_TAKEAWAY@@}
+
+\vspace{3pt}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r r@{}}
+  \toprule
+  \textbf{Optimization Criterion} & \textbf{Optimal Tilt ($^\circ$)} & \textbf{Optimal Azimuth ($^\circ$)} & \textbf{Specific Yield (kWh/kWp)} \\
+  \midrule
+  Maximum P50 Yield & @@OPT_P50_TILT@@ & @@OPT_P50_AZ@@ & @@OPT_P50_YIELD@@ \\
+  Maximum Bankable P90 Yield & @@OPT_P90_TILT@@ & @@OPT_P90_AZ@@ & @@OPT_P90_YIELD@@ \\
+  Winter-Weighted Optimum & @@OPT_WIN_TILT@@ & @@OPT_WIN_AZ@@ & @@OPT_WIN_YIELD@@ \\
+  \bottomrule
+\end{tabularx}
+
+\newpage
+
+% ==================== PAGE 5: PRODUCTION & LOSS WATERFALL ====================
+\section{AC Power Production \& Energy Loss Waterfall}
+{\footnotesize\color{Slate} @@GUIDE_SEC_PRODUCTION@@}
+\begin{center}
+  \includegraphics[width=\textwidth]{@@FIG_PRODUCTION_WATERFALL@@}
+\end{center}
+
+\section{Monthly Performance \& Loss Breakdown}
+\noindent
+\begin{minipage}[t]{0.35\textwidth}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r@{}}
+    \toprule
+    \textbf{Loss Stage} & \textbf{kWh} & \textbf{\%} \\
+    \midrule
+    @@LOSSES_ROWS@@
+    \bottomrule
+  \end{tabularx}
+  \par\vspace{2pt}
+  {\scriptsize\color{Slate} @@SYSTEM_LOSS_NOTE@@}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.63\textwidth}
+  \scriptsize
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r r r r r@{}}
+    \toprule
+    \textbf{Month} & \textbf{GHI} & \textbf{POA} & \textbf{P50} & \textbf{P90} & \textbf{PR} & \textbf{Peak T$_{\text{cell}}$} \\
+     & \tiny(kWh/m$^2$) & \tiny(kWh/m$^2$) & \tiny(kWh) & \tiny(kWh) & \tiny(\%) & \tiny($^\circ$C) \\
+    \midrule
+    @@MONTHLY_ROWS@@
+    \bottomrule
+  \end{tabularx}
+  \par\vspace{2pt}
+  @@MONTHLY_PARTIAL_NOTE@@
+\end{minipage}
+\vspace{4pt}
+\begin{tcolorbox}[callout]
+  \footnotesize\color{Navy}
+  @@LOSS_COMMENTARY@@
+\end{tcolorbox}
+
+\newpage
+
+% ==================== PAGE 6: DIURNAL, DISPATCH & PLANNING ====================
+\section{@@SEC_DIURNAL_TITLE@@ (@@LOCAL_TZ_LABEL@@)}
+{\footnotesize\color{Slate} @@GUIDE_SEC_DIURNAL@@}
+\begin{center}
+  \includegraphics[width=\textwidth]{@@FIG_DIURNAL_HEATMAP@@}
+\end{center}
+
+\section{Seasonal Dispatch Summary (@@LOCAL_TZ_LABEL@@)}
+\scriptsize
+\rowcolors{2}{Ice!55}{white}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r r r r r r@{}}
+  \toprule
+  \textbf{Season} & \textbf{Peak Hr} & \textbf{Peak AC} & \textbf{Daily Avg} & \textbf{Morning (06--10)} & \textbf{Midday (10--14)} & \textbf{Afternoon (14--18)} & \textbf{Daylight} \\
+  \midrule
+  @@SEASONAL_DISPATCH_ROWS@@
+  \bottomrule
+\end{tabularx}
+\rowcolors{2}{}{}
+
+\vspace{4pt}
+\noindent\textbf{Electrical \& Inverter Sizing Summary}
+\par\vspace{2pt}
+\footnotesize
+\rowcolors{2}{Ice!55}{white}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r@{}}
+  \toprule
+  \textbf{Electrical / Sizing Parameter} & \textbf{Value} \\
+  \midrule
+  @@ELECTRICAL_SIZING_ROWS@@
+  \bottomrule
+\end{tabularx}
+\rowcolors{2}{}{}
+
+\vspace{4pt}
+\begin{tcolorbox}[callout]
+  \footnotesize\color{Navy}
+  @@SEASONAL_COMMENTARY@@
+\end{tcolorbox}
+\vspace{3pt}
+\begin{tcolorbox}[kpicard]
+  \footnotesize\color{Navy}
+  @@PLANNING_RECOMMENDATIONS@@
+\end{tcolorbox}
+
+\newpage
+
+% ==================== PAGE 7: UQ, BANKABILITY & ECONOMICS ====================
+\section{Monte Carlo Uncertainty Quantification \& Bankability}
+{\footnotesize\color{Slate} @@GUIDE_SEC_UQ@@}
+\begin{center}
+  \includegraphics[width=\textwidth]{@@FIG_UQ_BANKABILITY@@}
+\end{center}
+
+\section{Bankability Summary, Lifetime Yield \& Economics}
+\noindent
+\begin{minipage}[t]{0.49\textwidth}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r@{}}
+    \toprule
+    \textbf{Bankability Metric} & \textbf{Value} \\
+    \midrule
+    MC Samples / IAV Source & @@MC_SAMPLES@@ / @@IAV_SOURCE@@ \\
+    Deterministic / P50 & @@DET_KWH@@ / @@KWH_P50@@\,kWh \\
+    P10 (Upside) / 1-yr P90 & @@KWH_P10@@ / @@KWH_P90@@\,kWh \\
+    25-yr Lifetime P90 (Annual) & @@KWH_P90_LIFE@@\,kWh/yr \\
+    P75 / P99 / CVaR-95\% & @@KWH_P75@@ / @@KWH_P99@@ / @@KWH_CVAR95@@\,kWh \\
+    Kriging-Only / Full 1-yr Spread & @@KRIGING_SPREAD_PCT@@\% / @@BANKABILITY_SPREAD_PCT@@\% \\
+    \midrule
+    Annual CO$_2$ Avoided & @@CO2_ANNUAL_TONNES@@\,t \\
+    @@LIFETIME_ROWS@@
+    \bottomrule
+  \end{tabularx}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.49\textwidth}
+  \footnotesize
+  @@ECONOMICS_BLOCK@@
+\end{minipage}
+
+\vspace{4pt}
+\begin{tcolorbox}[callout]
+  \footnotesize\color{Navy}
+  @@BANKABILITY_COMMENTARY@@
+\end{tcolorbox}
+
+\newpage
+
+@@SIZING_SENSITIVITY_PAGE@@
+
+% ==================== PAGE 8: APPENDIX — QA, GLOSSARY & CONFIG ====================
+\section{Model Verification \& QA Diagnostics}
+{\scriptsize
+\renewcommand{\arraystretch}{1.05}
+\begin{tabularx}{\textwidth}{@{}l l >{\raggedright\arraybackslash}X@{}}
+  \toprule
+  \textbf{Status} & \textbf{Check} & \textbf{Observed Value \& Engineering Note} \\
+  \midrule
+  @@QA_DIAGNOSTICS_ROWS@@
+  \bottomrule
+\end{tabularx}}
+
+\section{Appendix: Technical Glossary \& Metrics Guide}
+{\scriptsize
+\renewcommand{\arraystretch}{1.05}
+\rowcolors{2}{Ice!55}{white}
+\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}X@{}}
+  \toprule
+  \textbf{Term} & \textbf{Definition} \\
+  \midrule
+  @@GLOSSARY_ROWS@@
+  \bottomrule
+\end{tabularx}
+\rowcolors{2}{}{}}
+
+\section{Simulation Configuration \& Reproducibility Fingerprint}
+{\scriptsize
+\renewcommand{\arraystretch}{1.05}
+\rowcolors{2}{Ice!55}{white}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r@{}}
+  \toprule
+  \textbf{Configuration Parameter} & \textbf{Value} \\
+  \midrule
+  @@CONFIG_FINGERPRINT_ROWS@@
+  \bottomrule
+\end{tabularx}
+\rowcolors{2}{}{}}
+
+\end{document}
