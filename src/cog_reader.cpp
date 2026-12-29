@@ -1,6 +1,6 @@
 #include "cog_reader.hpp"
+#include "http_utils.hpp"
 
-#include <curl/curl.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -62,74 +62,18 @@ std::string fnv1aHex(const std::string &s) {
     return oss.str();
 }
 
-size_t curlWriteCallback(void *contents, size_t size, size_t nmemb,
-                         void *userp) {
-    const size_t total = size * nmemb;
-    auto *buf = static_cast<std::vector<uint8_t> *>(userp);
-    const auto *bytes = static_cast<const uint8_t *>(contents);
-    buf->insert(buf->end(), bytes, bytes + total);
-    return total;
-}
-
 bool httpFetchRange(const std::string &url, uint64_t offset, uint64_t length,
                     std::vector<uint8_t> &out) {
     if (length == 0) {
         out.clear();
         return true;
     }
-
-    // Thread-local persistent CURL handle for HTTP keep-alive & TLS session reuse.
-    struct ThreadCurl {
-        CURL *handle{nullptr};
-        ThreadCurl() { handle = curl_easy_init(); }
-        ~ThreadCurl() {
-            if (handle) {
-                curl_easy_cleanup(handle);
-            }
-        }
-    };
-    thread_local ThreadCurl tc;
-    CURL *curl = tc.handle;
-    if (!curl) {
-        return false;
-    }
-    curl_easy_reset(curl);
-
-    out.clear();
-    out.reserve(static_cast<size_t>(std::min<uint64_t>(length, 16ULL << 20)));
-
-    const std::string rangeStr =
-        std::to_string(offset) + "-" + std::to_string(offset + length - 1);
-
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_RANGE, rangeStr.c_str());
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "earth-cog-reader/1.0");
-    const curl_off_t maxBytes =
-        static_cast<curl_off_t>(std::max<uint64_t>(length * 2ULL, 32ULL << 20));
-    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, maxBytes);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
-
-    const CURLcode rc = curl_easy_perform(curl);
     long httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-
-    if (rc != CURLE_OK) {
-        return false;
-    }
-    if (httpCode != 206 && httpCode != 200) {
-        return false;
-    }
-    if (httpCode == 200 && out.size() > static_cast<size_t>(maxBytes)) {
-        out.clear();
-        return false;
-    }
-    return !out.empty();
+    const size_t maxBytes = static_cast<size_t>(
+        std::max<uint64_t>(length * 2ULL, 32ULL << 20));
+    return http_utils::httpGetRange(url, offset, length, out, httpCode, 10L,
+                                    maxBytes) &&
+           !out.empty();
 }
 
 uint16_t readU16(const uint8_t *p, bool le) {

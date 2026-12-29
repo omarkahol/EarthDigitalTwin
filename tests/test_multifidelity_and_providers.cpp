@@ -564,8 +564,19 @@ void testSpatialMadAntiOutlierQc() {
     std::cout << "[BENCH] Spatial MAD QC on 50,000 samples: " << msMad
               << " ms (rejected " << benchRejected << ")\n";
     CHECK(benchRejected > 0);
-#if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define EARTH_TSAN_ENABLED 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define EARTH_TSAN_ENABLED 1
+#endif
+
+#if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__) && !defined(EARTH_TSAN_ENABLED)
     CHECK(msMad < 25.0);
+#elif defined(EARTH_TSAN_ENABLED)
+    CHECK(msMad < 1000.0);
 #else
     CHECK(msMad < 150.0);
 #endif
@@ -896,6 +907,7 @@ void testPhase3RegressionChecks() {
 }
 
 int main() {
+    http_utils::HttpRuntime httpRuntime;
     testMultiFidelityPrecisionAndFailSafe();
     testQualityTierDedupHistoryRoutingAndTwoTierStartup();
     testSolarNormalizationAndCatalogAndSpeed();

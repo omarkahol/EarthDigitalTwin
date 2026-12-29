@@ -61,6 +61,11 @@ class AsyncTileCache {
     uint64_t styleVersion_{1};
     std::atomic<bool> stop_{false};
 
+    // Deduplicate concurrent network/disk fetches of the same source tile (srcId)
+    std::mutex srcInFlightMutex_;
+    std::condition_variable srcInFlightCv_;
+    std::unordered_set<TileId, TileIdHash> srcInFlight_;
+
     // Decoded MVT RAM cache so live restyling never re-reads disk or network
     std::mutex mvtCacheMutex_;
     std::unordered_map<TileId, std::shared_ptr<MvtTile>, TileIdHash> mvtCache_;

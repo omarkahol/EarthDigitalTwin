@@ -12,7 +12,6 @@
 #include "ocean_and_cwop_providers.hpp"
 #include "solar_and_dense_providers.hpp"
 
-#include <curl/curl.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -36,60 +35,13 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char *kUserAgent = "EarthMeteoViewer/0.1 (SDL3-GPU)";
 constexpr int kLiveTtlSeconds = 15 * 60;       // 15 minutes
 constexpr int kMetadataTtlSeconds = 24 * 3600; // 24 hours
 constexpr double kKnotsToMs = 0.514444;
 
-void ensureCurlGlobalInit() {
-    static std::once_flag initFlag;
-    std::call_once(initFlag, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
-}
-
-CURL *threadLocalCurl() {
-    thread_local struct CurlGuard {
-        CURL *handle{nullptr};
-        CurlGuard() { handle = curl_easy_init(); }
-        ~CurlGuard() {
-            if (handle) curl_easy_cleanup(handle);
-        }
-    } guard;
-    return guard.handle;
-}
-
-size_t curlWriteStringCallback(void *ptr, size_t size, size_t nmemb,
-                               void *userdata) {
-    const size_t total = size * nmemb;
-    auto *out = static_cast<std::string *>(userdata);
-    out->append(static_cast<const char *>(ptr), total);
-    return total;
-}
-
 bool httpGetRaw(const std::string &url, std::string &outBody,
                 long timeoutSec = 20L, bool acceptGzip = true) {
-    ensureCurlGlobalInit();
-    CURL *curl = threadLocalCurl();
-    if (!curl) return false;
-
-    outBody.clear();
-    curl_easy_reset(curl);
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSec);
-    if (acceptGzip) {
-        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-    }
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteStringCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outBody);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-
-    const CURLcode res = curl_easy_perform(curl);
-    long httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-    return (res == CURLE_OK) && (httpCode >= 200 && httpCode < 300) &&
-           !outBody.empty();
+    return http_utils::httpGet(url, outBody, timeoutSec, acceptGzip);
 }
 
 bool readFileString(const fs::path &path, std::string &out) {

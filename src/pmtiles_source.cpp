@@ -1,18 +1,20 @@
 #include "pmtiles_source.hpp"
+#include "http_utils.hpp"
 
-#include <curl/curl.h>
 #include <zlib.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <iostream>
-#include <mutex>
 
 namespace {
 
-constexpr const char *kUserAgent = "EarthMeteoViewer/0.1 (SDL3-GPU-PMTiles)";
+constexpr size_t kMaxGunzipBytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB
+constexpr uint64_t kMaxDirEntries = 1000000ULL;
+constexpr size_t kMaxLeafCacheEntries = 64;
 
 void hilbertRotate(int64_t n, int64_t &x, int64_t &y, int64_t rx, int64_t ry) {
     if (ry == 0) {
@@ -58,34 +60,23 @@ bool gunzipBuffer(const uint8_t *data, size_t size, std::vector<uint8_t> &out) {
         zs.avail_out = sizeof(buf);
         ret = inflate(&zs, 0);
         const size_t n = sizeof(buf) - zs.avail_out;
-        if (n > 0) out.insert(out.end(), buf, buf + n);
+        if (n > 0) {
+            if (out.size() + n > kMaxGunzipBytes) {
+                out.clear();
+                inflateEnd(&zs);
+                return false;
+            }
+            out.insert(out.end(), buf, buf + n);
+        }
     }
     inflateEnd(&zs);
     return ret == Z_STREAM_END;
 }
 
-size_t curlRangeWrite(void *ptr, size_t size, size_t nmemb, void *userdata) {
-    const size_t total = size * nmemb;
-    auto *out = static_cast<std::vector<uint8_t> *>(userdata);
-    const auto *bytes = static_cast<const uint8_t *>(ptr);
-    out->insert(out->end(), bytes, bytes + total);
-    return total;
-}
-
-CURL *threadLocalCurl() {
-    thread_local struct Guard {
-        CURL *h{nullptr};
-        Guard() { h = curl_easy_init(); }
-        ~Guard() {
-            if (h) curl_easy_cleanup(h);
-        }
-    } guard;
-    return guard.h;
-}
-
 } // namespace
 
 uint64_t pmtilesZxyToTileId(uint8_t z, uint32_t x, uint32_t y) {
+    if (z >= 32) return UINT64_MAX;
     if (z == 0) return 0;
     const uint64_t base = ((1ull << (2u * z)) - 1ull) / 3ull;
     const int64_t n = 1ll << z;
@@ -105,8 +96,6 @@ uint64_t pmtilesZxyToTileId(uint8_t z, uint32_t x, uint32_t y) {
 }
 
 PMTilesSource::PMTilesSource(const std::string &pathOrUrl) : uri_(pathOrUrl) {
-    static std::once_flag curlFlag;
-    std::call_once(curlFlag, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
 
     isRemote_ = uri_.rfind("http://", 0) == 0 || uri_.rfind("https://", 0) == 0;
     namespace_ = "pmtiles_" + std::to_string(std::hash<std::string>{}(uri_));
@@ -148,28 +137,8 @@ bool PMTilesSource::readRange(uint64_t offset, uint64_t length,
     }
 
     if (isRemote_) {
-        CURL *curl = threadLocalCurl();
-        if (!curl) return false;
-
-        out.clear();
-        const std::string rangeStr =
-            std::to_string(offset) + "-" + std::to_string(offset + length - 1);
-
-        curl_easy_reset(curl);
-        curl_easy_setopt(curl, CURLOPT_URL, uri_.c_str());
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
-        curl_easy_setopt(curl, CURLOPT_RANGE, rangeStr.c_str());
-        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlRangeWrite);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-
-        const CURLcode res = curl_easy_perform(curl);
         long code = 0;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-        return (res == CURLE_OK) && (code == 206 || code == 200);
+        return http_utils::httpGetRange(uri_, offset, length, out, code, 15L);
     }
 
     std::ifstream in(uri_, std::ios::binary);
@@ -197,6 +166,7 @@ bool PMTilesSource::loadDirectory(uint64_t offset, uint64_t length,
 
     uint64_t numEntries = 0;
     if (!readVarint(cur, end, numEntries)) return false;
+    if (numEntries > kMaxDirEntries) return false;
 
     out.assign(static_cast<size_t>(numEntries), {});
 
@@ -220,7 +190,8 @@ bool PMTilesSource::loadDirectory(uint64_t offset, uint64_t length,
     for (uint64_t i = 0; i < numEntries; ++i) {
         uint64_t off = 0;
         if (!readVarint(cur, end, off)) return false;
-        if (off == 0 && i > 0) {
+        if (off == 0) {
+            if (i == 0) return false;
             out[i].offset = out[i - 1].offset + out[i - 1].length;
         } else {
             out[i].offset = off - 1;
@@ -280,6 +251,13 @@ bool PMTilesSource::fetchTile(TileId id, std::vector<uint8_t> &outBytes) {
         if (!loadDirectory(leafOff, e.length, leafLocal)) return false;
         {
             std::lock_guard<std::mutex> lock(leafMutex_);
+            if (leafCache_.find(leafOff) == leafCache_.end()) {
+                if (leafCacheOrder_.size() >= kMaxLeafCacheEntries) {
+                    leafCache_.erase(leafCacheOrder_.front());
+                    leafCacheOrder_.pop_front();
+                }
+                leafCacheOrder_.push_back(leafOff);
+            }
             leafCache_[leafOff] = leafLocal;
         }
         dir = &leafLocal;

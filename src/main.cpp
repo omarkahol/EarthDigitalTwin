@@ -13,6 +13,7 @@
 #include "mini_json.hpp"
 #include "multifidelity.hpp"
 #include "pmtiles_source.hpp"
+#include "process_runner.hpp"
 #include "solar_baseline.hpp"
 #include "solar_mcp.hpp"
 #include "solar_pv_analysis.hpp"
@@ -897,6 +898,8 @@ KrigingResult queryModelOrBaseline(
 } // namespace
 
 int main(int argc, char *argv[]) {
+    http_utils::HttpRuntime httpRuntime;
+
     std::string pmtilesPath;
     std::string csvPath;
     for (int i = 1; i < argc; ++i) {
@@ -2190,6 +2193,7 @@ int main(int argc, char *argv[]) {
     float solarSyncProgress{0.0f};
     std::string solarSyncStatus;
     std::string solarSyncPdfPath;
+    bool solarSyncAutoOpen = false;
     bool solarSyncRunning{false};
 
     std::thread searchThread;
@@ -2538,8 +2542,11 @@ int main(int argc, char *argv[]) {
 
         if (solarState.requestOpenPdf && !solarState.lastPdfPath.empty()) {
             solarState.requestOpenPdf = false;
-            std::string cmd = "open \"" + solarState.lastPdfPath + "\"";
-            std::system(cmd.c_str());
+            std::error_code ec;
+            const auto absPdf = std::filesystem::absolute(solarState.lastPdfPath, ec);
+            const std::string url =
+                "file://" + (ec ? solarState.lastPdfPath : absPdf.string());
+            SDL_OpenURL(url.c_str());
         }
 
         if (solarState.requestCancel) {
@@ -3009,32 +3016,43 @@ int main(int argc, char *argv[]) {
                     return;
                 }
 
-                // Stage 4: Invoke Python report builder
+                // Stage 4: Invoke Python report builder (no shell)
                 setStage(0.80f, "Stage 4/5: Rendering vector PDFs & compiling LaTeX report...");
                 std::filesystem::create_directories(cfgSnap.outputDir);
-                char pdfName[256];
-                std::snprintf(pdfName, sizeof(pdfName),
-                              "%s/solar_report_%.3f_%.3f_%s_%s.pdf",
-                              cfgSnap.outputDir, cfgSnap.latDeg, cfgSnap.lonDeg,
-                              startStr.c_str(), endStr.c_str());
+                std::ostringstream pdfNameOss;
+                pdfNameOss << std::fixed << std::setprecision(3)
+                           << "solar_report_" << cfgSnap.latDeg << "_" << cfgSnap.lonDeg
+                           << "_" << startStr << "_" << endStr << ".pdf";
+                const std::filesystem::path pdfPath =
+                    std::filesystem::path(cfgSnap.outputDir) / pdfNameOss.str();
                 const std::string pyBin =
                     std::filesystem::exists(".venv/bin/python3") ? ".venv/bin/python3" : "python3";
-                const std::string cmd = pyBin + " scripts/build_solar_report.py \"" +
-                                        jsonPath + "\" -o \"" + std::string(pdfName) + "\"";
-                const int rc = std::system(cmd.c_str());
+                const earth::ProcessResult procRes = earth::runProcess(
+                    {pyBin, "scripts/build_solar_report.py", jsonPath, "-o", pdfPath.string()},
+                    &solarCancelFlag, 300);
 
                 std::lock_guard<std::mutex> lock(solarSyncMutex);
                 solarSyncRunning = false;
                 solarSyncProgress = 1.0f;
-                if (rc == 0 && std::filesystem::exists(pdfName)) {
-                    solarSyncPdfPath = pdfName;
-                    solarSyncStatus = std::string("Stage 5/5: Report ready: ") + pdfName;
+                if (procRes.cancelled) {
+                    solarSyncStatus = "Cancelled.";
+                } else if (procRes.launched && procRes.exitCode == 0 &&
+                           std::filesystem::exists(pdfPath)) {
+                    solarSyncPdfPath = pdfPath.string();
+                    solarSyncStatus = "Stage 5/5: Report ready: " + pdfPath.string();
                     if (cfgSnap.autoOpenPdf) {
-                        std::string openCmd = std::string("open \"") + pdfName + "\"";
-                        std::system(openCmd.c_str());
+                        solarSyncAutoOpen = true;
                     }
                 } else {
-                    solarSyncStatus = "Report generation failed (exit " + std::to_string(rc) + ").";
+                    std::string tail;
+                    if (!procRes.output.empty()) {
+                        const size_t pos = procRes.output.rfind('\n', procRes.output.size() > 1 ? procRes.output.size() - 2 : 0);
+                        tail = (pos != std::string::npos) ? procRes.output.substr(pos + 1) : procRes.output;
+                        if (tail.size() > 200) tail = tail.substr(tail.size() - 200);
+                    }
+                    solarSyncStatus = "Report generation failed (exit " +
+                                      std::to_string(procRes.exitCode) + ")" +
+                                      (tail.empty() ? "." : (": " + tail));
                 }
             });
         }
@@ -3048,6 +3066,10 @@ int main(int argc, char *argv[]) {
             }
             if (!solarSyncPdfPath.empty()) {
                 solarState.lastPdfPath = solarSyncPdfPath;
+            }
+            if (solarSyncAutoOpen) {
+                solarSyncAutoOpen = false;
+                solarState.requestOpenPdf = true;
             }
         }
 
@@ -5023,10 +5045,6 @@ int main(int argc, char *argv[]) {
     reconnectCv.notify_one();
     exportSync.cancelRequested.store(true, std::memory_order_release);
     solarCancelFlag.store(true, std::memory_order_release);
-    std::thread([]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        std::_Exit(0);
-    }).detach();
     if (reconnectThread.joinable()) reconnectThread.join();
     if (vpThread.joinable()) vpThread.join();
     if (exportThread.joinable()) exportThread.join();

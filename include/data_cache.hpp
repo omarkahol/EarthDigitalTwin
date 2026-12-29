@@ -28,11 +28,11 @@ class DataCache {
     struct RamEntry {
         std::string body;
         std::chrono::steady_clock::time_point fetchedAt;
+        int ttlSeconds{0};
     };
 
     static constexpr size_t kMaxRamEntries = 256;
-    void evictIfNeededLocked(std::chrono::steady_clock::time_point nowSteady,
-                             int ttlSeconds);
+    void evictIfNeededLocked(std::chrono::steady_clock::time_point nowSteady);
 
     std::string rootDir_;
     std::mutex ramMutex_;

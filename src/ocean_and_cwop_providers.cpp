@@ -747,7 +747,8 @@ class CwopAprsIsProvider final : public IStationProvider {
         size_t srvIdx = 0;
         auto lastSave = std::chrono::steady_clock::now();
 
-        while (!stop_.load(std::memory_order_acquire)) {
+        while (!stop_.load(std::memory_order_acquire) &&
+               !http_utils::isShuttingDown()) {
             const char *host = kServers[srvIdx % 3];
             ++srvIdx;
 
@@ -756,23 +757,56 @@ class CwopAprsIsProvider final : public IStationProvider {
             hints.ai_socktype = SOCK_STREAM;
             addrinfo *res = nullptr;
             if (getaddrinfo(host, "14580", &hints, &res) != 0 || !res) {
-                for (int i = 0; i < 20 && !stop_.load(std::memory_order_acquire); ++i)
+                for (int i = 0; i < 20 && !stop_.load(std::memory_order_acquire) &&
+                                !http_utils::isShuttingDown();
+                     ++i)
                     std::this_thread::sleep_for(std::chrono::milliseconds(250));
                 continue;
             }
 
             int fd = -1;
             for (addrinfo *p = res; p; p = p->ai_next) {
+                if (stop_.load(std::memory_order_acquire) ||
+                    http_utils::isShuttingDown()) {
+                    break;
+                }
                 fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
                 if (fd < 0) continue;
-                if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+                const int fl = fcntl(fd, F_GETFL, 0);
+                if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                int crc = connect(fd, p->ai_addr, p->ai_addrlen);
+                if (crc == 0) break;
+                if (errno == EINPROGRESS) {
+                    bool connected = false;
+                    for (int t = 0; t < 25 && !stop_.load(std::memory_order_acquire) &&
+                                    !http_utils::isShuttingDown();
+                         ++t) {
+                        struct pollfd pfd{};
+                        pfd.fd = fd;
+                        pfd.events = POLLOUT;
+                        const int pr = poll(&pfd, 1, 200);
+                        if (pr > 0) {
+                            int soErr = 0;
+                            socklen_t len = sizeof(soErr);
+                            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 &&
+                                soErr == 0) {
+                                connected = true;
+                            }
+                            break;
+                        }
+                        if (pr < 0 && errno != EINTR) break;
+                    }
+                    if (connected) break;
+                }
                 close(fd);
                 fd = -1;
             }
             freeaddrinfo(res);
 
             if (fd < 0) {
-                for (int i = 0; i < 20 && !stop_.load(std::memory_order_acquire); ++i)
+                for (int i = 0; i < 20 && !stop_.load(std::memory_order_acquire) &&
+                                !http_utils::isShuttingDown();
+                     ++i)
                     std::this_thread::sleep_for(std::chrono::milliseconds(250));
                 continue;
             }
@@ -781,19 +815,29 @@ class CwopAprsIsProvider final : public IStationProvider {
                 "user N0CALL pass -1 vers EarthMeteo 0.2 filter t/w\r\n";
             send(fd, login, std::strlen(login), 0);
 
+            constexpr size_t kMaxLineBufBytes = 65536;
+            constexpr int64_t kMaxRollingAgeSec = 3600;
             std::string buf;
             char chunk[4096];
-            while (!stop_.load(std::memory_order_acquire)) {
-                fd_set rfds;
-                FD_ZERO(&rfds);
-                FD_SET(fd, &rfds);
-                timeval tv{0, 250000};
-                const int sel = select(fd + 1, &rfds, nullptr, nullptr, &tv);
-                if (sel < 0) break;
+            while (!stop_.load(std::memory_order_acquire) &&
+                   !http_utils::isShuttingDown()) {
+                struct pollfd pfd{};
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                const int sel = poll(&pfd, 1, 250);
+                if (sel < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
                 if (sel > 0) {
+                    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
                     const ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
                     if (n <= 0) break;
-                    buf.append(chunk, static_cast<size_t>(n));
+                    if (buf.size() + static_cast<size_t>(n) > kMaxLineBufBytes) {
+                        buf.clear(); // Drop overlong unterminated line
+                    } else {
+                        buf.append(chunk, static_cast<size_t>(n));
+                    }
                     const int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
                     size_t nl = 0;
                     while ((nl = buf.find('\n')) != std::string::npos) {
@@ -813,6 +857,18 @@ class CwopAprsIsProvider final : public IStationProvider {
                         now - lastSave)
                         .count() >= 60) {
                     lastSave = now;
+                    const int64_t cutoff =
+                        static_cast<int64_t>(std::time(nullptr)) - kMaxRollingAgeSec;
+                    {
+                        std::lock_guard<std::mutex> lock(mapMutex_);
+                        for (auto it = rolling_.begin(); it != rolling_.end();) {
+                            if (it->second.timestampSec < cutoff) {
+                                it = rolling_.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                    }
                     saveRolling();
                 }
             }

@@ -7,6 +7,8 @@
 
 namespace {
 
+constexpr size_t kMaxMvtGunzipBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB
+
 bool gunzipIfNeeded(const uint8_t *data, size_t size,
                     std::vector<uint8_t> &out) {
     if (size < 2 || data[0] != 0x1f || data[1] != 0x8b) {
@@ -30,6 +32,11 @@ bool gunzipIfNeeded(const uint8_t *data, size_t size,
         ret = inflate(&zs, 0);
         const size_t produced = sizeof(buf) - zs.avail_out;
         if (produced > 0) {
+            if (out.size() + produced > kMaxMvtGunzipBytes) {
+                out.clear();
+                inflateEnd(&zs);
+                return false;
+            }
             out.insert(out.end(), buf, buf + produced);
         }
     }
@@ -58,10 +65,12 @@ struct ProtoReader {
 
     bool readBytes(const uint8_t *&ptr, size_t &len) {
         uint64_t n = 0;
-        if (!readVarint(n) || cur + n > end) return false;
+        if (!readVarint(n) || n > static_cast<uint64_t>(end - cur)) {
+            return false;
+        }
         ptr = cur;
         len = static_cast<size_t>(n);
-        cur += n;
+        cur += len;
         return true;
     }
 
@@ -72,7 +81,7 @@ struct ProtoReader {
         switch (wireType) {
         case 0: return readVarint(dummy);
         case 1:
-            if (cur + 8 > end) return false;
+            if (static_cast<size_t>(end - cur) < 8) return false;
             cur += 8;
             return true;
         case 2: return readBytes(p, len);
@@ -168,8 +177,8 @@ double ringSignedArea(const MvtRing &ring) {
 
 void decodeGeometry(const std::vector<uint32_t> &geom, MvtFeature::GeomType type,
                     float invExtent, MvtFeature &feat) {
-    int32_t cx = 0;
-    int32_t cy = 0;
+    int64_t cx = 0;
+    int64_t cy = 0;
     size_t i = 0;
     MvtRing currentRing;
 
@@ -202,9 +211,10 @@ void decodeGeometry(const std::vector<uint32_t> &geom, MvtFeature::GeomType type
         if (cmd == 1) { // MoveTo
             for (uint32_t k = 0; k < count && i + 1 < geom.size(); ++k) {
                 flushRing();
-                cx += decodeZigZag32(geom[i++]);
-                cy += decodeZigZag32(geom[i++]);
-                const MvtPoint pt{cx * invExtent, cy * invExtent};
+                cx += static_cast<int64_t>(decodeZigZag32(geom[i++]));
+                cy += static_cast<int64_t>(decodeZigZag32(geom[i++]));
+                const MvtPoint pt{static_cast<float>(cx) * invExtent,
+                                  static_cast<float>(cy) * invExtent};
                 if (type == MvtFeature::GeomType::Point) {
                     feat.points.push_back(pt);
                 } else {
@@ -213,9 +223,10 @@ void decodeGeometry(const std::vector<uint32_t> &geom, MvtFeature::GeomType type
             }
         } else if (cmd == 2) { // LineTo
             for (uint32_t k = 0; k < count && i + 1 < geom.size(); ++k) {
-                cx += decodeZigZag32(geom[i++]);
-                cy += decodeZigZag32(geom[i++]);
-                currentRing.push_back({cx * invExtent, cy * invExtent});
+                cx += static_cast<int64_t>(decodeZigZag32(geom[i++]));
+                cy += static_cast<int64_t>(decodeZigZag32(geom[i++]));
+                currentRing.push_back({static_cast<float>(cx) * invExtent,
+                                       static_cast<float>(cy) * invExtent});
             }
         } else if (cmd == 7) { // ClosePath
             flushRing();

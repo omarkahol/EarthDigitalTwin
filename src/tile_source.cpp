@@ -1,57 +1,17 @@
 #include "tile_source.hpp"
-
-#include <curl/curl.h>
+#include "http_utils.hpp"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <mutex>
 
 namespace {
 
 constexpr const char *kTileJsonUrl = "https://tiles.openfreemap.org/planet";
-constexpr const char *kUserAgent = "EarthMeteoViewer/0.1 (SDL3-GPU)";
-
-size_t curlWriteCallback(void *ptr, size_t size, size_t nmemb, void *userdata) {
-    const size_t total = size * nmemb;
-    auto *out = static_cast<std::vector<uint8_t> *>(userdata);
-    const auto *bytes = static_cast<const uint8_t *>(ptr);
-    out->insert(out->end(), bytes, bytes + total);
-    return total;
-}
-
-CURL *threadLocalCurl() {
-    thread_local struct CurlGuard {
-        CURL *handle{nullptr};
-        CurlGuard() { handle = curl_easy_init(); }
-        ~CurlGuard() {
-            if (handle) curl_easy_cleanup(handle);
-        }
-    } guard;
-    return guard.handle;
-}
 
 bool httpGet(const std::string &url, std::vector<uint8_t> &outBytes,
              long &httpCode) {
-    CURL *curl = threadLocalCurl();
-    if (!curl) return false;
-
-    outBytes.clear();
-    curl_easy_reset(curl);
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, ""); // let curl handle gzip if HTTP-encoded
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outBytes);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-
-    const CURLcode res = curl_easy_perform(curl);
-    httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-    return (res == CURLE_OK) && (httpCode >= 200 && httpCode < 300);
+    return http_utils::httpGetBytes(url, outBytes, httpCode, 15L, true);
 }
 
 std::string replaceToken(std::string s, const std::string &token,
@@ -79,8 +39,6 @@ std::string parseTileUrlFromJson(const std::string &json) {
 } // namespace
 
 OpenFreeMapSource::OpenFreeMapSource(const std::string &cacheDir) {
-    static std::once_flag curlInitFlag;
-    std::call_once(curlInitFlag, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
     urlTemplate_ = resolveTileTemplate(cacheDir);
 }
 

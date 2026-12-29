@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -21,6 +22,7 @@ AsyncTileCache::AsyncTileCache(std::unique_ptr<TileSource> source,
 AsyncTileCache::~AsyncTileCache() {
     stop_.store(true);
     reqCv_.notify_all();
+    srcInFlightCv_.notify_all();
     for (auto &t : workers_) {
         if (t.joinable()) t.join();
     }
@@ -92,7 +94,10 @@ void AsyncTileCache::writeDiskCache(TileId id,
                        (std::to_string(id.y) + ".pbf");
     std::error_code ec;
     fs::create_directories(p.parent_path(), ec);
-    const fs::path tmp = p.string() + ".tmp";
+    static std::atomic<uint64_t> tmpSeq{0};
+    const fs::path tmp =
+        p.string() + ".tmp." + std::to_string(static_cast<long>(::getpid())) +
+        "." + std::to_string(tmpSeq.fetch_add(1, std::memory_order_relaxed));
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     if (!out) return;
     if (!bytes.empty()) {
@@ -100,7 +105,14 @@ void AsyncTileCache::writeDiskCache(TileId id,
                   static_cast<std::streamsize>(bytes.size()));
     }
     out.close();
+    if (!out) {
+        fs::remove(tmp, ec);
+        return;
+    }
     fs::rename(tmp, p, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+    }
 }
 
 void AsyncTileCache::workerLoop() {
@@ -146,33 +158,63 @@ void AsyncTileCache::workerLoop() {
             }
         }
 
-        // 2. Otherwise check disk cache, then network
+        // 2. Otherwise serialize per-srcId fetch (disk cache -> network)
         if (!mvt) {
-            std::vector<uint8_t> raw;
-            bool ok = readDiskCache(srcId, raw);
-            if (!ok) {
-                ok = source_->fetchTile(srcId, raw);
-                if (ok) {
-                    writeDiskCache(srcId, raw);
+            {
+                std::unique_lock<std::mutex> lk(srcInFlightMutex_);
+                srcInFlightCv_.wait(lk, [&]() {
+                    return stop_.load() ||
+                           srcInFlight_.find(srcId) == srcInFlight_.end();
+                });
+                if (stop_.load()) {
+                    std::lock_guard<std::mutex> rlk(reqMutex_);
+                    inFlight_.erase(id);
+                    return;
+                }
+                srcInFlight_.insert(srcId);
+            }
+
+            // Re-check RAM cache after waiting in case peer just decoded it
+            {
+                std::lock_guard<std::mutex> lock(mvtCacheMutex_);
+                if (const auto it = mvtCache_.find(srcId); it != mvtCache_.end()) {
+                    mvt = it->second;
                 }
             }
 
-            if (ok) {
-                auto decoded = std::make_shared<MvtTile>();
-                if (decodeMvtTile(raw.data(), raw.size(), *decoded)) {
-                    mvt = std::move(decoded);
-                    std::lock_guard<std::mutex> lock(mvtCacheMutex_);
-                    if (mvtCache_.find(srcId) == mvtCache_.end()) {
-                        mvtCache_[srcId] = mvt;
-                        mvtCacheOrder_.push_back(srcId);
-                        while (mvtCacheOrder_.size() > kMaxRamMvtTiles) {
-                            const TileId oldest = mvtCacheOrder_.front();
-                            mvtCacheOrder_.pop_front();
-                            if (oldest.z > 1) mvtCache_.erase(oldest);
+            if (!mvt) {
+                std::vector<uint8_t> raw;
+                bool ok = readDiskCache(srcId, raw);
+                if (!ok) {
+                    ok = source_->fetchTile(srcId, raw);
+                    if (ok) {
+                        writeDiskCache(srcId, raw);
+                    }
+                }
+
+                if (ok) {
+                    auto decoded = std::make_shared<MvtTile>();
+                    if (decodeMvtTile(raw.data(), raw.size(), *decoded)) {
+                        mvt = std::move(decoded);
+                        std::lock_guard<std::mutex> lock(mvtCacheMutex_);
+                        if (mvtCache_.find(srcId) == mvtCache_.end()) {
+                            mvtCache_[srcId] = mvt;
+                            mvtCacheOrder_.push_back(srcId);
+                            while (mvtCacheOrder_.size() > kMaxRamMvtTiles) {
+                                const TileId oldest = mvtCacheOrder_.front();
+                                mvtCacheOrder_.pop_front();
+                                if (oldest.z > 1) mvtCache_.erase(oldest);
+                            }
                         }
                     }
                 }
             }
+
+            {
+                std::lock_guard<std::mutex> lk(srcInFlightMutex_);
+                srcInFlight_.erase(srcId);
+            }
+            srcInFlightCv_.notify_all();
         }
 
         // 3. Heavy earcut triangulation + polyline expansion happens HERE (off main thread!)

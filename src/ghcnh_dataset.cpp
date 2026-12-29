@@ -1,6 +1,5 @@
 #include "ghcnh_dataset.hpp"
-
-#include <curl/curl.h>
+#include "http_utils.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -22,7 +21,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char *kUserAgent = "EarthMeteoViewer/0.1 (SDL3-GPU)";
 constexpr const char *kStationListUrl =
     "https://www.ncei.noaa.gov/oa/global-historical-climatology-network/"
     "hourly/doc/ghcnh-station-list.txt";
@@ -36,57 +34,30 @@ constexpr int kPastPsvTtlSeconds = 7 * 86400; // 7 days
 constexpr size_t kMaxViewportStations = 48;
 constexpr size_t kNumWorkerThreads = 8;
 
-void ensureCurlGlobalInit() {
-    static std::once_flag initFlag;
-    std::call_once(initFlag, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
-}
-
-CURL *threadLocalCurl() {
-    thread_local struct CurlGuard {
-        CURL *handle{nullptr};
-        CurlGuard() { handle = curl_easy_init(); }
-        ~CurlGuard() {
-            if (handle) curl_easy_cleanup(handle);
-        }
-    } guard;
-    return guard.handle;
-}
-
-size_t curlWriteStringCallback(void *ptr, size_t size, size_t nmemb,
-                               void *userdata) {
-    const size_t total = size * nmemb;
-    auto *out = static_cast<std::string *>(userdata);
-    out->append(static_cast<const char *>(ptr), total);
-    return total;
-}
-
 bool httpGetRaw(const std::string &url, std::string &outBody, long &httpCode,
                 const char *byteRange = nullptr, long timeoutSec = 20L) {
-    ensureCurlGlobalInit();
-    CURL *curl = threadLocalCurl();
-    if (!curl) return false;
-
     outBody.clear();
     httpCode = 0;
-    curl_easy_reset(curl);
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSec);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteStringCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outBody);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     if (byteRange && *byteRange) {
-        curl_easy_setopt(curl, CURLOPT_RANGE, byteRange);
-    } else {
-        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+        uint64_t startOff = 0;
+        uint64_t endOff = 0;
+        if (std::sscanf(byteRange, "%llu-%llu", &startOff, &endOff) == 2 &&
+            endOff >= startOff) {
+            std::vector<uint8_t> bytes;
+            const bool ok = http_utils::httpGetRange(
+                url, startOff, endOff - startOff + 1, bytes, httpCode,
+                timeoutSec);
+            if (ok && !bytes.empty()) {
+                outBody.assign(reinterpret_cast<const char *>(bytes.data()),
+                               bytes.size());
+                return true;
+            }
+            return false;
+        }
     }
-
-    const CURLcode res = curl_easy_perform(curl);
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-    return (res == CURLE_OK) && (httpCode >= 200 && httpCode < 300) &&
-           !outBody.empty();
+    int retryAfter = 0;
+    return http_utils::httpGetWithStatus(url, outBody, httpCode, retryAfter,
+                                         timeoutSec, true);
 }
 
 bool readFileString(const fs::path &path, std::string &out) {

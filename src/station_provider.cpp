@@ -63,6 +63,8 @@ struct CellKeyHash {
     }
 };
 
+} // namespace
+
 // Persistent per-pool spatial hash + CrowdQC KD-tree cache so small viewport
 // merges are O(|batch|) instead of rebuilding the 15,000-station hash every time.
 struct PoolSpatialCache {
@@ -92,18 +94,7 @@ struct PoolSpatialCache {
     }
 };
 
-std::mutex gSpatialCacheMutex;
-std::unordered_map<const StationProviderPool *, std::unique_ptr<PoolSpatialCache>>
-    gSpatialCaches;
-
-PoolSpatialCache &getSpatialCache(const StationProviderPool *pool) {
-    std::lock_guard<std::mutex> lk(gSpatialCacheMutex);
-    auto &ptr = gSpatialCaches[pool];
-    if (!ptr) {
-        ptr = std::make_unique<PoolSpatialCache>();
-    }
-    return *ptr;
-}
+namespace {
 
 template <typename Fn>
 void runBounded(size_t count, size_t maxThreads, Fn &&fn) {
@@ -141,7 +132,10 @@ double resolveNoiseVar(const StationObs &obs, const IStationProvider &prov,
 } // namespace
 
 StationProviderPool::StationProviderPool(double dedupRadiusKm)
-    : dedupRadiusKm_(dedupRadiusKm) {}
+    : dedupRadiusKm_(dedupRadiusKm),
+      spatialCache_(std::make_unique<PoolSpatialCache>()) {}
+
+StationProviderPool::~StationProviderPool() = default;
 
 void StationProviderPool::addProvider(
     std::shared_ptr<IStationProvider> provider) {
@@ -192,7 +186,7 @@ bool StationProviderPool::fetchAllLatest(
             std::fill(providerLastFetch_.begin(), providerLastFetch_.end(),
                       std::chrono::steady_clock::time_point{});
             extractedVarMask_ = 0;
-            getSpatialCache(this).clear();
+            spatialCache_->clear();
             varVersions_[0].fetch_add(1, std::memory_order_acq_rel);
             varVersions_[1].fetch_add(1, std::memory_order_acq_rel);
             varVersions_[2].fetch_add(1, std::memory_order_acq_rel);
@@ -267,7 +261,7 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                 static_cast<int32_t>(std::floor(p.z / cellSize))};
     };
 
-    PoolSpatialCache &cache = getSpatialCache(this);
+    PoolSpatialCache &cache = *spatialCache_;
     const bool cacheValid =
         (cache.radiusKm == radiusKm) &&
         (cache.indexedCount <= merged_.size()) &&

@@ -3,6 +3,7 @@
 #include "tile_source.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -49,4 +50,5 @@ class PMTilesSource final : public TileSource {
     std::vector<DirEntry> rootDir_;
     mutable std::mutex leafMutex_;
     mutable std::unordered_map<uint64_t, std::vector<DirEntry>> leafCache_;
+    mutable std::deque<uint64_t> leafCacheOrder_;
 };

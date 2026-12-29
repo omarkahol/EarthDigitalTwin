@@ -1,6 +1,5 @@
 #include "data_cache.hpp"
-
-#include <curl/curl.h>
+#include "http_utils.hpp"
 
 #include <atomic>
 #include <filesystem>
@@ -12,54 +11,11 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char *kUserAgent = "EarthMeteoViewer/0.1 (SDL3-GPU)";
-
-size_t curlWriteStringCallback(void *ptr, size_t size, size_t nmemb,
-                               void *userdata) {
-    const size_t total = size * nmemb;
-    auto *out = static_cast<std::string *>(userdata);
-    out->append(static_cast<const char *>(ptr), total);
-    return total;
-}
-
-CURL *threadLocalCurl() {
-    thread_local struct CurlGuard {
-        CURL *handle{nullptr};
-        CurlGuard() { handle = curl_easy_init(); }
-        ~CurlGuard() {
-            if (handle) curl_easy_cleanup(handle);
-        }
-    } guard;
-    return guard.handle;
-}
-
-void ensureCurlGlobalInit() {
-    static std::once_flag curlInitFlag;
-    std::call_once(curlInitFlag, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
-}
-
 bool httpGetString(const std::string &url, std::string &outBody,
                    long &httpCode) {
-    ensureCurlGlobalInit();
-    CURL *curl = threadLocalCurl();
-    if (!curl) return false;
-
-    outBody.clear();
-    curl_easy_reset(curl);
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteStringCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outBody);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-
-    const CURLcode res = curl_easy_perform(curl);
-    httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-    return (res == CURLE_OK) && (httpCode >= 200 && httpCode < 300);
+    int retryAfter = 0;
+    return http_utils::httpGetWithStatus(url, outBody, httpCode, retryAfter,
+                                         15L, true);
 }
 
 std::string sanitizeSegment(const std::string &s) {
@@ -90,35 +46,7 @@ bool readFileToString(const fs::path &path, std::string &out) {
 }
 
 bool writeFileAtomic(const fs::path &path, const std::string &data) {
-    std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
-    if (ec) return false;
-
-    static std::atomic<uint64_t> tmpCounter{0};
-    const uint64_t seq = tmpCounter.fetch_add(1, std::memory_order_relaxed);
-    const fs::path tmpPath =
-        path.string() + ".tmp." + std::to_string(seq);
-
-    {
-        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        if (!data.empty()) {
-            out.write(data.data(), static_cast<std::streamsize>(data.size()));
-        }
-        out.flush();
-        if (!out) {
-            out.close();
-            fs::remove(tmpPath, ec);
-            return false;
-        }
-    }
-
-    fs::rename(tmpPath, path, ec);
-    if (ec) {
-        fs::remove(tmpPath, ec);
-        return false;
-    }
-    return true;
+    return http_utils::writeFileStringAtomic(path.string(), data);
 }
 
 } // namespace
@@ -126,21 +54,22 @@ bool writeFileAtomic(const fs::path &path, const std::string &data) {
 DataCache::DataCache(std::string rootDir) : rootDir_(std::move(rootDir)) {}
 
 void DataCache::evictIfNeededLocked(
-    std::chrono::steady_clock::time_point nowSteady, int ttlSeconds) {
+    std::chrono::steady_clock::time_point nowSteady) {
     if (ramCache_.size() < kMaxRamEntries) return;
-    // First pass: drop expired entries.
-    if (ttlSeconds > 0) {
-        for (auto it = ramCache_.begin(); it != ramCache_.end();) {
+    // First pass: drop entries expired against their own TTL.
+    for (auto it = ramCache_.begin(); it != ramCache_.end();) {
+        const int entryTtl = it->second.ttlSeconds;
+        if (entryTtl > 0) {
             const auto ageSec =
                 std::chrono::duration_cast<std::chrono::seconds>(
                     nowSteady - it->second.fetchedAt)
                     .count();
-            if (ageSec < 0 || ageSec >= ttlSeconds) {
+            if (ageSec < 0 || ageSec >= entryTtl) {
                 it = ramCache_.erase(it);
-            } else {
-                ++it;
+                continue;
             }
         }
+        ++it;
     }
     // Second pass: if still at/over capacity, evict the oldest entry.
     while (ramCache_.size() >= kMaxRamEntries) {
@@ -208,8 +137,8 @@ bool DataCache::fetchWithTTL(const std::string &ns, const std::string &key,
         if (readFileToString(diskPath, cached)) {
             {
                 std::lock_guard<std::mutex> lock(ramMutex_);
-                evictIfNeededLocked(nowSteady, ttlSeconds);
-                ramCache_[ramKey] = RamEntry{cached, nowSteady};
+                evictIfNeededLocked(nowSteady);
+                ramCache_[ramKey] = RamEntry{cached, nowSteady, ttlSeconds};
             }
             outBody = std::move(cached);
             return true;
@@ -224,8 +153,8 @@ bool DataCache::fetchWithTTL(const std::string &ns, const std::string &key,
         {
             std::lock_guard<std::mutex> lock(ramMutex_);
             const auto nowInsert = std::chrono::steady_clock::now();
-            evictIfNeededLocked(nowInsert, ttlSeconds);
-            ramCache_[ramKey] = RamEntry{downloaded, nowInsert};
+            evictIfNeededLocked(nowInsert);
+            ramCache_[ramKey] = RamEntry{downloaded, nowInsert, ttlSeconds};
         }
         outBody = std::move(downloaded);
         return true;

@@ -1,10 +1,31 @@
 #include "mini_json.hpp"
 
+#include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
 
 namespace mini_json {
 
 namespace {
+
+void appendUtf8(std::string &out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
 
 class Parser {
   public:
@@ -14,7 +35,7 @@ class Parser {
         skipWs();
         if (!parseValue(out, 0)) return false;
         skipWs();
-        return true;
+        return pos_ == src_.size();
     }
 
   private:
@@ -97,21 +118,43 @@ class Parser {
                     out.push_back('\t');
                     break;
                 case 'u': {
-                    if (pos_ + 4 > src_.size()) return false;
-                    unsigned int cp = 0;
-                    for (int i = 0; i < 4; ++i) {
-                        const char h = src_[pos_++];
-                        cp <<= 4;
-                        if (h >= '0' && h <= '9')
-                            cp |= static_cast<unsigned int>(h - '0');
-                        else if (h >= 'a' && h <= 'f')
-                            cp |= static_cast<unsigned int>(h - 'a' + 10);
-                        else if (h >= 'A' && h <= 'F')
-                            cp |= static_cast<unsigned int>(h - 'A' + 10);
-                        else
+                    auto parseHex4 = [&](uint32_t &cpOut) -> bool {
+                        if (pos_ + 4 > src_.size()) return false;
+                        uint32_t cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const char h = src_[pos_++];
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9')
+                                cp |= static_cast<uint32_t>(h - '0');
+                            else if (h >= 'a' && h <= 'f')
+                                cp |= static_cast<uint32_t>(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F')
+                                cp |= static_cast<uint32_t>(h - 'A' + 10);
+                            else
+                                return false;
+                        }
+                        cpOut = cp;
+                        return true;
+                    };
+                    uint32_t cp = 0;
+                    if (!parseHex4(cp)) return false;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        // High surrogate must be followed by \uDC00..\uDFFF
+                        if (pos_ + 2 > src_.size() || src_[pos_] != '\\' ||
+                            src_[pos_ + 1] != 'u') {
                             return false;
+                        }
+                        pos_ += 2;
+                        uint32_t low = 0;
+                        if (!parseHex4(low) || low < 0xDC00u || low > 0xDFFFu) {
+                            return false;
+                        }
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        // Lone low surrogate is invalid
+                        return false;
                     }
-                    out.push_back(cp < 0x80 ? static_cast<char>(cp) : '?');
+                    appendUtf8(out, cp);
                     break;
                 }
                 default:
@@ -125,11 +168,42 @@ class Parser {
     }
 
     bool parseNumber(JsonValue &out) {
-        const char *start = src_.c_str() + pos_;
+        size_t p = pos_;
+        if (p < src_.size() && src_[p] == '-') ++p;
+        if (p >= src_.size()) return false;
+        if (src_[p] == '0') {
+            ++p;
+            if (p < src_.size() && src_[p] >= '0' && src_[p] <= '9') {
+                return false; // Leading zero (e.g. 01) invalid in RFC 8259
+            }
+        } else if (src_[p] >= '1' && src_[p] <= '9') {
+            while (p < src_.size() && src_[p] >= '0' && src_[p] <= '9') ++p;
+        } else {
+            return false;
+        }
+        if (p < src_.size() && src_[p] == '.') {
+            ++p;
+            if (p >= src_.size() || src_[p] < '0' || src_[p] > '9') {
+                return false;
+            }
+            while (p < src_.size() && src_[p] >= '0' && src_[p] <= '9') ++p;
+        }
+        if (p < src_.size() && (src_[p] == 'e' || src_[p] == 'E')) {
+            ++p;
+            if (p < src_.size() && (src_[p] == '+' || src_[p] == '-')) ++p;
+            if (p >= src_.size() || src_[p] < '0' || src_[p] > '9') {
+                return false;
+            }
+            while (p < src_.size() && src_[p] >= '0' && src_[p] <= '9') ++p;
+        }
+        const std::string numStr = src_.substr(pos_, p - pos_);
         char *end = nullptr;
-        const double val = std::strtod(start, &end);
-        if (end == start) return false;
-        pos_ = static_cast<size_t>(end - src_.c_str());
+        errno = 0;
+        const double val = std::strtod(numStr.c_str(), &end);
+        if (end != numStr.c_str() + numStr.size() || !std::isfinite(val)) {
+            return false;
+        }
+        pos_ = p;
         out.data = val;
         return true;
     }
@@ -180,7 +254,7 @@ class Parser {
             ++pos_;
             JsonValue val;
             if (!parseValue(val, depth)) return false;
-            obj.emplace(std::move(key), std::move(val));
+            obj[std::move(key)] = std::move(val);
             skipWs();
             if (pos_ < src_.size() && src_[pos_] == ',') {
                 ++pos_;

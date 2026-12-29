@@ -244,6 +244,8 @@ class IStationProvider {
     }
 };
 
+struct PoolSpatialCache;
+
 // Shared multi-provider ground-station pool:
 // - Fetches StartupBackbone providers on startup via bounded worker pool (<= 6 threads)
 // - Lazily activates RegionalLazy / DenseZoomGated providers on padded viewport queries
@@ -252,6 +254,7 @@ class IStationProvider {
 class StationProviderPool {
   public:
     explicit StationProviderPool(double dedupRadiusKm = 2.0);
+    ~StationProviderPool();
 
     void addProvider(std::shared_ptr<IStationProvider> provider);
 
@@ -338,6 +341,7 @@ class StationProviderPool {
     bool hasFetched_{false};
     uint8_t extractedVarMask_{0};
     std::atomic<uint64_t> varVersions_[3]{{0}, {0}, {0}};
+    std::unique_ptr<PoolSpatialCache> spatialCache_;
 };
 
 class MultiVarDataset : public IDataset {

@@ -1,9 +1,8 @@
 #include "elevation.hpp"
 
+#include "http_utils.hpp"
 #include "stb_image.h"
 #include "tile_id.hpp"
-
-#include <curl/curl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -19,7 +18,6 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr const char *kUserAgent = "EarthMeteoViewer/0.1 (SDL3-GPU)";
 constexpr uint8_t kGlobalZoom = 2;
 constexpr uint32_t kGlobalDim = 1u << kGlobalZoom; // 4
 
@@ -43,51 +41,9 @@ double latToTileYLocal(double latDeg, uint8_t z) {
     return (1.0 - std::asinh(std::tan(rad)) / kPi) * 0.5 * n;
 }
 
-void ensureCurlGlobalInit() {
-    static std::once_flag initFlag;
-    std::call_once(initFlag, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
-}
-
-CURL *threadLocalCurl() {
-    thread_local struct CurlGuard {
-        CURL *handle{nullptr};
-        CurlGuard() { handle = curl_easy_init(); }
-        ~CurlGuard() {
-            if (handle) curl_easy_cleanup(handle);
-        }
-    } guard;
-    return guard.handle;
-}
-
-size_t curlWriteVecCallback(void *ptr, size_t size, size_t nmemb,
-                            void *userdata) {
-    const size_t total = size * nmemb;
-    auto *out = static_cast<std::vector<uint8_t> *>(userdata);
-    const auto *bytes = static_cast<const uint8_t *>(ptr);
-    out->insert(out->end(), bytes, bytes + total);
-    return total;
-}
-
 bool httpGetBytes(const std::string &url, std::vector<uint8_t> &outBytes) {
-    ensureCurlGlobalInit();
-    CURL *curl = threadLocalCurl();
-    if (!curl) return false;
-
-    outBytes.clear();
-    curl_easy_reset(curl);
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteVecCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outBytes);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-
-    const CURLcode res = curl_easy_perform(curl);
-    long httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-    return (res == CURLE_OK) && (httpCode >= 200 && httpCode < 300) &&
+    long code = 0;
+    return http_utils::httpGetBytes(url, outBytes, code, 15L, false) &&
            !outBytes.empty();
 }
 
