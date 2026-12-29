@@ -228,7 +228,7 @@ def _plot_diurnal(ax, s: VarSeries, ylabel: str, tz_lbl: str, col: str, fill: st
         b_arr = np.array([np.nanmean(s.baseline[(hrs >= h) & (hrs < h + 1)]) if np.any((hrs >= h) & (hrs < h + 1)) else np.nan for h in bins])
         bok = np.isfinite(b_arr)
         ax.plot(bins[bok], b_arr[bok], color="#475569", linewidth=1.1, linestyle="--", label="Baseline")
-        ax.legend(loc="best", fontsize=8.0)
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=8.0, frameon=False, ncol=2)
     ax.set_xlabel(f"Hour of Day ({tz_lbl})")
     ax.set_ylabel(f"Diurnal {ylabel}")
     ax.set_xlim(0, 23)
@@ -304,7 +304,7 @@ def plot_single(
             ax.plot(solar.times, solar.baseline, color="#475569", linewidth=0.95, linestyle="--", alpha=0.8, label=f"POA {solar_base_lbl}")
         if solar.ghi is not None:
             ax.plot(solar.times, solar.ghi, color="#f59e0b", linewidth=0.8, linestyle=":", alpha=0.7, label="GHI (W/m²)")
-        ax.legend(loc="best", fontsize=8.0)
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=8.0, frameon=False, ncol=2)
         ax.set_ylabel("Solar Irradiance (W/m²)")
         ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.55)
         ax.margins(x=0.01)
@@ -324,7 +324,7 @@ def plot_single(
                     bt_k, base_kwh, _, _ = integrate_daily_energy(solar.times, solar.baseline, None, tr_h, tz)
                     if bt_k:
                         ax_e.plot(bt_k, base_kwh, color="#475569", linewidth=1.0, linestyle="--", label=solar_base_lbl)
-                ax_e.legend(loc="best", fontsize=8.0)
+                ax_e.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=8.0, frameon=False, ncol=2)
             ax_e.set_ylabel("Daily Solar Energy (kWh/m²)")
             ax_e.grid(True, linestyle="--", linewidth=0.5, alpha=0.55)
             ax_e.margins(x=0.01)
@@ -352,7 +352,7 @@ def plot_single(
             ax.plot(temp.times, temp.baseline, color="#475569", linewidth=0.95, linestyle="--", alpha=0.85, label="CHELSA Baseline (°C)")
         if np.min(temp.est) <= 0.0 <= np.max(temp.est):
             ax.axhline(0.0, color="#6b7280", linestyle=":", linewidth=0.8)
-        ax.legend(loc="best", fontsize=8.0)
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=8.0, frameon=False, ncol=2)
         ax.set_ylabel("Temperature (°C)")
         ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.55)
         ax.margins(x=0.01)
@@ -381,7 +381,7 @@ def plot_single(
                     handles.append(lk); labels.append(f"{tag}_nearest_km")
         ax_d.set_ylabel("n_stations", color="#0284c7")
         if handles:
-            ax_d.legend(handles, labels, loc="upper right", fontsize=8.0)
+            ax_d.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=8.0, frameon=False, ncol=2)
         ax_d.grid(True, linestyle="--", linewidth=0.5, alpha=0.55)
         ax_d.margins(x=0.01)
 
@@ -456,7 +456,7 @@ def plot_compare(csv_paths: list[Path], out_path: Path, fmt: str, tz: tzinfo, tz
     for i, (p, k_lbl, d) in enumerate(loaded):
         ax1.plot(d.times, d.est, color=colors[i % len(colors)], linewidth=1.1, label=f"{p.stem} ({k_lbl})")
     ax1.set_ylabel(f"{name} ({unit})")
-    ax1.legend(loc="best", fontsize=8.5)
+    ax1.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=8.5, frameon=False, ncol=2)
     ax1.grid(True, linestyle="--", linewidth=0.5, alpha=0.55)
 
     p0, _, d0 = loaded[0]

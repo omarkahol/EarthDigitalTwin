@@ -496,8 +496,8 @@ def make_fig_orientation_compass(data: dict[str, Any], out_path: str | Path) -> 
             Line2D([0], [0], marker="D", color="w", markerfacecolor="#0D9488", markeredgecolor=WHITE, markersize=5.5, label="House Axis")
         )
     ax.legend(
-        handles=handles, loc="lower right", bbox_to_anchor=(1.0, -0.02),
-        fontsize=6.5, frameon=True, facecolor=WHITE, edgecolor=SLATE_LIGHT, framealpha=0.92, ncol=2,
+        handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.02),
+        fontsize=6.5, frameon=False, ncol=2,
         handletextpad=0.3, columnspacing=0.6,
     )
     if not house_frame.get("enabled"):

@@ -414,7 +414,7 @@ def plot_variable_figure(
     ax1.set_ylabel(sp["unit"], fontsize=8.5)
     ax1.tick_params(labelsize=7.5)
     configure_time_axis(ax1, times)
-    ax1.legend(fontsize=7.0, frameon=False, loc="upper right")
+    ax1.legend(fontsize=7.0, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=3)
 
     # Right subplot: Diurnal mean cycle (hour 0..23)
     hr_vals: dict[int, list[float]] = defaultdict(list)
@@ -428,6 +428,7 @@ def plot_variable_figure(
     if hrs:
         ax2.fill_between(hrs, p25, p75, color=sp["color"], alpha=0.16, lw=0, label="IQR")
         ax2.plot(hrs, means, color=sp["color"], lw=1.5, marker="o", ms=2.5, label="Mean")
+        ax2.legend(fontsize=7.0, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=2)
     ax2.set_title("Diurnal Profile", fontsize=9.5, fontweight="bold", color="#0F2942")
     ax2.set_xlabel(f"Hour ({tz_label})", fontsize=8.0)
     ax2.set_xlim(0, 23)
@@ -435,7 +436,7 @@ def plot_variable_figure(
     ax2.tick_params(labelsize=7.5)
 
     fig.tight_layout(pad=0.8)
-    fig.savefig(str(out_pdf), format="pdf")
+    fig.savefig(str(out_pdf), format="pdf", bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
 
 

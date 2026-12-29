@@ -394,9 +394,9 @@ def make_fig_horizon_sunpath(data, out_path):
     ax.set_xticklabels(["N (0°)", "NE", "E (90°)", "SE", "S (180°)", "SW", "W (270°)", "NW", "N (360°)"], fontsize=7.5)
     ax.set_ylabel("Solar Elevation (°)", fontsize=8.5, color=SLATE)
     ax.set_title("360° Terrain Horizon Silhouette & Solar Ephemeris Tracks", fontsize=10, fontweight="bold", color=NAVY)
-    ax.legend(loc="upper right", fontsize=7.5, framealpha=0.92, ncol=2)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.20), fontsize=7.0, frameon=False, ncol=3)
     fig.tight_layout()
-    fig.savefig(out_path, format="pdf")
+    fig.savefig(out_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
 
 
@@ -448,7 +448,7 @@ def make_fig_resource_climate(data, out_path):
 
     h1, l1 = ax1.get_legend_handles_labels()
     h2, l2 = ax1_kt.get_legend_handles_labels()
-    ax1.legend(h1 + h2, l1 + l2, bbox_to_anchor=(0.5, 1.02), loc="lower center", fontsize=6.3, framealpha=0.9, borderpad=0.25, ncol=4)
+    ax1.legend(h1 + h2, l1 + l2, bbox_to_anchor=(0.5, -0.22), loc="upper center", fontsize=6.3, frameon=False, ncol=4)
 
     # Right: Weather regime bars
     ax2.bar(x, clear_d, width=0.6, color=AMBER, label="Clear", zorder=3)
@@ -458,10 +458,10 @@ def make_fig_resource_climate(data, out_path):
     ax2.set_xticklabels(months_lbl, fontsize=6.8, rotation=30, ha="right")
     ax2.set_ylabel("Days per Month", fontsize=8, color=SLATE)
     ax2.set_title("Monthly Weather Regimes (* = partial)", fontsize=9.5, fontweight="bold", color=NAVY, pad=28)
-    ax2.legend(bbox_to_anchor=(0.5, 1.02), loc="lower center", fontsize=6.5, framealpha=0.9, borderpad=0.25, ncol=3)
+    ax2.legend(bbox_to_anchor=(0.5, -0.22), loc="upper center", fontsize=6.5, frameon=False, ncol=3)
 
     fig.tight_layout()
-    fig.savefig(out_path, format="pdf")
+    fig.savefig(out_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
 
 
@@ -524,7 +524,7 @@ def make_fig_temp_thermal(data, out_path):
     ax1.set_ylabel("Ambient Temperature (°C)", fontsize=8, color=SLATE)
     ax1.set_title("Daily Temperature Envelope & Extremes", fontsize=9.5, fontweight="bold", color=NAVY, pad=28)
     ax1.tick_params(labelsize=7)
-    ax1.legend(bbox_to_anchor=(0.5, 1.02), loc="lower center", fontsize=6.3, framealpha=0.9, borderpad=0.25, ncol=4)
+    ax1.legend(bbox_to_anchor=(0.5, -0.22), loc="upper center", fontsize=6.3, frameon=False, ncol=4)
 
     # Right: Monthly Ambient vs Peak Cell Temp & Thermal Efficiency %
     months = [m.get("month", "")[2:] if (len(m.get("month", "")) >= 7 and m.get("month", "")[4] == "-") else m.get("month", "") for m in mt]
@@ -548,10 +548,10 @@ def make_fig_temp_thermal(data, out_path):
 
     h1, l1 = ax2.get_legend_handles_labels()
     h2, l2 = ax2_eff.get_legend_handles_labels()
-    ax2.legend(h1 + h2, l1 + l2, bbox_to_anchor=(0.5, 1.02), loc="lower center", fontsize=6.2, framealpha=0.9, borderpad=0.25, ncol=3)
+    ax2.legend(h1 + h2, l1 + l2, bbox_to_anchor=(0.5, -0.22), loc="upper center", fontsize=6.2, frameon=False, ncol=3)
 
     fig.tight_layout()
-    fig.savefig(out_path, format="pdf")
+    fig.savefig(out_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
 
 
@@ -613,7 +613,7 @@ def make_fig_orientation_sensitivity(data, out_path):
     ax1.set_ylabel("Specific Yield (kWh/kWp)", fontsize=8, color=SLATE)
     ax1.set_title("1D Tilt Sensitivity & Roof Planes", fontsize=9.5, fontweight="bold", color=NAVY, pad=28)
     ax1.tick_params(labelsize=7)
-    ax1.legend(bbox_to_anchor=(0.5, 1.02), loc="lower center", fontsize=6.4, framealpha=0.9, borderpad=0.25, ncol=3)
+    ax1.legend(bbox_to_anchor=(0.5, -0.22), loc="upper center", fontsize=6.4, frameon=False, ncol=3)
 
     # Right: 2D Tilt x Azimuth % of Optimal contour heatmap
     if grid_2d.ndim == 2 and len(az_grid) > 0 and len(tilts) > 0:
@@ -677,7 +677,7 @@ def make_fig_orientation_sensitivity(data, out_path):
     ax2.tick_params(labelsize=7)
 
     fig.tight_layout()
-    fig.savefig(out_path, format="pdf")
+    fig.savefig(out_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
 
 
@@ -724,7 +724,7 @@ def make_fig_production_waterfall(data, out_path):
     ax1.set_ylabel("Daily Mean AC Power (kW)", fontsize=8, color=SLATE)
     ax1.set_title("Daily AC Power Profile & 14-Day Trend", fontsize=9.5, fontweight="bold", color=NAVY, pad=28)
     ax1.tick_params(labelsize=7)
-    ax1.legend(bbox_to_anchor=(0.5, 1.02), loc="lower center", fontsize=6.5, framealpha=0.9, borderpad=0.25, ncol=3)
+    ax1.legend(bbox_to_anchor=(0.5, -0.22), loc="upper center", fontsize=6.5, frameon=False, ncol=3)
 
     # Right: Step-down Energy Loss Waterfall with connecting lines
     running = nom
@@ -754,7 +754,7 @@ def make_fig_production_waterfall(data, out_path):
     ax2.tick_params(axis="y", labelsize=7)
 
     fig.tight_layout()
-    fig.savefig(out_path, format="pdf")
+    fig.savefig(out_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
 
 
@@ -798,7 +798,7 @@ def make_fig_diurnal_heatmap(data, out_path):
     ax1.set_ylabel("Mean Power (kW)", fontsize=8, color=SLATE)
     ax1.set_title("Seasonal Diurnal AC & Load Profile", fontsize=9.5, fontweight="bold", color=NAVY, pad=28)
     ax1.tick_params(labelsize=7)
-    ax1.legend(bbox_to_anchor=(0.5, 1.02), loc="lower center", fontsize=6.5, framealpha=0.9, borderpad=0.25, ncol=5)
+    ax1.legend(bbox_to_anchor=(0.5, -0.22), loc="upper center", fontsize=6.5, frameon=False, ncol=5)
 
     mb = disp.get("monthly_balance", [])
     if disp.get("active") and len(mb) > 0:
@@ -826,9 +826,9 @@ def make_fig_diurnal_heatmap(data, out_path):
             ax2_exp.tick_params(axis="y", labelsize=7, colors=AMBER)
             ax2_exp.set_ylim(0, float(np.max(exp_v)) * 1.18)
             h2, l2 = ax2_exp.get_legend_handles_labels()
-            ax2.legend(h1 + h2, l1 + l2, bbox_to_anchor=(0.5, 1.02), loc="lower center", fontsize=6.0, framealpha=0.9, borderpad=0.25, ncol=4)
+            ax2.legend(h1 + h2, l1 + l2, bbox_to_anchor=(0.5, -0.22), loc="upper center", fontsize=6.0, frameon=False, ncol=4)
         else:
-            ax2.legend(h1, l1, bbox_to_anchor=(0.5, 1.02), loc="lower center", fontsize=6.2, framealpha=0.9, borderpad=0.25, ncol=4)
+            ax2.legend(h1, l1, bbox_to_anchor=(0.5, -0.22), loc="upper center", fontsize=6.2, frameon=False, ncol=4)
     else:
         im = ax2.imshow(hm, aspect="auto", origin="lower", cmap="inferno", interpolation="nearest")
         ax2.axvline(12, color="white", linestyle=":", linewidth=0.7, alpha=0.55)
@@ -843,7 +843,7 @@ def make_fig_diurnal_heatmap(data, out_path):
         cbar.ax.tick_params(labelsize=7)
 
     fig.tight_layout()
-    fig.savefig(out_path, format="pdf")
+    fig.savefig(out_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
 
 
@@ -884,7 +884,7 @@ def make_fig_uq_bankability(data, out_path):
         ax_bar.set_ylabel("Annual Energy (kWh)", fontsize=7.5, color=SLATE)
         ax_bar.set_title(f"Historical Annual Yield ({len(full_yrs)}-Yr Track Record)", fontsize=8.8, fontweight="bold", color=NAVY, pad=14)
         ax_bar.tick_params(axis="y", labelsize=7)
-        ax_bar.legend(loc="lower right", fontsize=5.8, framealpha=0.92)
+        ax_bar.legend(loc="upper center", bbox_to_anchor=(0.5, -0.20), fontsize=6.0, frameon=False, ncol=2)
     else:
         months_raw = [m.get("month", "") for m in my]
         months_lbl = [f"{m[2:]}*" if (partial_map.get(m) and len(m) >= 7 and m[4] == "-") else (m[2:] if (len(m) >= 7 and m[4] == "-") else m) for m in months_raw]
@@ -904,7 +904,7 @@ def make_fig_uq_bankability(data, out_path):
         ax_bar.set_ylabel("Energy (kWh)", fontsize=7.5, color=SLATE)
         ax_bar.set_title("Monthly P50 Yield & P10–P90 Spread", fontsize=8.8, fontweight="bold", color=NAVY, pad=14)
         ax_bar.tick_params(axis="y", labelsize=7)
-        ax_bar.legend(loc="upper left", fontsize=6.5, framealpha=0.9)
+        ax_bar.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=6.5, frameon=False, ncol=2)
 
     # Top-right: 25-Year Cumulative Cash Flow (if economics enabled) else Cumulative Yield Fan Chart
     econ = data.get("economics", {})
@@ -932,7 +932,7 @@ def make_fig_uq_bankability(data, out_path):
         ax_fan.set_ylabel("Cumulative Cash Flow (k€)", fontsize=7.5, color=SLATE)
         ax_fan.set_title("25-Year Cumulative Cash Flow (incl. O&M & Inv.)", fontsize=8.8, fontweight="bold", color=NAVY, pad=14)
         ax_fan.tick_params(labelsize=7)
-        ax_fan.legend(loc="upper left", fontsize=6.3, framealpha=0.9)
+        ax_fan.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=6.3, frameon=False, ncol=2)
     else:
         c_p10 = np.array(uq.get("cumulative_p10_mwh", []), dtype=float)
         c_p50 = np.array(uq.get("cumulative_p50_mwh", []), dtype=float)
@@ -955,7 +955,7 @@ def make_fig_uq_bankability(data, out_path):
         ax_fan.set_ylabel("Cumulative Yield (MWh)", fontsize=7.5, color=SLATE)
         ax_fan.set_title("Cumulative Yield Fan Chart", fontsize=8.8, fontweight="bold", color=NAVY, pad=14)
         ax_fan.tick_params(axis="y", labelsize=7)
-        ax_fan.legend(loc="upper left", fontsize=6.3, ncol=2, framealpha=0.9)
+        ax_fan.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=6.3, ncol=2, frameon=False)
 
     # Bottom-left: Full Bankable 1-Year Yield PDF + Exceedance S-Curve + P90/P50/P10 markers
     p50_val = float(summ.get("kwh_p50", 0.0))
@@ -1026,7 +1026,7 @@ def make_fig_uq_bankability(data, out_path):
     ax_attr.tick_params(axis="x", labelsize=7)
 
     fig.tight_layout()
-    fig.savefig(out_path, format="pdf")
+    fig.savefig(out_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
 
 
@@ -1038,7 +1038,7 @@ def make_fig_sizing_sensitivity(data, out_path):
     if not sw.get("active"):
         fig, ax = plt.subplots(figsize=(8.4, 3.2))
         ax.axis("off")
-        fig.savefig(out_path, format="pdf")
+        fig.savefig(out_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
         plt.close(fig)
         return
 
@@ -1064,7 +1064,7 @@ def make_fig_sizing_sensitivity(data, out_path):
         cbar.ax.tick_params(labelsize=7)
         ax1.scatter([sel_b], [sel_pv], s=60, color=CRIMSON, edgecolor="white", linewidth=1.0, zorder=6, label="Selected")
         ax1.scatter([opt_b], [opt_pv], marker="*", s=120, color=AMBER, edgecolor="white", linewidth=0.8, zorder=7, label="Optimum")
-        ax1.legend(loc="lower right", fontsize=6.3, framealpha=0.9)
+        ax1.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=6.3, frameon=False, ncol=2)
     ax1.set_xlabel("Battery Capacity (kWh)", fontsize=8, color=SLATE)
     ax1.set_ylabel("Array Size (kWp)", fontsize=8, color=SLATE)
     ax1.set_title("2D NPV Sizing Surface (PV kWp × Battery kWh)", fontsize=9.2, fontweight="bold", color=NAVY, pad=12)
@@ -1090,11 +1090,11 @@ def make_fig_sizing_sensitivity(data, out_path):
 
         h1, l1 = ax2.get_legend_handles_labels()
         h2, l2 = ax2_r.get_legend_handles_labels()
-        ax2.legend(h1 + h2, l1 + l2, loc="lower right", fontsize=6.2, framealpha=0.9)
+        ax2.legend(h1 + h2, l1 + l2, loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=6.2, frameon=False, ncol=2)
     ax2.set_title(f"Battery Sizing Trade-Off (at {sel_pv:.1f} kWp)", fontsize=9.2, fontweight="bold", color=NAVY, pad=12)
 
     fig.tight_layout()
-    fig.savefig(out_path, format="pdf")
+    fig.savefig(out_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
 
 
