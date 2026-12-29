@@ -108,6 +108,7 @@ VARIABLE_SPECS = [
     {
         "key": "solar",
         "title": "Solar POA Irradiance",
+        "kpi_label": "SOLAR POA",
         "unit": "W/m2",
         "col": "solar_poa_wm2",
         "std": "solar_poa_std_wm2",
@@ -121,6 +122,7 @@ VARIABLE_SPECS = [
     {
         "key": "temp",
         "title": "Air Temperature (2 m)",
+        "kpi_label": "TEMPERATURE",
         "unit": "C",
         "col": "temp_c",
         "std": "temp_std_c",
@@ -134,6 +136,7 @@ VARIABLE_SPECS = [
     {
         "key": "wind",
         "title": "Surface Wind Speed",
+        "kpi_label": "WIND SPEED",
         "unit": "m/s",
         "col": "wind_ms",
         "std": "wind_std_ms",
@@ -147,6 +150,7 @@ VARIABLE_SPECS = [
     {
         "key": "pressure",
         "title": "Atmospheric Pressure (MSLP)",
+        "kpi_label": "PRESSURE (MSLP)",
         "unit": "hPa",
         "col": "pressure_mslp_hpa",
         "std": "pressure_std_hpa",
@@ -160,6 +164,7 @@ VARIABLE_SPECS = [
     {
         "key": "humidity",
         "title": "Relative Humidity",
+        "kpi_label": "HUMIDITY",
         "unit": "%",
         "col": "rh_pct",
         "std": "rh_std_pct",
@@ -173,6 +178,7 @@ VARIABLE_SPECS = [
     {
         "key": "precip",
         "title": "Precipitation Rate",
+        "kpi_label": "PRECIPITATION",
         "unit": "mm/h",
         "col": "precip_mmh",
         "std": "precip_std_mmh",
@@ -186,6 +192,7 @@ VARIABLE_SPECS = [
     {
         "key": "clouds",
         "title": "Cloud Cover (Total)",
+        "kpi_label": "CLOUD COVER",
         "unit": "%",
         "col": "cloud_total_pct",
         "std": None,
@@ -356,6 +363,30 @@ def find_pdflatex() -> str | None:
     return None
 
 
+def configure_time_axis(ax: plt.Axes, times: list[dt.datetime]) -> None:
+    if len(times) < 2:
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M"))
+        return
+    span_hours = (times[-1] - times[0]).total_seconds() / 3600.0
+    tz = times[0].tzinfo
+    if span_hours <= 36.0:
+        same_day = (times[0].date() == times[-1].date()) and (span_hours < 18.0)
+        fmt = "%H:%M" if same_day else "%m-%d %H:%M"
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=6, tz=tz))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter(fmt, tz=tz))
+    elif span_hours <= 96.0:
+        ax.xaxis.set_major_locator(mdates.HourLocator(byhour=[0, 12], tz=tz))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M", tz=tz))
+        ax.tick_params(axis="x", labelsize=7.0)
+    elif span_hours <= 21.0 * 24.0:
+        interval = max(1, int(math.ceil((span_hours / 24.0) / 6.0)))
+        ax.xaxis.set_major_locator(mdates.DayLocator(interval=interval, tz=tz))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d", tz=tz))
+    else:
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=6, tz=tz))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d", tz=tz))
+
+
 def plot_variable_figure(
     sp: dict[str, Any],
     times: list[dt.datetime],
@@ -375,14 +406,14 @@ def plot_variable_figure(
     apply_report_style(ax2)
 
     if lo.size == len(times) and hi.size == len(times):
-        ax1.fill_between(times, lo, hi, color=sp["color"], alpha=0.18, label="95% CI")
+        ax1.fill_between(times, lo, hi, color=sp["color"], alpha=0.18, lw=0, label="95% CI")
     if base.size == len(times) and np.any(np.isfinite(base)):
         ax1.plot(times, base, color="#64748B", lw=1.0, ls="--", label="Physics Baseline")
     ax1.plot(times, y, color=sp["color"], lw=1.4, label=f"Kriged ({sp['unit']})")
     ax1.set_title(f"{sp['title']} — Time Series ({tz_label})", fontsize=9.5, fontweight="bold", color="#0F2942")
     ax1.set_ylabel(sp["unit"], fontsize=8.5)
-    ax1.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d"))
     ax1.tick_params(labelsize=7.5)
+    configure_time_axis(ax1, times)
     ax1.legend(fontsize=7.0, frameon=False, loc="upper right")
 
     # Right subplot: Diurnal mean cycle (hour 0..23)
@@ -395,7 +426,7 @@ def plot_variable_figure(
     p25 = [float(np.percentile(hr_vals[h], 25)) for h in hrs]
     p75 = [float(np.percentile(hr_vals[h], 75)) for h in hrs]
     if hrs:
-        ax2.fill_between(hrs, p25, p75, color=sp["color"], alpha=0.16, label="IQR")
+        ax2.fill_between(hrs, p25, p75, color=sp["color"], alpha=0.16, lw=0, label="IQR")
         ax2.plot(hrs, means, color=sp["color"], lw=1.5, marker="o", ms=2.5, label="Mean")
     ax2.set_title("Diurnal Profile", fontsize=9.5, fontweight="bold", color="#0F2942")
     ax2.set_xlabel(f"Hour ({tz_label})", fontsize=8.0)
@@ -463,7 +494,7 @@ def write_pdf_report(
             st = compute_stats(col_array(rows, sp["col"]))
             val_str = f"{st['mean']:.1f} {sp['unit']}" if math.isfinite(st["mean"]) else "-"
             sub_str = f"Range [{st['min']:.1f}, {st['max']:.1f}]" if math.isfinite(st["min"]) else "-"
-            kpi_defaults[k_i] = (sp["title"].upper(), val_str, sub_str)
+            kpi_defaults[k_i] = (sp.get("kpi_label", sp["title"].upper()), val_str, sub_str)
 
         kriging_rows: list[str] = []
         for key, label in [

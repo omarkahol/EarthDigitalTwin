@@ -1034,25 +1034,20 @@ void DataOverlay::appendStationMarkers(std::vector<HudVertex> &hudVerts,
         return;
     }
 
-    const glm::vec3 east(camera.localEast());
-    const glm::vec3 north(camera.localNorth());
-    const glm::vec3 normal(camera.surfaceNormal());
-    const float h = static_cast<float>(camera.altitudeRadiusUnits());
-    const float onePlusH = 1.0f + h;
-    const float exactHorizon = 1.0f / onePlusH;
-    const float horizonZ = exactHorizon + (1.0f - exactHorizon) * 0.015f;
-    const float aspect = static_cast<float>(logicalW / logicalH);
-    const float tanHalfFov =
-        static_cast<float>(std::tan(camera.fovYRad() * 0.5));
-    const float invTanHalfFov = 1.0f / std::max(tanHalfFov, 1e-6f);
-    const float invAspectTanHalfFov =
-        invTanHalfFov / std::max(aspect, 1e-6f);
+    const glm::dvec3 east = camera.localEast();
+    const glm::dvec3 north = camera.localNorth();
+    const glm::dvec3 normal = camera.surfaceNormal();
+    const double h = camera.altitudeRadiusUnits();
+    const double maxHalfDistSq = (h / (1.0 + h)) * 0.985;
+    const double aspect = logicalW / logicalH;
+    const double tanHalfFov = std::tan(camera.fovYRad() * 0.5);
+    const double invTanHalfFov = 1.0 / std::max(tanHalfFov, 1e-9);
+    const double invAspectTanHalfFov = invTanHalfFov / std::max(aspect, 1e-9);
     const float invDenom =
         static_cast<float>(1.0 / std::max(maxVal - minVal, 1e-5));
     const float minValF = static_cast<float>(minVal);
-    const float halfW = static_cast<float>(0.5 * logicalW);
-    const float halfH = static_cast<float>(0.5 * logicalH);
-    constexpr float kDegToRadF = static_cast<float>(kDegToRad);
+    const double halfW = 0.5 * logicalW;
+    const double halfH = 0.5 * logicalH;
 
     // Fast conservative lat/lon bounding-box early-cull (zero trig for
     // offscreen and back-hemisphere stations).
@@ -1098,42 +1093,41 @@ void DataOverlay::appendStationMarkers(std::vector<HudVertex> &hudVerts,
             }
         }
 
-        const float latRad = static_cast<float>(s.latDeg) * kDegToRadF;
-        const float lonRad = static_cast<float>(s.lonDeg) * kDegToRadF;
-        const float cosLat = std::cos(latRad);
-        const float sinLat = std::sin(latRad);
-        const float cosLon = std::cos(lonRad);
-        const float sinLon = std::sin(lonRad);
+        const double latRad = s.latDeg * kDegToRad;
+        const double lonRad = s.lonDeg * kDegToRad;
+        const double cosLat = std::cos(latRad);
+        const double sinLat = std::sin(latRad);
+        const double cosLon = std::cos(lonRad);
+        const double sinLon = std::sin(lonRad);
 
-        const float px = cosLat * cosLon;
-        const float py = sinLat;
-        const float pz = -cosLat * sinLon;
-
-        const float lz = px * normal.x + py * normal.y + pz * normal.z;
-        if (lz <= horizonZ) {
+        const glm::dvec3 p(cosLat * cosLon, sinLat, -cosLat * sinLon);
+        const glm::dvec3 diff = p - normal;
+        const double halfDistSq = 0.5 * glm::dot(diff, diff);
+        if (halfDistSq >= maxHalfDistSq) {
             continue;
         }
-        const float vz = lz - onePlusH;
-        if (vz >= -1e-6f) {
+        const double vz = -halfDistSq - h;
+        if (vz >= -1e-12) {
             continue;
         }
 
-        const float invNegVz = -1.0f / vz;
-        const float lx = px * east.x + py * east.y + pz * east.z;
-        const float ndcX = lx * invNegVz * invAspectTanHalfFov;
-        if (std::abs(ndcX) > 1.02f) {
+        const double invNegVz = -1.0 / vz;
+        const double lx = glm::dot(diff, east);
+        const double ndcX = lx * invNegVz * invAspectTanHalfFov;
+        if (std::abs(ndcX) > 1.02) {
             continue;
         }
-        const float ly = px * north.x + py * north.y + pz * north.z;
-        const float ndcY = ly * invNegVz * invTanHalfFov;
-        if (std::abs(ndcY) > 1.02f) {
+        const double ly = glm::dot(diff, north);
+        const double ndcY = ly * invNegVz * invTanHalfFov;
+        if (std::abs(ndcY) > 1.02) {
             continue;
         }
 
         const size_t tierIdx =
             std::min<size_t>(static_cast<size_t>(s.qualityTier), 3);
         tiers[tierIdx].push_back(
-            {(ndcX + 1.0f) * halfW, (1.0f - ndcY) * halfH,
+            {static_cast<float>((ndcX + 1.0) * halfW),
+             static_cast<float>((1.0 - ndcY) * halfH),
              static_cast<float>(s.value), s.timestampSec});
         ++totalVisible;
     }

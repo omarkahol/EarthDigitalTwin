@@ -367,7 +367,7 @@ def make_fig_horizon_sunpath(data, out_path):
         shaded = el_s < hor_interp
         if np.any(shaded):
             ax.fill_between(az_s, np.maximum(0.0, el_s), hor_interp, where=shaded,
-                            color=CRIMSON, alpha=0.22, zorder=3)
+                            color=CRIMSON, alpha=0.22, lw=0, zorder=3)
         # Solar hour labels with white halo
         for h_target in [6, 9, 12, 15, 18]:
             idx = np.argmin(np.abs(hrs - h_target))
@@ -379,7 +379,7 @@ def make_fig_horizon_sunpath(data, out_path):
                             bbox=dict(boxstyle="round,pad=0.10", facecolor="white", edgecolor="none", alpha=0.82), zorder=6)
 
     # DEM horizon silhouette
-    ax.fill_between(az_h, 0, el_h, color=NAVY, alpha=0.78, zorder=7, label="DEM Horizon")
+    ax.fill_between(az_h, 0, el_h, color=NAVY, alpha=0.78, lw=0, zorder=7, label="DEM Horizon")
     ax.plot(az_h, el_h, color=NAVY, linewidth=1.2, zorder=8)
 
     shadow_kwh = float(data.get("losses", {}).get("shadow_kwh", 0.0))
@@ -484,7 +484,7 @@ def make_fig_temp_thermal(data, out_path):
     # Left: Daily Min-Max Ribbon + Mean + Edge-Padded Trend + 0C Frost Line
     if len(tmean) > 0:
         x_vals = dates if len(dates) == len(tmean) else np.arange(len(tmean))
-        ax1.fill_between(x_vals, tmin, tmax, color=SKY, alpha=0.22, label="Daily Min–Max", zorder=2)
+        ax1.fill_between(x_vals, tmin, tmax, color=SKY, alpha=0.22, lw=0, label="Daily Min–Max", zorder=2)
         ax1.plot(x_vals, tmean, color=SLATE, linewidth=0.65, alpha=0.65, label="Daily Mean", zorder=3)
         smooth = rolling_mean_edge_padded(tmean, win=15)
         ax1.plot(x_vals, smooth, color=NAVY, linewidth=1.6, label="15-day Trend", zorder=4)
@@ -588,7 +588,7 @@ def make_fig_orientation_sensitivity(data, out_path):
             else:
                 p10 = np.maximum(p10, p50)
                 p90 = np.minimum(p90, p50)
-        ax1.fill_between(tilts, p90, p10, color=SKY, alpha=0.22, label="P10–P90 Band", zorder=2)
+        ax1.fill_between(tilts, p90, p10, color=SKY, alpha=0.22, lw=0, label="P10–P90 Band", zorder=2)
         ax1.plot(tilts, p50, color=NAVY, linewidth=1.8, label="P50 (Opt. Az)", zorder=4)
         ax1.plot(tilts, p90, color=AMBER, linestyle="--", linewidth=1.3, label="Bankable P90", zorder=4)
 
@@ -713,7 +713,7 @@ def make_fig_production_waterfall(data, out_path):
     if len(ac_mean) > 0:
         x_vals = dates if len(dates) == len(ac_mean) else np.arange(len(ac_mean))
         if len(ac_p10) == len(ac_mean) and len(ac_p90) == len(ac_mean):
-            ax1.fill_between(x_vals, ac_p90, ac_p10, color=SKY, alpha=0.18, label="P10–P90", zorder=2)
+            ax1.fill_between(x_vals, ac_p90, ac_p10, color=SKY, alpha=0.18, lw=0, label="P10–P90", zorder=2)
         ax1.plot(x_vals, ac_mean, color=SKY, linewidth=0.55, alpha=0.45, label="Daily Mean", zorder=3)
         smooth = rolling_mean_edge_padded(ac_mean, win=15)
         ax1.plot(x_vals, smooth, color=NAVY, linewidth=1.7, label="14-day Trend", zorder=4)
@@ -916,7 +916,7 @@ def make_fig_uq_bankability(data, out_path):
         c50 = np.array(cf_p50, dtype=float) / 1000.0
         c90 = np.array(cf_p90, dtype=float) / 1000.0
         ax_fan.axhline(0.0, color=SLATE, linestyle="-", linewidth=0.8, alpha=0.7, zorder=2)
-        ax_fan.fill_between(cy, c90, c50, color=EMERALD, alpha=0.18, zorder=2)
+        ax_fan.fill_between(cy, c90, c50, color=EMERALD, alpha=0.18, lw=0, zorder=2)
         ax_fan.plot(cy, c50, color=NAVY, linewidth=1.7, label="P50 Cash Flow", zorder=4)
         ax_fan.plot(cy, c90, color=AMBER, linestyle="--", linewidth=1.2, label="P90 Cash Flow", zorder=4)
         pv_only_cf = data.get("dispatch", {}).get("pv_only_cum_cashflow_p50_eur", [])
@@ -940,7 +940,7 @@ def make_fig_uq_bankability(data, out_path):
         c_cvar = np.array(uq.get("cumulative_cvar95_mwh", []), dtype=float)
         if len(c_p50) > 0:
             cx = dates if len(dates) == len(c_p50) else np.arange(len(c_p50))
-            ax_fan.fill_between(cx, c_p90, c_p10, color=SKY, alpha=0.25, label="P10–P90", zorder=2)
+            ax_fan.fill_between(cx, c_p90, c_p10, color=SKY, alpha=0.25, lw=0, label="P10–P90", zorder=2)
             ax_fan.plot(cx, c_p50, color=NAVY, linewidth=1.6, label="P50", zorder=4)
             ax_fan.plot(cx, c_p90, color=AMBER, linestyle="--", linewidth=1.2, label="P90", zorder=4)
             if len(c_cvar) == len(c_p50):
@@ -964,7 +964,7 @@ def make_fig_uq_bankability(data, out_path):
         std_1yr = p50_val * sig_1yr / 100.0
         xs = np.linspace(p50_val - 3.2 * std_1yr, p50_val + 3.2 * std_1yr, 160)
         pdf = np.exp(-0.5 * ((xs - p50_val) / std_1yr) ** 2)
-        ax_hist.fill_between(xs, 0, pdf, color=NAVY, alpha=0.28, zorder=2)
+        ax_hist.fill_between(xs, 0, pdf, color=NAVY, alpha=0.28, lw=0, zorder=2)
         ax_hist.plot(xs, pdf, color=NAVY, linewidth=1.3, zorder=3)
         ax_hist.set_ylim(0, 1.18)
         ax_hist.set_yticks([])

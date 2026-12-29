@@ -40,8 +40,8 @@
 \titlespacing*{\section}{0pt}{10pt}{5pt}
 
 \newtcolorbox{kpicard}[2][]{
-  enhanced, colback=Ice, colframe=BorderGray, boxrule=0.6pt, arc=3pt,
-  left=6pt, right=6pt, top=5pt, bottom=5pt,
+  enhanced, equal height group=kpis, colback=Ice, colframe=BorderGray,
+  boxrule=0.6pt, arc=3pt, left=6pt, right=6pt, top=5pt, bottom=5pt,
   borderline north={2.2pt}{0pt}{#2},
   #1
 }
@@ -120,8 +120,8 @@
     Generated UTC & @@GENERATED_UTC@@ \\
     \bottomrule
   \end{tabularx}
-  \vspace{6pt}
-  {\footnotesize\bfseries\color{Navy}Kriging \& Baseline Configuration}\\[2pt]
+  \par\vspace{12pt}
+  {\footnotesize\bfseries\color{Navy}Kriging \& Baseline Configuration}\\[3pt]
   \scriptsize
   \begin{tabularx}{\textwidth}{@{}l l r r@{}}
     \toprule
