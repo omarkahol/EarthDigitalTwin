@@ -196,7 +196,7 @@ void DataOverlay::reconstructPixel(const OverlayBaselineConfig &baseline,
         return;
     }
     case BaselineMode::HumidityRh: {
-        const double tempC =
+        double tempC =
             baseline.chelsa
                 ? (useCoarse
                        ? baseline.chelsa->sampleCoarseAtTimestamp(
@@ -204,6 +204,19 @@ void DataOverlay::reconstructPixel(const OverlayBaselineConfig &baseline,
                        : baseline.chelsa->sampleAtTimestamp(
                              latDeg, lonDeg, baseline.timestampSec, elevM))
                 : ChelsaBaseline::fallbackTempC(latDeg, elevM);
+        double tempStdC = 0.0;
+        if (baseline.useSensorData && baseline.tempModel &&
+            baseline.tempModel->isBuilt()) {
+            const KrigingResult tRes =
+                (baseline.timestampSec > 0)
+                    ? baseline.tempModel->querySpatioTemporalAt(
+                          latDeg, lonDeg, elevM, baseline.timestampSec, 16)
+                    : baseline.tempModel->query(latDeg, lonDeg, elevM, 16);
+            if (tRes.valid) {
+                tempC += tRes.mean;
+                tempStdC = std::max(0.0, tRes.stdDev);
+            }
+        }
         const double baseTd =
             baseline.humidity
                 ? (useCoarse
@@ -213,12 +226,21 @@ void DataOverlay::reconstructPixel(const OverlayBaselineConfig &baseline,
                              latDeg, lonDeg, baseline.timestampSec, elevM))
                 : HumidityBaseline::fallbackDewPointC(latDeg, elevM);
         const HumidityReconstruction rec = HumidityBaseline::reconstruct(
-            tempC, 0.0, baseTd + rawRes.mean, rawRes.stdDev);
+            tempC, tempStdC, baseTd + rawRes.mean, rawRes.stdDev);
         outMean = static_cast<float>(rec.rhPct);
         outStd = static_cast<float>(rec.rhStdPct);
         return;
     }
     case BaselineMode::Precipitation: {
+        if (baseline.useSensorData && baseline.precipHurdle &&
+            baseline.precipHurdle->isBuilt()) {
+            const PrecipReconstruction rec = baseline.precipHurdle->query(
+                latDeg, lonDeg, elevM, baseline.timestampSec,
+                baseline.precip.get(), nullptr, 1.0, useCoarse, 24);
+            outMean = static_cast<float>(std::max(0.0, rec.expectedMmH));
+            outStd = static_cast<float>(rec.stdDevMmH);
+            return;
+        }
         const double climMmH =
             baseline.precip
                 ? (useCoarse

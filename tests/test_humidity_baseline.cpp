@@ -190,6 +190,29 @@ void testSyntheticTdKrigingAndSpatialMadQc() {
               << res.mean << " C, RH=" << rec.rhPct << "%)\n";
 }
 
+void testMountainLapseAndColdFrontRegressions() {
+    // Regression H1: sampleDewPointC at 3000m with default refElevM=NaN must
+    // NOT double-subtract -2.0 * 3.0 = -6.0 C on top of ChelsaBaseline.
+    auto chelsa = std::make_shared<ChelsaBaseline>("/tmp/earth_nonexistent_cog_cache");
+    HumidityBaseline hb("/tmp/earth_nonexistent_cog_cache", chelsa);
+    const double tdDefault = hb.sampleDewPointC(46.0, 11.0, 180, 3000.0);
+    const double tdExplicitZeroRef =
+        hb.sampleDewPointC(46.0, 11.0, 180, 3000.0, 0.0);
+    assert(std::abs((tdDefault - tdExplicitZeroRef) - 6.0) < 1e-6);
+
+    // Regression H2: Cold front (T 10 C colder than climatology) + tempStdC > 0
+    // raises RH (clamped <= 100%) and increases rhStdPct vs tempStdC == 0.
+    const auto recWarm = HumidityBaseline::reconstruct(22.0, 0.0, 10.0, 0.8);
+    const auto recCold = HumidityBaseline::reconstruct(12.0, 1.5, 10.0, 0.8);
+    const auto recColdNoTStd =
+        HumidityBaseline::reconstruct(12.0, 0.0, 10.0, 0.8);
+    assert(recCold.rhPct > recWarm.rhPct + 25.0);
+    assert(recCold.rhPct <= 100.0);
+    assert(recCold.rhStdPct > recColdNoTStd.rhStdPct);
+
+    std::cout << "[PASS] Regressions H1/H2 (no mountain Td double-lapse, cold-front T+sigmaT coupling)\n";
+}
+
 } // namespace
 
 int main() {
@@ -198,6 +221,7 @@ int main() {
     testSupersaturationClampingAndDerivedMetrics();
     testSanitizeAndQcRules();
     testSyntheticTdKrigingAndSpatialMadQc();
+    testMountainLapseAndColdFrontRegressions();
     std::cout << "ALL HUMIDITY BASELINE TESTS PASSED!\n";
     return 0;
 }

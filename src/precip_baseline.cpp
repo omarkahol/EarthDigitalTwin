@@ -516,7 +516,6 @@ double PrecipBaseline::normalInvCdf(double p) {
 PrecipReconstruction PrecipBaseline::reconstructHurdle(
     double occResidualMean, double occResidualStd, double basePop,
     double logRateMean, double logRateStd, double baseRateMmH, double eps) {
-    (void)occResidualStd;
     PrecipReconstruction out{};
     const double safeEps = std::max(1e-4, eps);
     const double safeBaseRate =
@@ -527,11 +526,13 @@ PrecipReconstruction PrecipBaseline::reconstructHurdle(
     const double pop = std::clamp(
         safeBasePop + (std::isfinite(occResidualMean) ? occResidualMean : 0.0),
         0.0, 1.0);
+    const double safeOccStd =
+        std::clamp(std::isfinite(occResidualStd) ? occResidualStd : 0.0, 0.0, 0.5);
 
     const double muY =
         std::clamp(std::isfinite(logRateMean) ? logRateMean : 0.0, -6.0, 6.0);
     const double sigY =
-        std::clamp(std::isfinite(logRateStd) ? logRateStd : 0.75, 0.0, 2.5);
+        std::clamp(std::isfinite(logRateStd) ? logRateStd : 0.75, 0.0, 1.5);
     const double sigY2 = sigY * sigY;
 
     const double scale = safeBaseRate + safeEps;
@@ -540,15 +541,19 @@ PrecipReconstruction PrecipBaseline::reconstructHurdle(
     const double wetMean =
         std::clamp(rawWetMean, 0.0, kMaxPhysicalRateMmH);
 
-    // Conditional log-normal variance: Var(R | wet) = (R_base + eps)^2 *
-    // exp(2*muY + sigY^2) * (exp(sigY^2) - 1)
-    const double condVar =
-        scale * scale * std::exp(2.0 * muY + sigY2) * std::expm1(sigY2);
+    // Conditional log-normal variance anchored to clamped wetMean so extreme
+    // tail variances never explode beyond physical bounds.
+    const double wetScale = wetMean + safeEps;
+    const double rawCondVar = wetScale * wetScale * std::expm1(sigY2);
+    const double maxCondVar = kMaxPhysicalRateMmH * kMaxPhysicalRateMmH;
+    const double condVar = std::clamp(rawCondVar, 0.0, maxCondVar);
 
-    // Law of Total Variance for the zero-inflated hurdle mixture:
-    //   Var(R) = p * Var(R | wet) + p * (1 - p) * E[R | wet]^2
-    const double totalVar =
-        pop * std::max(0.0, condVar) + pop * (1.0 - pop) * wetMean * wetMean;
+    // Law of Total Variance for the zero-inflated hurdle mixture, plus
+    // propagated Stage A occurrence uncertainty Var(P_wet) <= p*(1-p).
+    const double pVar = std::min(pop * (1.0 - pop),
+                                 pop * (1.0 - pop) + safeOccStd * safeOccStd);
+    const double totalVar = std::clamp(
+        pop * condVar + pVar * wetMean * wetMean, 0.0, maxCondVar);
 
     // Exact hurdle mixture quantiles:
     //   F(r) = (1 - p) + p * F_wet(r)  for r >= 0
@@ -1087,7 +1092,10 @@ PrecipReconstruction PrecipHurdleKriging::query(
     }
 
     const KrigingResult occRes =
-        occModel_.query(latDeg, lonDeg, elevM, kNeighbors);
+        (timestampSec > 0)
+            ? occModel_.querySpatioTemporalAt(latDeg, lonDeg, elevM,
+                                              timestampSec, kNeighbors)
+            : occModel_.query(latDeg, lonDeg, elevM, kNeighbors);
     const double occMean = occRes.valid ? occRes.mean : 0.0;
     const double occStd = occRes.valid ? occRes.stdDev : 0.25;
 
@@ -1095,7 +1103,10 @@ PrecipReconstruction PrecipHurdleKriging::query(
     double logStd = priorLogRateStd_;
     if (wetStations_ > 0 && rateModel_.isBuilt()) {
         const KrigingResult rateRes =
-            rateModel_.query(latDeg, lonDeg, elevM, kNeighbors);
+            (timestampSec > 0)
+                ? rateModel_.querySpatioTemporalAt(latDeg, lonDeg, elevM,
+                                                   timestampSec, kNeighbors)
+                : rateModel_.query(latDeg, lonDeg, elevM, kNeighbors);
         if (rateRes.valid) {
             logMean = rateRes.mean;
             logStd = rateRes.stdDev;

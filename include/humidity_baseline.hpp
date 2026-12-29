@@ -63,24 +63,22 @@ class HumidityBaseline {
 
     // Climatological dew-point temperature Td (deg C) at 1 km resolution,
     // combining daily-mean CHELSA tas + CHELSA hurs + sub-grid lapse adjustment.
-    double sampleDewPointC(double latDeg, double lonDeg, int dayOfYear,
-                           double elevM = 0.0,
-                           double refElevM = 0.0) const;
+    double sampleDewPointC(
+        double latDeg, double lonDeg, int dayOfYear, double elevM = 0.0,
+        double refElevM = std::numeric_limits<double>::quiet_NaN()) const;
 
     // Fast 0.5-deg global overview dew-point temperature Td (deg C).
-    double sampleDewPointCCoarse(double latDeg, double lonDeg, int dayOfYear,
-                                 double elevM = 0.0,
-                                 double refElevM = 0.0) const;
+    double sampleDewPointCCoarse(
+        double latDeg, double lonDeg, int dayOfYear, double elevM = 0.0,
+        double refElevM = std::numeric_limits<double>::quiet_NaN()) const;
 
     // Convenience timestamp overloads (uses UTC DOY; no diurnal Td swing).
-    double sampleDewPointCAtTimestamp(double latDeg, double lonDeg,
-                                      int64_t timestampSec,
-                                      double elevM = 0.0,
-                                      double refElevM = 0.0) const;
-    double sampleDewPointCCoarseAtTimestamp(double latDeg, double lonDeg,
-                                            int64_t timestampSec,
-                                            double elevM = 0.0,
-                                            double refElevM = 0.0) const;
+    double sampleDewPointCAtTimestamp(
+        double latDeg, double lonDeg, int64_t timestampSec, double elevM = 0.0,
+        double refElevM = std::numeric_limits<double>::quiet_NaN()) const;
+    double sampleDewPointCCoarseAtTimestamp(
+        double latDeg, double lonDeg, int64_t timestampSec, double elevM = 0.0,
+        double refElevM = std::numeric_limits<double>::quiet_NaN()) const;
 
     // URL for a specific CHELSA v2.1 hurs month (1..12).
     static std::string monthUrl(int month1to12);

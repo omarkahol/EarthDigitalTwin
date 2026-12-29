@@ -292,6 +292,61 @@ void testTwoStageHurdleKrigingFrontalRainbandAndDryDomain() {
     std::cout << "[PASS] Two-Stage Hurdle Kriging (all-dry & frontal rainband)\n";
 }
 
+void testCaliforniaDryMajorityAndVarianceClampRegressions() {
+    // Regression P1: Dry-majority California-like domain with 2 stuck desert
+    // gauges (180 mm/h) + 60 dry + 10 wet stations must NOT produce phantom
+    // rain or stdDev >= 2x mean over dry regions.
+    std::vector<PrecipObservation> caObs;
+    const int64_t ts = 1700000000;
+    for (int i = 0; i < 60; ++i) {
+        const double lat = 33.2 + (i % 10) * 0.15;
+        const double lon = -117.5 + (i / 10) * 0.25;
+        caObs.push_back({lat, lon, 150.0, 0.0, ts,
+                         "CA_DRY_" + std::to_string(i), 0.15, true, false,
+                         -1.0});
+    }
+    // 2 stuck desert gauges inside dry Salton/Mojave zone
+    caObs.push_back({33.6, -116.9, 10.0, 180.0, ts, "CA_STUCK_1", 0.2, false,
+                     false, -1.0});
+    caObs.push_back({34.1, -117.1, 300.0, 205.0, ts, "CA_STUCK_2", 0.2, true,
+                     false, -1.0});
+    // Small wet cluster in far NW corner
+    for (int i = 0; i < 10; ++i) {
+        caObs.push_back({38.5 + (i % 3) * 0.15, -123.0 + (i / 3) * 0.15, 200.0,
+                         2.5, ts, "CA_WET_" + std::to_string(i), 0.15, true,
+                         false, -1.0});
+    }
+
+    PrecipHurdleKriging caModel;
+    caModel.build(caObs, nullptr, nullptr, ts, true, true, false);
+    CHECK(caModel.isBuilt());
+    CHECK(caModel.lastQcStats().stuckWetRejected >= 2);
+
+    const auto qDrySoCal = caModel.query(33.7, -116.5, 100.0, ts, nullptr);
+    CHECK(qDrySoCal.valid);
+    CHECK(qDrySoCal.pop < 0.15);
+    CHECK(qDrySoCal.expectedMmH < 0.05);
+
+    // Regression P2: Extreme logRateStd (2.5) must stay bounded <= kMaxPhysicalRateMmH
+    const auto recExtreme = PrecipBaseline::reconstructHurdle(
+        0.0, 0.35, 0.2, 1.5, 2.5, 2.0);
+    CHECK(std::isfinite(recExtreme.stdDevMmH));
+    CHECK(recExtreme.stdDevMmH <= PrecipBaseline::kMaxPhysicalRateMmH);
+    const auto recZeroOccStd = PrecipBaseline::reconstructHurdle(
+        0.0, 0.0, 0.5, 0.0, 0.5, 2.0);
+    const auto recPosOccStd = PrecipBaseline::reconstructHurdle(
+        0.0, 0.4, 0.5, 0.0, 0.5, 2.0);
+    CHECK(recPosOccStd.stdDevMmH >= recZeroOccStd.stdDevMmH);
+
+    // Regression P3: query() with stale timestamp decays toward prior
+    const auto qFresh = caModel.query(38.6, -122.9, 200.0, ts, nullptr);
+    const auto qStale =
+        caModel.query(38.6, -122.9, 200.0, ts + 24 * 3600, nullptr);
+    CHECK(qFresh.pop > qStale.pop);
+
+    std::cout << "[PASS] Regressions P1/P2/P3 (CA dry-majority, variance clamp, temporal decay)\n";
+}
+
 } // namespace
 
 int main() {
@@ -300,6 +355,7 @@ int main() {
     testPrecipThreeStageQc();
     testMetNoSyntheticPatchAndStaleness();
     testTwoStageHurdleKrigingFrontalRainbandAndDryDomain();
+    testCaliforniaDryMajorityAndVarianceClampRegressions();
     std::cout << "All precipitation baseline tests PASSED.\n";
     return 0;
 }

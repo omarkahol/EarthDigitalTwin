@@ -1264,6 +1264,117 @@ void testCoverageAndIngestionFixes() {
     std::cout << "[PASS] Coverage & ingestion fixes (CrowdQC elev=0, GHCNh lag, OpenSenseMap FR/ES/IT, MF/AEMET/XEMA parsers)\n";
 }
 
+void testPoolH3S1Stn5Regressions() {
+    // Regression H3 + S1 + STN5:
+    //  - H3: Higher-tier provider supplying dewPointC overwrites stale lower-tier
+    //        humidityPct without leaving stale RH.
+    //  - S1: forceRefresh=true bumps versionFor(Pressure/Humidity/Precip).
+    //  - STN5: saveSnapshot/loadSnapshot preserves pressureRef, dewPointC,
+    //          windDirDeg, humidityPct, pressureHpa, precipMmH.
+
+    class LowTierRhProv final : public IStationProvider {
+      public:
+        std::string name() const override { return "LowRh"; }
+        bool isGlobal() const override { return true; }
+        GeoBounds bounds() const override { return {-90, 90, -180, 180}; }
+        QualityTier qualityTier() const override { return QualityTier::CitizenIoT; }
+        VarMask supportedVars() const override {
+            return VarMask::Temp | VarMask::Humidity;
+        }
+        bool fetchLatest(const std::string &,
+                         std::vector<StationObs> &out) override {
+            const int64_t ts = static_cast<int64_t>(std::time(nullptr));
+            StationObs o;
+            o.stationId = "LOW_1";
+            o.latDeg = 46.0;
+            o.lonDeg = 12.0;
+            o.elevationM = 500.0;
+            o.hasElevation = true;
+            o.timestampSec = ts - 1200;
+            o.tempC = 20.0;
+            o.humidityPct = 95.0; // Stale high RH
+            out = {o};
+            return true;
+        }
+    };
+
+    class HighTierTdProv final : public IStationProvider {
+      public:
+        std::string name() const override { return "HighTd"; }
+        bool isGlobal() const override { return true; }
+        GeoBounds bounds() const override { return {-90, 90, -180, 180}; }
+        QualityTier qualityTier() const override { return QualityTier::OfficialNMHS; }
+        VarMask supportedVars() const override {
+            return VarMask::Temp | VarMask::Humidity | VarMask::Pressure |
+                   VarMask::Wind | VarMask::Precip;
+        }
+        bool fetchLatest(const std::string &,
+                         std::vector<StationObs> &out) override {
+            const int64_t ts = static_cast<int64_t>(std::time(nullptr));
+            StationObs o;
+            o.stationId = "HIGH_1";
+            o.latDeg = 46.001; // Within 2 km dedup radius of LOW_1
+            o.lonDeg = 12.001;
+            o.elevationM = 500.0;
+            o.hasElevation = true;
+            o.timestampSec = ts;
+            o.tempC = 20.0;
+            o.dewPointC = 5.0; // ~37% RH, no humidityPct field
+            o.pressureHpa = 955.0;
+            o.pressureRef = 2; // Station
+            o.windSpeedMs = 6.0;
+            o.windDirDeg = 225.0;
+            o.precipMmH = 1.4;
+            out = {o};
+            return true;
+        }
+    };
+
+    StationProviderPool pool(2.0);
+    pool.addProvider(std::make_shared<LowTierRhProv>());
+    pool.addProvider(std::make_shared<HighTierTdProv>());
+
+    const uint64_t p0 = pool.versionFor(WeatherVar::Pressure);
+    const uint64_t h0 = pool.versionFor(WeatherVar::Humidity);
+    const uint64_t r0 = pool.versionFor(WeatherVar::Precip);
+    CHECK(pool.fetchAllLatest("", true));
+    CHECK(pool.versionFor(WeatherVar::Pressure) > p0);
+    CHECK(pool.versionFor(WeatherVar::Humidity) > h0);
+    CHECK(pool.versionFor(WeatherVar::Precip) > r0);
+
+    std::vector<DataPoint> humPts;
+    pool.extractVariable(WeatherVar::Humidity, humPts);
+    CHECK(humPts.size() == 1);
+    CHECK(humPts[0].value < 45.0); // Recomputed from dewPointC=5, T=20 (~37%), NOT stale 95%
+
+    std::vector<DataPoint> tdPts;
+    pool.extractHumidityTd(tdPts);
+    CHECK(tdPts.size() == 1);
+    CHECK(std::abs(tdPts[0].value - 5.0) < 1e-6);
+
+    const std::string snapPath = "/tmp/earth_test_stn5_snapshot.bin";
+    CHECK(pool.saveSnapshot(snapPath));
+
+    StationProviderPool pool2(2.0);
+    pool2.addProvider(std::make_shared<LowTierRhProv>());
+    pool2.addProvider(std::make_shared<HighTierTdProv>());
+    CHECK(pool2.loadSnapshot(snapPath, 3600));
+    std::filesystem::remove(snapPath);
+
+    std::vector<DataPoint> pPts2, rPts2, hPts2;
+    std::vector<PoolWindObs> wVec2;
+    pool2.extractVariable(WeatherVar::Pressure, pPts2);
+    pool2.extractVariable(WeatherVar::Precip, rPts2);
+    pool2.extractVariable(WeatherVar::Humidity, hPts2);
+    pool2.extractWindVectors(wVec2);
+    CHECK(pPts2.size() == 1 && pPts2[0].value > 1005.0);
+    CHECK(rPts2.size() == 1 && std::abs(rPts2[0].value - 1.4) < 1e-6);
+    CHECK(hPts2.size() == 1 && hPts2[0].value < 45.0);
+    CHECK(wVec2.size() == 1 && std::abs(wVec2[0].dirFromDeg - 225.0) < 1e-6);
+
+    std::cout << "[PASS] Pool H3/S1/STN5 regressions (humidity overwrite, forceRefresh versions, STN5 round-trip)\n";
+}
+
 int main() {
     http_utils::HttpRuntime httpRuntime;
     testMultiFidelityPrecisionAndFailSafe();
@@ -1278,6 +1389,7 @@ int main() {
     testWave2ProviderAndBaselineChecks();
     testPhase3RegressionChecks();
     testCoverageAndIngestionFixes();
+    testPoolH3S1Stn5Regressions();
     std::cout << "\nALL MULTI-FIDELITY & PROVIDER TESTS PASSED!\n";
     return 0;
 }

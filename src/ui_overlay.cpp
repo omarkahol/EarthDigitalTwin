@@ -247,7 +247,8 @@ void UiOverlay::buildFrame(UiControlState &controls, InspectorState &inspector,
 
     controls.requestRefreshData = false;
     controls.paramsChanged = false;
-    controls.datasetChanged = false;
+    // Note: controls.datasetChanged is cleared by main.cpp after handling
+    // both keyboard [V] shortcuts and UI combo selections.
     inspector.requestBrowseExportDir = false;
     inspector.requestExport = false;
 

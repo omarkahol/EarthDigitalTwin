@@ -105,7 +105,7 @@ vertex WindVertexOut wind_vs(
     const float2 p1 = float2(ndcCurr.x * aspect, ndcCurr.y);
     const float2 delta = p1 - p0;
     const float segLen = length(delta);
-    if (segLen < 1e-5 || segLen > 0.35) {
+    if (segLen < 1e-5) {
         return out;
     }
 
@@ -115,8 +115,9 @@ vertex WindVertexOut wind_vs(
     const float speedNorm = clamp(speed / 28.0, 0.0, 1.0);
     const float halfWidth = halfWidthBase * mix(0.85, 1.55, speedNorm);
 
-    // Ensure a crisp minimum visible length even at low speeds while preserving direction
-    const float visualLen = max(segLen, halfWidth * 3.0);
+    // Clamp streak length in NDC so particles remain visible when zoomed in
+    // close while ensuring a crisp minimum length at low speeds.
+    const float visualLen = clamp(segLen, halfWidth * 3.0, 0.08);
     const float2 tailPos = p1 - dir * visualLen;
 
     // 2 triangles (6 vertices) for the quad

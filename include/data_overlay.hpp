@@ -44,6 +44,8 @@ struct OverlayBaselineConfig {
     std::shared_ptr<const PressureBaseline> pressure;
     std::shared_ptr<const HumidityBaseline> humidity;
     std::shared_ptr<const PrecipBaseline> precip;
+    std::shared_ptr<const PrecipHurdleKriging> precipHurdle;
+    std::shared_ptr<const LocalKriging> tempModel;
     int64_t timestampSec{0};
     bool solarTerrainTilted{true};
     bool solarUseCloudBaseline{true};

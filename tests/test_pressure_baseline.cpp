@@ -1,9 +1,11 @@
 #include "pressure_baseline.hpp"
 
 #include "kriging.hpp"
+#include "station_provider.hpp"
 
 #include <cmath>
 #include <cstdlib>
+#include <ctime>
 #include <iostream>
 #include <limits>
 #include <vector>
@@ -265,6 +267,68 @@ int main() {
         CHECK(rec.stationCi95Low <= rec.stationHpa &&
               rec.stationHpa <= rec.stationCi95High);
         CHECK(rec.airDensityKgM3 > 0.85 && rec.airDensityKgM3 < 1.05);
+    }
+
+    // 7. Regression PR1: Station-pressure sensor at unknown elevation (z=0)
+    // must be rejected (never injected as a fake 910 hPa MSLP cyclone).
+    {
+        StationProviderPool pool(2.0);
+        class FakeMeteoHubB10004Provider final : public IStationProvider {
+          public:
+            std::string name() const override { return "FakeB10004"; }
+            bool isGlobal() const override { return true; }
+            GeoBounds bounds() const override { return {-90, 90, -180, 180}; }
+            VarMask supportedVars() const override { return VarMask::Pressure; }
+            bool fetchLatest(const std::string &,
+                             std::vector<StationObs> &out) override {
+                const int64_t nowTs = static_cast<int64_t>(std::time(nullptr));
+                StationObs badNoElev;
+                badNoElev.stationId = "MH_NOELEV";
+                badNoElev.latDeg = 46.5;
+                badNoElev.lonDeg = 11.5;
+                badNoElev.elevationM = 0.0;
+                badNoElev.hasElevation = false;
+                badNoElev.timestampSec = nowTs;
+                badNoElev.tempC = 10.0;
+                badNoElev.pressureHpa = 910.0;
+                badNoElev.pressureRef =
+                    static_cast<uint8_t>(PressureRef::Station);
+
+                StationObs badUnknownLow;
+                badUnknownLow.stationId = "UNK_NOELEV_LOW";
+                badUnknownLow.latDeg = 46.6;
+                badUnknownLow.lonDeg = 11.6;
+                badUnknownLow.elevationM = 0.0;
+                badUnknownLow.hasElevation = false;
+                badUnknownLow.timestampSec = nowTs;
+                badUnknownLow.tempC = 10.0;
+                badUnknownLow.pressureHpa = 915.0;
+                badUnknownLow.pressureRef =
+                    static_cast<uint8_t>(PressureRef::Unknown);
+
+                StationObs goodWithElev;
+                goodWithElev.stationId = "MH_WITHELEV";
+                goodWithElev.latDeg = 46.7;
+                goodWithElev.lonDeg = 11.7;
+                goodWithElev.elevationM = 850.0;
+                goodWithElev.hasElevation = true;
+                goodWithElev.timestampSec = nowTs;
+                goodWithElev.tempC = 10.0;
+                goodWithElev.pressureHpa = 915.0;
+                goodWithElev.pressureRef =
+                    static_cast<uint8_t>(PressureRef::Station);
+
+                out = {badNoElev, badUnknownLow, goodWithElev};
+                return true;
+            }
+        };
+        pool.addProvider(std::make_shared<FakeMeteoHubB10004Provider>());
+        CHECK(pool.fetchAllLatest("", true));
+        std::vector<DataPoint> pts;
+        pool.extractVariable(WeatherVar::Pressure, pts);
+        CHECK(pts.size() == 1);
+        CHECK(pts[0].stationId == "MH_WITHELEV");
+        CHECK(pts[0].value > 1005.0 && pts[0].value < 1025.0);
     }
 
     std::cout << "[PASS] test_pressure_baseline\n";

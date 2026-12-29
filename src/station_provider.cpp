@@ -162,14 +162,26 @@ std::optional<double> StationProviderPool::getVarValue(const StationObs &obs,
         if (!obs.pressureHpa.has_value() || !std::isfinite(*obs.pressureHpa)) {
             return std::nullopt;
         }
-        const double tempC =
-            obs.tempC.value_or(ChelsaBaseline::fallbackTempC(obs.latDeg, obs.elevationM));
-        const double rhPct =
-            obs.humidityPct.value_or(50.0);
+        const auto pRef = static_cast<PressureRef>(
+            obs.pressureRef <= 3 ? obs.pressureRef : 0);
+        // Never silently reduce a known Station-pressure sensor at z=0 when
+        // its true elevation is unknown.
+        if (pRef == PressureRef::Station && !obs.hasKnownElevation()) {
+            return std::nullopt;
+        }
+        // If both reference frame and elevation are unknown, reject low land
+        // pressures (< 960 hPa) that are likely unreduced mountain readings.
+        if (pRef == PressureRef::Unknown && !obs.hasKnownElevation() &&
+            *obs.pressureHpa < 960.0) {
+            return std::nullopt;
+        }
+        const double tempC = obs.tempC.value_or(
+            ChelsaBaseline::fallbackTempC(obs.latDeg, obs.elevationM));
+        const double rhPct = obs.humidityPct.value_or(50.0);
         double mslp = 0.0;
         if (!PressureBaseline::normalizeToMslp(
-                *obs.pressureHpa, PressureRef::Unknown, obs.elevationM, tempC,
-                obs.latDeg, mslp, rhPct, true)) {
+                *obs.pressureHpa, pRef, obs.elevationM, tempC, obs.latDeg, mslp,
+                rhPct, true)) {
             return std::nullopt;
         }
         return mslp;
@@ -226,9 +238,9 @@ bool StationProviderPool::fetchAllLatest(
                       std::chrono::steady_clock::time_point{});
             extractedVarMask_ = 0;
             spatialCache_->clear();
-            varVersions_[0].fetch_add(1, std::memory_order_acq_rel);
-            varVersions_[1].fetch_add(1, std::memory_order_acq_rel);
-            varVersions_[2].fetch_add(1, std::memory_order_acq_rel);
+            for (size_t vi = 0; vi < kWeatherVarCount; ++vi) {
+                varVersions_[vi].fetch_add(1, std::memory_order_acq_rel);
+            }
         }
         for (size_t i = 0; i < providers_.size(); ++i) {
             if (providers_[i] &&
@@ -649,11 +661,14 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                                     dst.obs.dewPointC.has_value(),
                                 dst.humidityQuality, obs.timestampSec,
                                 dstHumidityTs)) {
-                if (obs.humidityPct.has_value()) {
-                    dst.obs.humidityPct = obs.humidityPct;
-                }
-                if (obs.dewPointC.has_value()) {
-                    dst.obs.dewPointC = obs.dewPointC;
+                dst.obs.humidityPct = obs.humidityPct;
+                dst.obs.dewPointC = obs.dewPointC;
+                if (!dst.obs.humidityPct.has_value() && dst.obs.tempC.has_value() &&
+                    dst.obs.dewPointC.has_value() &&
+                    *dst.obs.dewPointC <= *dst.obs.tempC + 0.5) {
+                    dst.obs.humidityPct = HumidityBaseline::rhFromTempDewPoint(
+                        *dst.obs.tempC,
+                        std::min(*dst.obs.dewPointC, *dst.obs.tempC));
                 }
                 dst.humidityOwner = providerIdx;
                 dst.humidityStationId = obs.stationId;
@@ -668,6 +683,7 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                                 dst.pressureQuality, obs.timestampSec,
                                 dstPressureTs)) {
                 dst.obs.pressureHpa = obs.pressureHpa;
+                dst.obs.pressureRef = obs.pressureRef;
                 dst.pressureOwner = providerIdx;
                 dst.pressureStationId = obs.stationId;
                 dst.pressureQuality = qTier;
@@ -882,6 +898,47 @@ void StationProviderPool::extractVariable(
     }
 }
 
+void StationProviderPool::extractHumidityTd(
+    std::vector<DataPoint> &outPoints) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    outPoints.clear();
+    outPoints.reserve(merged_.size());
+
+    for (const auto &entry : merged_) {
+        double tdC = 0.0;
+        bool ok = false;
+        if (entry.obs.tempC.has_value()) {
+            ok = HumidityBaseline::sanitizeAndConvertToTd(
+                *entry.obs.tempC, entry.obs.humidityPct, entry.obs.dewPointC,
+                tdC);
+        } else if (entry.obs.dewPointC.has_value() &&
+                   std::isfinite(*entry.obs.dewPointC) &&
+                   *entry.obs.dewPointC >= -90.0 &&
+                   *entry.obs.dewPointC <= 40.0) {
+            tdC = *entry.obs.dewPointC;
+            ok = true;
+        }
+        if (!ok || !std::isfinite(tdC)) continue;
+
+        DataPoint dp;
+        dp.stationId = entry.humidityStationId.empty()
+                           ? entry.obs.stationId
+                           : entry.humidityStationId;
+        dp.qualityTier = static_cast<uint8_t>(entry.humidityQuality);
+        const double tdStd = HumidityBaseline::defaultTdNoiseStd(
+            entry.humidityQuality);
+        dp.noiseVar = tdStd * tdStd;
+        dp.latDeg = entry.obs.latDeg;
+        dp.lonDeg = entry.obs.lonDeg;
+        dp.elevationM = entry.obs.elevationM;
+        dp.value = tdC;
+        dp.timestampSec = (entry.humidityTimestampSec > 0)
+                              ? entry.humidityTimestampSec
+                              : entry.obs.timestampSec;
+        outPoints.push_back(std::move(dp));
+    }
+}
+
 void StationProviderPool::extractWindVectors(
     std::vector<PoolWindObs> &out) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1043,7 +1100,7 @@ bool StationProviderPool::saveSnapshot(const std::string &path) const {
     {
         std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
         if (!out) return false;
-        const char magic[4] = {'S', 'T', 'N', '4'};
+        const char magic[4] = {'S', 'T', 'N', '5'};
         const uint32_t count = static_cast<uint32_t>(copy.size());
         out.write(magic, 4);
         out.write(reinterpret_cast<const char *>(&count), sizeof(count));
@@ -1167,6 +1224,8 @@ bool StationProviderPool::saveSnapshot(const std::string &path) const {
                 out.write(reinterpret_cast<const char *>(&own), sizeof(own));
                 out.write(reinterpret_cast<const char *>(&e.pressureTimestampSec),
                           sizeof(int64_t));
+                out.write(reinterpret_cast<const char *>(&e.obs.pressureRef),
+                          1);
                 writeStr(e.pressureStationId);
             }
             if (mask & 128u) {
@@ -1221,7 +1280,8 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
     const bool isV2 = (std::memcmp(magic, "STN2", 4) == 0);
     const bool isV3 = (std::memcmp(magic, "STN3", 4) == 0);
     const bool isV4 = (std::memcmp(magic, "STN4", 4) == 0);
-    if (!in || (!isV1 && !isV2 && !isV3 && !isV4)) return false;
+    const bool isV5 = (std::memcmp(magic, "STN5", 4) == 0);
+    if (!in || (!isV1 && !isV2 && !isV3 && !isV4 && !isV5)) return false;
     uint32_t count = 0;
     in.read(reinterpret_cast<char *>(&count), sizeof(count));
     if (!in || count == 0 || count > 500000) return false;
@@ -1236,7 +1296,7 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
     };
 
     std::vector<std::string> snapProvNames;
-    if (isV2 || isV3 || isV4) {
+    if (isV2 || isV3 || isV4 || isV5) {
         uint16_t nProvs = 0;
         in.read(reinterpret_cast<char *>(&nProvs), sizeof(nProvs));
         if (!in) return false;
@@ -1270,7 +1330,7 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
         in.read(reinterpret_cast<char *>(&e.obs.timestampSec), sizeof(int64_t));
         uint8_t qBase = 0, mask = 0;
         in.read(reinterpret_cast<char *>(&qBase), 1);
-        if (isV2 || isV3 || isV4) {
+        if (isV2 || isV3 || isV4 || isV5) {
             uint16_t pOwn = 0xFFFFu;
             in.read(reinterpret_cast<char *>(&pOwn), sizeof(pOwn));
             e.primaryOwner = resolveOwner(pOwn);
@@ -1288,12 +1348,12 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
             in.read(reinterpret_cast<char *>(&v), sizeof(double));
             in.read(reinterpret_cast<char *>(&e.tempNoiseVar), sizeof(double));
             in.read(reinterpret_cast<char *>(&q), 1);
-            if (isV2 || isV3 || isV4) {
+            if (isV2 || isV3 || isV4 || isV5) {
                 uint16_t own = 0xFFFFu;
                 in.read(reinterpret_cast<char *>(&own), sizeof(own));
                 e.tempOwner = resolveOwner(own);
             }
-            if (isV3 || isV4) {
+            if (isV3 || isV4 || isV5) {
                 in.read(reinterpret_cast<char *>(&e.tempTimestampSec),
                         sizeof(int64_t));
             } else {
@@ -1309,12 +1369,12 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
             in.read(reinterpret_cast<char *>(&v), sizeof(double));
             in.read(reinterpret_cast<char *>(&e.solarNoiseVar), sizeof(double));
             in.read(reinterpret_cast<char *>(&q), 1);
-            if (isV2 || isV3 || isV4) {
+            if (isV2 || isV3 || isV4 || isV5) {
                 uint16_t own = 0xFFFFu;
                 in.read(reinterpret_cast<char *>(&own), sizeof(own));
                 e.solarOwner = resolveOwner(own);
             }
-            if (isV3 || isV4) {
+            if (isV3 || isV4 || isV5) {
                 in.read(reinterpret_cast<char *>(&e.solarTimestampSec),
                         sizeof(int64_t));
             } else {
@@ -1330,12 +1390,12 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
             in.read(reinterpret_cast<char *>(&v), sizeof(double));
             in.read(reinterpret_cast<char *>(&e.windNoiseVar), sizeof(double));
             in.read(reinterpret_cast<char *>(&q), 1);
-            if (isV2 || isV3 || isV4) {
+            if (isV2 || isV3 || isV4 || isV5) {
                 uint16_t own = 0xFFFFu;
                 in.read(reinterpret_cast<char *>(&own), sizeof(own));
                 e.windOwner = resolveOwner(own);
             }
-            if (isV3 || isV4) {
+            if (isV3 || isV4 || isV5) {
                 in.read(reinterpret_cast<char *>(&e.windTimestampSec),
                         sizeof(int64_t));
             } else {
@@ -1345,12 +1405,12 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
             e.obs.windSpeedMs = v;
             e.windQuality = static_cast<QualityTier>(q);
         }
-        if (isV4 && (mask & 16u)) {
+        if ((isV4 || isV5) && (mask & 16u)) {
             double wd = 0.0;
             in.read(reinterpret_cast<char *>(&wd), sizeof(double));
             if (std::isfinite(wd)) e.obs.windDirDeg = wd;
         }
-        if (isV4 && (mask & 32u)) {
+        if ((isV4 || isV5) && (mask & 32u)) {
             double rh = 0.0, td = 0.0;
             uint8_t q = 0;
             uint16_t own = 0xFFFFu;
@@ -1367,7 +1427,7 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
             e.humidityQuality = static_cast<QualityTier>(q);
             e.humidityOwner = resolveOwner(own);
         }
-        if (isV4 && (mask & 64u)) {
+        if ((isV4 || isV5) && (mask & 64u)) {
             double p = 0.0;
             uint8_t q = 0;
             uint16_t own = 0xFFFFu;
@@ -1377,12 +1437,15 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
             in.read(reinterpret_cast<char *>(&own), sizeof(own));
             in.read(reinterpret_cast<char *>(&e.pressureTimestampSec),
                     sizeof(int64_t));
+            if (isV5) {
+                in.read(reinterpret_cast<char *>(&e.obs.pressureRef), 1);
+            }
             if (!readStr(e.pressureStationId)) return false;
             e.obs.pressureHpa = p;
             e.pressureQuality = static_cast<QualityTier>(q);
             e.pressureOwner = resolveOwner(own);
         }
-        if (isV4 && (mask & 128u)) {
+        if ((isV4 || isV5) && (mask & 128u)) {
             double r = 0.0;
             uint8_t q = 0;
             uint16_t own = 0xFFFFu;

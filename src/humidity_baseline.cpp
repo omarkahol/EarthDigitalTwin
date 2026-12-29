@@ -370,7 +370,8 @@ double HumidityBaseline::sampleDewPointC(double latDeg, double lonDeg,
                     : ChelsaBaseline::fallbackTempC(latDeg, elevM);
     const double rhClim = sampleRhPct(latDeg, lonDeg, dayOfYear);
     double td = dewPointFromTempRh(tClim, rhClim);
-    if (chelsaTemp_ && std::abs(elevM - refElevM) > 1e-3) {
+    if (chelsaTemp_ && std::isfinite(refElevM) &&
+        std::abs(elevM - refElevM) > 1e-3) {
         td += subgridDewPointLapseC(elevM, refElevM);
     }
     return td;
@@ -385,7 +386,8 @@ double HumidityBaseline::sampleDewPointCCoarse(double latDeg, double lonDeg,
             : ChelsaBaseline::fallbackTempC(latDeg, elevM);
     const double rhClim = sampleRhPctCoarse(latDeg, lonDeg, dayOfYear);
     double td = dewPointFromTempRh(tClim, rhClim);
-    if (chelsaTemp_ && std::abs(elevM - refElevM) > 1e-3) {
+    if (chelsaTemp_ && std::isfinite(refElevM) &&
+        std::abs(elevM - refElevM) > 1e-3) {
         td += subgridDewPointLapseC(elevM, refElevM);
     }
     return td;

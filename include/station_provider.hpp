@@ -164,6 +164,7 @@ struct StationObs {
     std::optional<double> humidityPct;
     std::optional<double> dewPointC;
     std::optional<double> pressureHpa;
+    uint8_t pressureRef{0}; // 0=Unknown, 1=Mslp, 2=Station, 3=AltimeterQnh
     std::optional<double> precipMmH;
     std::optional<double> snowCm;
     QualityTier qualityTier{QualityTier::OfficialNMHS};
@@ -322,6 +323,10 @@ class StationProviderPool {
     // Extracts all stations that have a valid observation for `var`.
     void extractVariable(WeatherVar var,
                          std::vector<DataPoint> &outPoints) const;
+
+    // Extracts co-located observed dew-point temperature Td (deg C) for
+    // Humidity Kriging so detrending never uses climatological T.
+    void extractHumidityTd(std::vector<DataPoint> &outPoints) const;
 
     // Extracts all stations that have both windSpeedMs and windDirDeg.
     void extractWindVectors(std::vector<PoolWindObs> &out) const;

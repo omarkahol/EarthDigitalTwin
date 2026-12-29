@@ -399,6 +399,27 @@ void testCircularMadQcL1GridAndParticleField() {
                  "WindParticleSystem RG32F layout\n";
 }
 
+void testDetrendedOceanWindFarFromStationsRegression() {
+    // Regression W1: Far from any ground stations (> 2000 km over ocean),
+    // detrended WindDirectionKriging + non-zero baseUnitDir must NOT collapse
+    // to (0, 0) frozen particles.
+    std::vector<WindDirSample> samples;
+    samples.push_back({45.0, 10.0, 10.0, 0.0, 0.0, 8.0, 270.0, 1700000000,
+                       "STN_EU", 0.05});
+    WindDirectionKriging dirModel;
+    dirModel.build(samples, WindDirectionKriging::defaultVariogramParams());
+    const WindDirQueryResult dr = dirModel.query(0.0, -140.0, 16);
+    CHECK(dr.valid);
+    const WindVec2 baseUnit{0.8, 0.6, true};
+    const auto rec = WindVectorBaseline::reconstruct(
+        0.0, 0.2, 7.5, 9.0, false, baseUnit, dr.duMean, dr.duStd, dr.dvMean,
+        dr.dvStd);
+    CHECK(rec.speedMs > 5.0);
+    CHECK(std::hypot(rec.u, rec.v) > 5.0);
+
+    std::cout << "[PASS] Test 7: Regression W1 (detrended ocean wind non-zero far from stations)\n";
+}
+
 } // namespace
 
 int main() {
@@ -408,6 +429,7 @@ int main() {
     testMicroMetTerrainDeflectionAndShelter();
     testGeostrophicEkmanFallback();
     testCircularMadQcL1GridAndParticleField();
+    testDetrendedOceanWindFarFromStationsRegression();
     std::cout << "All wind vector baseline tests PASSED.\n";
     return 0;
 }

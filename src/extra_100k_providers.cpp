@@ -332,8 +332,9 @@ class ItaliaMeteoHubProvider final : public IStationProvider {
                     }
                 } else if (bcode == "B10004") {
                     const double hpa = bestVal * 0.01;
-                    if (hpa >= 700.0 && hpa <= 1090.0) {
+                    if (hpa >= 450.0 && hpa <= 1090.0) {
                         obs.pressureHpa = hpa;
+                        obs.pressureRef = 2; // PressureRef::Station
                     }
                 }
             }
