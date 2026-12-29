@@ -200,6 +200,10 @@ class IStationProvider {
     // Default 12h for real-time feeds; lagging archives (e.g. GHCNh) override.
     virtual int64_t maxObsAgeSec() const { return 12 * 3600; }
 
+    // True when this provider implements historical time-series retrieval
+    // for `var` via fetchHistory().
+    virtual bool supportsHistory(WeatherVar) const { return false; }
+
     virtual double defaultNoiseStd(WeatherVar var) const {
         const QualityTier qt = qualityTier();
         switch (var) {
@@ -323,6 +327,11 @@ class StationProviderPool {
     // Extracts all stations that have a valid observation for `var`.
     void extractVariable(WeatherVar var,
                          std::vector<DataPoint> &outPoints) const;
+
+    // Extracts stations with a valid `var` observation whose owning provider
+    // supports historical queries via fetchHistory() for `var`.
+    void extractHistoryCapableVariable(WeatherVar var,
+                                       std::vector<DataPoint> &outPoints) const;
 
     // Extracts co-located observed dew-point temperature Td (deg C) for
     // Humidity Kriging so detrending never uses climatological T.

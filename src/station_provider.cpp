@@ -905,6 +905,92 @@ void StationProviderPool::extractVariable(
     }
 }
 
+void StationProviderPool::extractHistoryCapableVariable(
+    WeatherVar var, std::vector<DataPoint> &outPoints) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    outPoints.clear();
+    outPoints.reserve(merged_.size());
+
+    for (const auto &entry : merged_) {
+        const auto val = getVarValue(entry.obs, var);
+        if (!val.has_value() || !std::isfinite(*val)) continue;
+
+        size_t owner = entry.primaryOwner;
+        std::string sid = entry.obs.stationId;
+        QualityTier qt = entry.obs.qualityTier;
+        double nvar = entry.obs.noiseVar;
+        int64_t varTs = entry.obs.timestampSec;
+        switch (var) {
+        case WeatherVar::Temperature:
+            if (entry.tempOwner < providers_.size()) owner = entry.tempOwner;
+            if (!entry.tempStationId.empty()) sid = entry.tempStationId;
+            qt = entry.tempQuality;
+            nvar = entry.tempNoiseVar;
+            if (entry.tempTimestampSec > 0) varTs = entry.tempTimestampSec;
+            break;
+        case WeatherVar::SolarGhi:
+            if (entry.solarOwner < providers_.size()) owner = entry.solarOwner;
+            if (!entry.solarStationId.empty()) sid = entry.solarStationId;
+            qt = entry.solarQuality;
+            nvar = entry.solarNoiseVar;
+            if (entry.solarTimestampSec > 0) varTs = entry.solarTimestampSec;
+            break;
+        case WeatherVar::WindSpeed:
+            if (entry.windOwner < providers_.size()) owner = entry.windOwner;
+            if (!entry.windStationId.empty()) sid = entry.windStationId;
+            qt = entry.windQuality;
+            nvar = entry.windNoiseVar;
+            if (entry.windTimestampSec > 0) varTs = entry.windTimestampSec;
+            break;
+        case WeatherVar::Pressure:
+            if (entry.pressureOwner < providers_.size()) {
+                owner = entry.pressureOwner;
+            }
+            if (!entry.pressureStationId.empty()) sid = entry.pressureStationId;
+            qt = entry.pressureQuality;
+            nvar = entry.pressureNoiseVar;
+            if (entry.pressureTimestampSec > 0) {
+                varTs = entry.pressureTimestampSec;
+            }
+            break;
+        case WeatherVar::Humidity:
+            if (entry.humidityOwner < providers_.size()) {
+                owner = entry.humidityOwner;
+            }
+            if (!entry.humidityStationId.empty()) sid = entry.humidityStationId;
+            qt = entry.humidityQuality;
+            nvar = entry.humidityNoiseVar;
+            if (entry.humidityTimestampSec > 0) {
+                varTs = entry.humidityTimestampSec;
+            }
+            break;
+        case WeatherVar::Precip:
+            if (entry.precipOwner < providers_.size()) {
+                owner = entry.precipOwner;
+            }
+            if (!entry.precipStationId.empty()) sid = entry.precipStationId;
+            qt = entry.precipQuality;
+            nvar = entry.precipNoiseVar;
+            if (entry.precipTimestampSec > 0) varTs = entry.precipTimestampSec;
+            break;
+        }
+        if (owner >= providers_.size() || !providers_[owner] ||
+            !providers_[owner]->supportsHistory(var)) {
+            continue;
+        }
+        DataPoint dp;
+        dp.stationId = std::move(sid);
+        dp.qualityTier = static_cast<uint8_t>(qt);
+        dp.noiseVar = nvar;
+        dp.latDeg = entry.obs.latDeg;
+        dp.lonDeg = entry.obs.lonDeg;
+        dp.elevationM = entry.obs.elevationM;
+        dp.value = *val;
+        dp.timestampSec = varTs;
+        outPoints.push_back(std::move(dp));
+    }
+}
+
 void StationProviderPool::extractHumidityTd(
     std::vector<DataPoint> &outPoints) const {
     std::lock_guard<std::mutex> lock(mutex_);

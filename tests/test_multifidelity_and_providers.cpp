@@ -1388,6 +1388,79 @@ void testPoolH3S1Stn5Regressions() {
     std::cout << "[PASS] Pool H3/S1/STN5 regressions (humidity overwrite, forceRefresh versions, STN5 round-trip)\n";
 }
 
+void testHistoryCapableStationSelectionRegression() {
+    // Regression: 30 close snapshot-only stations must NOT starve 5 slightly
+    // farther history-capable stations when selecting stations for export.
+    class SnapshotOnlyWindProv final : public IStationProvider {
+      public:
+        std::string name() const override { return "SnapOnly"; }
+        bool isGlobal() const override { return true; }
+        GeoBounds bounds() const override { return {-90, 90, -180, 180}; }
+        VarMask supportedVars() const override { return VarMask::Wind; }
+        bool fetchLatest(const std::string &,
+                         std::vector<StationObs> &out) override {
+            const int64_t ts = static_cast<int64_t>(std::time(nullptr));
+            out.clear();
+            for (int i = 0; i < 30; ++i) {
+                StationObs o;
+                o.stationId = "SNAP_" + std::to_string(i);
+                o.latDeg = 46.0 + i * 0.03;
+                o.lonDeg = 12.0 + i * 0.03;
+                o.elevationM = 100.0;
+                o.hasElevation = true;
+                o.timestampSec = ts;
+                o.windSpeedMs = 2.0;
+                out.push_back(o);
+            }
+            return true;
+        }
+    };
+
+    class HistoryWindProv final : public IStationProvider {
+      public:
+        std::string name() const override { return "HistWind"; }
+        bool isGlobal() const override { return true; }
+        GeoBounds bounds() const override { return {-90, 90, -180, 180}; }
+        VarMask supportedVars() const override { return VarMask::Wind; }
+        bool supportsHistory(WeatherVar var) const override {
+            return var == WeatherVar::WindSpeed;
+        }
+        bool fetchLatest(const std::string &,
+                         std::vector<StationObs> &out) override {
+            const int64_t ts = static_cast<int64_t>(std::time(nullptr));
+            out.clear();
+            for (int i = 0; i < 5; ++i) {
+                StationObs o;
+                o.stationId = "HIST_" + std::to_string(i);
+                o.latDeg = 47.2 + i * 0.05;
+                o.lonDeg = 13.2 + i * 0.05;
+                o.elevationM = 120.0;
+                o.hasElevation = true;
+                o.timestampSec = ts;
+                o.windSpeedMs = 5.5;
+                out.push_back(o);
+            }
+            return true;
+        }
+    };
+
+    StationProviderPool pool(1.0);
+    pool.addProvider(std::make_shared<SnapshotOnlyWindProv>());
+    pool.addProvider(std::make_shared<HistoryWindProv>());
+    CHECK(pool.fetchAllLatest("", true));
+
+    std::vector<DataPoint> allPts, histCapPts;
+    pool.extractVariable(WeatherVar::WindSpeed, allPts);
+    pool.extractHistoryCapableVariable(WeatherVar::WindSpeed, histCapPts);
+    CHECK(allPts.size() == 35);
+    CHECK(histCapPts.size() == 5);
+    for (const auto &p : histCapPts) {
+        CHECK(p.stationId.rfind("HIST_", 0) == 0);
+    }
+
+    std::cout << "[PASS] History-capable station selection regression (snapshot-only cannot starve history)\n";
+}
+
 int main() {
     http_utils::HttpRuntime httpRuntime;
     testMultiFidelityPrecisionAndFailSafe();
@@ -1403,6 +1476,7 @@ int main() {
     testPhase3RegressionChecks();
     testCoverageAndIngestionFixes();
     testPoolH3S1Stn5Regressions();
+    testHistoryCapableStationSelectionRegression();
     std::cout << "\nALL MULTI-FIDELITY & PROVIDER TESTS PASSED!\n";
     return 0;
 }

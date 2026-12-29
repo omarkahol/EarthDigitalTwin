@@ -3378,7 +3378,10 @@ int main(int argc, char *argv[]) {
                                           std::vector<KrigingSample> &outSamples,
                                           float progBase, float progSpan, const char *label) {
                         std::vector<DataPoint> varPts;
-                        stationPool->extractVariable(var, varPts);
+                        stationPool->extractHistoryCapableVariable(var, varPts);
+                        if (varPts.empty()) {
+                            stationPool->extractVariable(var, varPts);
+                        }
                         std::vector<std::pair<double, std::string>> dists;
                         dists.reserve(varPts.size());
                         const glm::dvec3 sitePos = kriging_math::latLonToUnitSphere(cfgSnap.latDeg, cfgSnap.lonDeg);
@@ -4606,7 +4609,11 @@ int main(int argc, char *argv[]) {
                                                       &outSamples) {
                                 if (!stationPool) return;
                                 std::vector<DataPoint> varPts;
-                                stationPool->extractVariable(var, varPts);
+                                stationPool->extractHistoryCapableVariable(
+                                    var, varPts);
+                                if (varPts.empty()) {
+                                    stationPool->extractVariable(var, varPts);
+                                }
                                 std::vector<std::string> stnIds;
                                 const glm::dvec3 qUnit =
                                     kriging_math::latLonToUnitSphere(latDeg,

@@ -656,6 +656,10 @@ class MetarProvider : public IStationProvider {
         return !out.empty();
     }
 
+    bool supportsHistory(WeatherVar var) const override {
+        return var != WeatherVar::SolarGhi;
+    }
+
     bool fetchHistory(const std::vector<std::string> &stationIds,
                       WeatherVar var, int64_t startUtc, int64_t endUtc,
                       const std::string &cacheDir, std::vector<DataPoint> &out,
@@ -669,11 +673,48 @@ class MetarProvider : public IStationProvider {
                                               std::move(progressCb));
         }
 
-        // WindSpeed history via IEM ASOS `data=sknt`
+        // Map remaining variables to IEM ASOS history parameters
+        const char *iemParam = nullptr;
+        const char *iemSubdir = nullptr;
+        double scale = 1.0;
+        double minVal = -1e9, maxVal = 1e9;
+        switch (var) {
+        case WeatherVar::WindSpeed:
+            iemParam = "sknt";
+            iemSubdir = "iem_wind";
+            scale = kKnotsToMs;
+            minVal = 0.0;
+            maxVal = 100.0;
+            break;
+        case WeatherVar::Pressure:
+            iemParam = "mslp";
+            iemSubdir = "iem_mslp";
+            scale = 1.0;
+            minVal = 870.0;
+            maxVal = 1085.0;
+            break;
+        case WeatherVar::Humidity:
+            iemParam = "dwpc";
+            iemSubdir = "iem_dwpc";
+            scale = 1.0;
+            minVal = -90.0;
+            maxVal = 45.0;
+            break;
+        case WeatherVar::Precip:
+            iemParam = "p01m";
+            iemSubdir = "iem_p01m";
+            scale = 1.0;
+            minVal = 0.0;
+            maxVal = 300.0;
+            break;
+        default:
+            return false;
+        }
+
         if (stationIds.empty() || endUtc < startUtc) return false;
         const fs::path baseDir =
             cacheDir.empty() ? fs::path(".cache/data") : fs::path(cacheDir);
-        const fs::path iemDir = baseDir / "iem_wind";
+        const fs::path iemDir = baseDir / iemSubdir;
 
         int y1 = 0, m1 = 0, d1 = 0, y2 = 0, m2 = 0, d2 = 0;
         unixToUtcDate(startUtc, y1, m1, d1);
@@ -692,11 +733,11 @@ class MetarProvider : public IStationProvider {
                 std::snprintf(
                     urlBuf, sizeof(urlBuf),
                     "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
-                    "?station=%s&data=sknt&year1=%d&month1=%d&day1=%d"
+                    "?station=%s&data=%s&year1=%d&month1=%d&day1=%d"
                     "&year2=%d&month2=%d&day2=%d&tz=Etc%%2FUTC&format=onlycomma"
                     "&latlon=yes&elev=yes&missing=empty&trace=empty&direct=no"
                     "&report_type=3&report_type=4",
-                    id.c_str(), y1, m1, d1, y2, m2, d2);
+                    id.c_str(), iemParam, y1, m1, d1, y2, m2, d2);
                 char tag[64];
                 std::snprintf(tag, sizeof(tag), "%04d%02d%02d_%04d%02d%02d",
                               y1, m1, d1, y2, m2, d2);
@@ -705,7 +746,7 @@ class MetarProvider : public IStationProvider {
                                     ttl, body, 25L)) {
                     size_t pos = 0;
                     int idxValid = -1, idxLat = -1, idxLon = -1, idxElev = -1,
-                        idxSknt = -1;
+                        idxVal = -1;
                     bool hdr = false;
                     std::vector<std::string> cols;
                     while (pos < body.size()) {
@@ -724,24 +765,23 @@ class MetarProvider : public IStationProvider {
                                 else if (k == "lon") idxLon = static_cast<int>(c);
                                 else if (k == "elevation")
                                     idxElev = static_cast<int>(c);
-                                else if (k == "sknt")
-                                    idxSknt = static_cast<int>(c);
+                                else if (k == iemParam)
+                                    idxVal = static_cast<int>(c);
                             }
-                            if (idxValid >= 0 && idxSknt >= 0) hdr = true;
+                            if (idxValid >= 0 && idxVal >= 0) hdr = true;
                             continue;
                         }
                         if (static_cast<int>(cols.size()) <=
-                            std::max(idxValid, idxSknt)) {
+                            std::max(idxValid, idxVal)) {
                             continue;
                         }
                         int64_t ts = 0;
-                        double kt = 0.0;
+                        double rawV = 0.0;
                         if (!parseIsoUtcTimestamp(cols[idxValid], ts)) continue;
                         if (ts < startUtc || ts > endUtc) continue;
-                        if (!parseDoubleStrict(cols[idxSknt], kt) || kt < 0.0 ||
-                            kt > 200.0) {
-                            continue;
-                        }
+                        if (!parseDoubleStrict(cols[idxVal], rawV)) continue;
+                        const double val = rawV * scale;
+                        if (val < minVal || val > maxVal) continue;
                         DataPoint dp;
                         dp.stationId = id;
                         if (idxLat >= 0 &&
@@ -756,7 +796,7 @@ class MetarProvider : public IStationProvider {
                             static_cast<int>(cols.size()) > idxElev) {
                             parseDoubleStrict(cols[idxElev], dp.elevationM);
                         }
-                        dp.value = kt * kKnotsToMs;
+                        dp.value = val;
                         dp.timestampSec = ts;
                         out.push_back(std::move(dp));
                     }
@@ -942,6 +982,10 @@ class NoaaGhcnhProvider : public IStationProvider {
         return !out.empty();
     }
 
+    bool supportsHistory(WeatherVar var) const override {
+        return var == WeatherVar::Temperature;
+    }
+
     bool fetchHistory(const std::vector<std::string> &stationIds,
                       WeatherVar var, int64_t startUtc, int64_t endUtc,
                       const std::string &cacheDir, std::vector<DataPoint> &out,
@@ -1100,12 +1144,19 @@ class GeoSphereTawesProvider : public IStationProvider {
         return !out.empty();
     }
 
+    bool supportsHistory(WeatherVar var) const override {
+        return var == WeatherVar::Temperature || var == WeatherVar::SolarGhi ||
+               var == WeatherVar::WindSpeed;
+    }
+
     bool fetchHistory(const std::vector<std::string> &stationIds,
                       WeatherVar var, int64_t startUtc, int64_t endUtc,
                       const std::string &cacheDir, std::vector<DataPoint> &out,
                       std::function<void(float)> progressCb) override {
         out.clear();
-        if (stationIds.empty() || endUtc < startUtc) return false;
+        if (stationIds.empty() || endUtc < startUtc || !supportsHistory(var)) {
+            return false;
+        }
 
         const char *tawesParam = "TL";
         const char *klimaParam = "tl";
@@ -1640,12 +1691,19 @@ class FvgProtezioneCivileProvider : public IStationProvider {
         return !out.empty();
     }
 
+    bool supportsHistory(WeatherVar var) const override {
+        return var == WeatherVar::Temperature || var == WeatherVar::SolarGhi ||
+               var == WeatherVar::WindSpeed;
+    }
+
     bool fetchHistory(const std::vector<std::string> &stationIds,
                       WeatherVar var, int64_t startUtc, int64_t endUtc,
                       const std::string &cacheDir, std::vector<DataPoint> &out,
                       std::function<void(float)> progressCb) override {
         out.clear();
-        if (stationIds.empty() || endUtc < startUtc) return false;
+        if (stationIds.empty() || endUtc < startUtc || !supportsHistory(var)) {
+            return false;
+        }
         const int sensorId = (var == WeatherVar::Temperature) ? 2
                              : (var == WeatherVar::SolarGhi)  ? 18
                                                               : 10;
