@@ -109,7 +109,8 @@ UNIT_TEST_SRCS  := $(wildcard \
                      $(TEST_DIR)/test_solar_pv_analysis.cpp \
                      $(TEST_DIR)/test_pressure_baseline.cpp \
                      $(TEST_DIR)/test_humidity_baseline.cpp \
-                     $(TEST_DIR)/test_wind_vector_baseline.cpp)
+                     $(TEST_DIR)/test_wind_vector_baseline.cpp \
+                     $(TEST_DIR)/test_precip_baseline.cpp)
 AUDIT_SRC       := $(TEST_DIR)/baseline_audit.cpp
 AUDIT_BIN       := $(OUT_DIR)/baseline_audit
 
