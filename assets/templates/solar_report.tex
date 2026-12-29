@@ -35,7 +35,7 @@
 \fancyhf{}
 \renewcommand{\headrulewidth}{0.4pt}
 \renewcommand{\headrule}{\hbox to\headwidth{\color{BorderGray}\leaders\hrule height \headrulewidth\hfill}}
-\fancyhead[L]{\footnotesize\color{Slate}\textbf{Solar PV Bankability \& Resource Assessment} \textbar\ @@LAT_LON_SHORT@@}
+\fancyhead[L]{\footnotesize\color{Slate}\textbf{Solar PV Resource \& Pre-Feasibility Assessment} \textbar\ @@LAT_LON_SHORT@@}
 \fancyhead[R]{\footnotesize\color{Slate}@@PERIOD_BADGE@@}
 \fancyfoot[L]{\footnotesize\color{Slate}Generated @@GENERATED_UTC@@}
 \fancyfoot[R]{\footnotesize\color{Slate}Page \thepage\ of \pageref{LastPage}}
@@ -85,7 +85,7 @@
 
 \begin{tcolorbox}[enhanced,colback=Navy,colframe=Navy,arc=3pt,left=10pt,right=10pt,top=8pt,bottom=8pt]
   \begin{minipage}[c]{0.72\textwidth}
-    {\LARGE\bfseries\color{white} Solar PV Resource \& Bankability Report}\\[3pt]
+    {\LARGE\bfseries\color{white} Solar PV Resource \& Pre-Feasibility Assessment}\\[3pt]
     {\small\color{Ice} Site: @@LAT_DEG@@$^\circ$, @@LON_DEG@@$^\circ$ \textbar\ Elevation: @@ELEV_M@@\,m \textbar\ Period: @@START_DATE@@ to @@END_DATE@@ (@@SPAN_DAYS@@ days)}
   \end{minipage}%
   \begin{minipage}[c]{0.27\textwidth}
@@ -110,7 +110,7 @@
 \end{minipage}\hfill
 \begin{minipage}[t]{0.242\textwidth}
   \begin{tcolorbox}[kpicard,colframe=Amber,leftrule=3pt]
-    {\scriptsize\color{Slate}\textbf{BANKABLE P90 YIELD}}\\[2pt]
+    {\scriptsize\color{Slate}\textbf{CONSERVATIVE P90 YIELD}}\\[2pt]
     {\Large\bfseries\color{Navy} @@KWH_P90@@\,kWh}\\[1pt]
     {\scriptsize\color{Amber} P50--P90 Spread: @@BANKABILITY_SPREAD_PCT@@\%}
   \end{tcolorbox}
@@ -417,5 +417,11 @@
   \bottomrule
 \end{tabularx}
 \rowcolors{2}{}{}}
+
+\vspace{6pt}
+\begin{tcolorbox}[callout]
+  \scriptsize\color{Navy}
+  \textbf{Pre-Feasibility Disclaimer \& Data Attribution:} This report is a desktop pre-feasibility resource and yield estimate and does not constitute an Independent Engineer (IE) or IEC 61724 / ASTM E2848 bankable energy yield study. Reanalysis data: \textit{Contains modified Copernicus Climate Change Service information} (PVGIS-ERA5, European Commission JRC). Climatology: \textit{CHELSA v2.1}. Vector site maps: \textit{Map data \textcopyright\ OpenStreetMap contributors (ODbL)}. Ground-station observations are aggregated from public NMHS, aviation METAR/SYNOP, and quality-controlled mesonet/citizen networks.
+\end{tcolorbox}
 
 \end{document}

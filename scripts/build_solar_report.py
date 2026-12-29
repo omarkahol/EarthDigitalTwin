@@ -996,23 +996,23 @@ def make_fig_uq_bankability(data, out_path):
     ax_hist.tick_params(labelsize=6.8)
     ax_hist_s.tick_params(labelsize=6.8, colors=AMBER)
 
-    # Bottom-right: Bankability Uncertainty Budget (1-yr variance shares)
+    # Bottom-right: 1-Yr Uncertainty Budget (matches C++ sigma_total_1yr_pct; excludes multi-yr degradation)
     s_iav = float(uq.get("sigma_iav_pct", 4.5))
     s_krg = float(uq.get("sigma_kriging_pct", 0.5))
-    s_dat = float(uq.get("sigma_data_pct", 2.5))
+    mcp_applied = bool(data.get("site_meta", {}).get("mcp", {}).get("applied", False))
+    s_dat = 0.0 if mcp_applied else float(uq.get("sigma_data_pct", 2.5))
     s_mod = float(uq.get("sigma_model_pct", 2.5))
-    s_deg = float(uq.get("sigma_deg_pct", 1.5))
-    tot_v = s_iav**2 + s_krg**2 + s_dat**2 + s_mod**2 + s_deg**2
+    tot_v = s_iav**2 + s_krg**2 + s_dat**2 + s_mod**2
     if tot_v <= 0:
         tot_v = 1.0
     iav_lbl = "IAV (Empirical)" if uq.get("iav_is_empirical") else "IAV (Est.)"
     items = [
         (iav_lbl, 100.0 * (s_iav**2) / tot_v, s_iav, NAVY),
-        ("Data/Sensor", 100.0 * (s_dat**2) / tot_v, s_dat, SKY),
         ("PV Model", 100.0 * (s_mod**2) / tot_v, s_mod, AMBER),
-        ("Degradation", 100.0 * (s_deg**2) / tot_v, s_deg, EMERALD),
-        ("Kriging", 100.0 * (s_krg**2) / tot_v, s_krg, SLATE),
+        ("Kriging/MCP", 100.0 * (s_krg**2) / tot_v, s_krg, SLATE),
     ]
+    if s_dat > 0.0:
+        items.insert(1, ("Data/Sensor", 100.0 * (s_dat**2) / tot_v, s_dat, SKY))
     y_pos = np.arange(len(items))
     ax_attr.barh(y_pos, [it[1] for it in items], color=[it[3] for it in items], height=0.58, zorder=3)
     for idx, (lbl, pct, sig, col) in enumerate(items):
@@ -1172,10 +1172,14 @@ def populate_template(template_text, data, fig_paths):
     is_annual = bool(meta.get("is_annual_eligible", True))
     is_multi = bool(meta.get("is_multi_year", False))
     n_full_yrs = int(meta.get("num_full_years", 0))
-    if is_multi and n_full_yrs >= 2:
+    mcp_info = meta.get("mcp", {})
+    mcp_cal = (mcp_info.get("mode") == "mcp_calibrated") and bool(mcp_info.get("exact_overlap", False))
+    if is_multi and n_full_yrs >= 10 and mcp_cal:
         period_badge = f"{n_full_yrs}-YR BANKABLE"
+    elif is_multi and n_full_yrs >= 2:
+        period_badge = f"PRE-FEASIBILITY ({n_full_yrs}-YR)"
     elif is_annual:
-        period_badge = "FULL-YEAR BANKABLE"
+        period_badge = "FULL-YEAR PRE-FEASIBILITY"
     else:
         period_badge = f"SUB-ANNUAL ({meta.get('span_days', 0):.0f}d)"
     yield_prefix = "ANNUAL" if is_annual else "PERIOD"
@@ -1363,12 +1367,13 @@ def populate_template(template_text, data, fig_paths):
     gross_area = float(summ.get("gross_roof_area_m2", net_area * 1.18))
     roof_area_note = f"Estimated array footprint: {net_area:.1f}\\,m$^2$ net ({gross_area:.1f}\\,m$^2$ gross roof area)."
     sys_loss_note = (
-        f"System losses ({fmt_num(cfg.get('system_loss_pct'), 1)}\\%): "
+        f"System losses ({fmt_num(cfg.get('system_loss_pct'), 1)}\\% combined): "
         f"soiling {fmt_num(cfg.get('loss_soiling_pct', 2.0), 1)}\\%, "
         f"mismatch {fmt_num(cfg.get('loss_mismatch_pct', 2.0), 1)}\\%, "
         f"wiring {fmt_num(cfg.get('loss_wiring_pct', 2.0), 1)}\\%, "
         f"LID {fmt_num(cfg.get('loss_lid_pct', 1.5), 1)}\\%, "
-        f"avail. {fmt_num(cfg.get('loss_availability_pct', 1.0), 1)}\\%."
+        f"avail. {fmt_num(cfg.get('loss_availability_pct', 1.0), 1)}\\%, "
+        f"other {fmt_num(cfg.get('loss_other_pct', 5.5), 1)}\\%."
     )
 
     sec_diurnal_title = (

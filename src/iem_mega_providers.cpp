@@ -189,7 +189,7 @@ class IemMegaClusterProvider final : public IStationProvider {
                     tsV && tsV->isString()) {
                     obs.timestampSec = parseIso8601Utc(tsV->asString());
                 }
-                if (obs.timestampSec <= 0) obs.timestampSec = nowUtcSec();
+                if (obs.timestampSec <= 0) continue;
 
                 if (const auto *tmpV = row.field("tmpf");
                     tmpV && !tmpV->isNull()) {

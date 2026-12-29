@@ -130,13 +130,28 @@ double computeCosIncidence(double solar_elev_deg, double solar_az_deg, double ti
     return std::max(0.0, cos_i);
 }
 
-// 36-sector DEM horizon shading (0..360 in 10-deg sectors)
+// 36-sector DEM horizon shading with linear interpolation & +/-0.265 deg penumbra
 double computeHorizonBeamVis(double solar_elev_deg, double solar_az_deg, const std::array<double, 36>& horizon_deg_36) {
     if (solar_elev_deg <= 0.0) return 0.0;
     double az = std::fmod(solar_az_deg, 360.0);
     if (az < 0.0) az += 360.0;
-    const int sector = std::clamp(static_cast<int>(az / 10.0), 0, 35);
-    return (solar_elev_deg >= horizon_deg_36[sector]) ? 1.0 : 0.0;
+    const double pos = az / 10.0;
+    const int s0 = static_cast<int>(std::floor(pos)) % 36;
+    const int s1 = (s0 + 1) % 36;
+    const double frac = pos - std::floor(pos);
+    const double horDeg = horizon_deg_36[s0] * (1.0 - frac) + horizon_deg_36[s1] * frac;
+    constexpr double kSunHalfDeg = 0.265;
+    if (solar_elev_deg >= horDeg + kSunHalfDeg) return 1.0;
+    if (solar_elev_deg <= horDeg - kSunHalfDeg) return 0.0;
+    return (solar_elev_deg - (horDeg - kSunHalfDeg)) / (2.0 * kSunHalfDeg);
+}
+
+// Part-load inverter efficiency multiplier relative to nominal inverter_eff_pct
+double inverterPartLoadScale(double load_ratio) {
+    if (load_ratio <= 0.0) return 0.0;
+    if (load_ratio >= 0.15) return 1.0;
+    // Smooth roll-off below 15% load (tare/switching losses)
+    return std::clamp(0.75 + 0.25 * (load_ratio / 0.15), 0.5, 1.0);
 }
 
 // Percentile on a sorted vector (p in [0, 100])
@@ -193,33 +208,61 @@ PlaneSimStep simulatePlaneStep(
     }
 
     const double cos_i = computeCosIncidence(solar_elev_deg, solar_az_deg, plane.tilt_deg, plane.azimuth_deg);
-    const double sin_e = std::max(0.087, std::sin(solar_elev_deg * kDegToRad));
+    const double sin_e = std::max(0.0871557, std::sin(solar_elev_deg * kDegToRad));
     const double cos_t = std::cos(plane.tilt_deg * kDegToRad);
+    const double sin_t = std::sin(plane.tilt_deg * kDegToRad);
+    const double zenith_rad = std::max(0.0, (90.0 - solar_elev_deg) * kDegToRad);
 
-    // Hay-Davies transposition with eccentricity-corrected extraterrestrial irradiance
+    // Perez (1990) anisotropic diffuse transposition
     const double ecc = 1.0 + 0.033 * std::cos(2.0 * kPi * day_of_year / 365.0);
     const double i0 = 1361.0 * ecc;
-    const double ai = std::clamp(dni_wm2 / i0, 0.0, 1.0);
-    const double beam_unshaded = dni_wm2 * cos_i;
-    const double circumsolar_unshaded = dhi_wm2 * ai * (cos_i / sin_e);
-    const double iso_poa = dhi_wm2 * (1.0 - ai) * 0.5 * (1.0 + cos_t) * svf;
-    const double ground_poa = ghi_wm2 * albedo * 0.5 * (1.0 - cos_t);
+    const double am = 1.0 / (sin_e + 0.50572 * std::pow(std::max(0.1, 96.07995 - (90.0 - solar_elev_deg)), -1.6364));
+    const double delta = (dhi_wm2 * am) / i0;
+    double f1 = 0.0, f2 = 0.0;
+    if (dhi_wm2 > 1.0) {
+        const double z3 = zenith_rad * zenith_rad * zenith_rad;
+        const double eps = ((dhi_wm2 + dni_wm2) / dhi_wm2 + 1.041 * z3) / (1.0 + 1.041 * z3);
+        struct PerezBin { double epsMax, f11, f12, f13, f21, f22, f23; };
+        static constexpr PerezBin kPerez[8] = {
+            {1.065, -0.008, 0.588, -0.062, -0.060, 0.072, -0.022},
+            {1.230, 0.130, 0.683, -0.151, -0.019, 0.066, -0.029},
+            {1.500, 0.330, 0.487, -0.221, 0.055, -0.064, -0.026},
+            {1.950, 0.568, 0.187, -0.295, 0.109, -0.152, -0.014},
+            {2.800, 0.873, -0.392, -0.362, 0.226, -0.462, 0.001},
+            {4.500, 1.132, -1.237, -0.412, 0.288, -0.823, 0.056},
+            {6.200, 1.060, -1.600, -0.359, 0.264, -1.127, 0.131},
+            {1e9,   0.678, -0.327, -0.250, 0.156, -1.377, 0.251},
+        };
+        const PerezBin* bin = &kPerez[7];
+        for (int b = 0; b < 8; ++b) {
+            if (eps < kPerez[b].epsMax) { bin = &kPerez[b]; break; }
+        }
+        const double fade = std::clamp(sin_e / 0.0871557, 0.0, 1.0);
+        f1 = std::max(0.0, bin->f11 + bin->f12 * delta + bin->f13 * zenith_rad) * fade * fade;
+        f2 = (bin->f21 + bin->f22 * delta + bin->f23 * zenith_rad) * fade;
+    }
 
-    out.poa_nominal_wm2 = std::max(0.0, beam_unshaded + circumsolar_unshaded + iso_poa + ground_poa);
+    const double beam_unshaded = dni_wm2 * cos_i;
+    const double circumsolar_unshaded = dhi_wm2 * f1 * (cos_i / sin_e);
+    const double iso_poa = dhi_wm2 * (1.0 - f1) * 0.5 * (1.0 + cos_t) * svf;
+    const double horiz_poa = std::max(0.0, dhi_wm2 * f2 * sin_t * svf);
+    const double ground_poa_unshaded = ghi_wm2 * albedo * 0.5 * (1.0 - cos_t);
+
+    out.poa_nominal_wm2 = std::max(0.0, beam_unshaded + circumsolar_unshaded + iso_poa + horiz_poa + ground_poa_unshaded);
 
     const double beam_vis = computeHorizonBeamVis(solar_elev_deg, solar_az_deg, horizon_deg_36);
     const double direct_and_circum_shaded = (beam_unshaded + circumsolar_unshaded) * beam_vis;
-    out.poa_shaded_wm2 = std::max(0.0, direct_and_circum_shaded + iso_poa + ground_poa);
+    const double ghi_eff = dni_wm2 * std::sin(solar_elev_deg * kDegToRad) * beam_vis + dhi_wm2 * svf;
+    const double ground_poa_shaded = std::max(0.0, ghi_eff * albedo * 0.5 * (1.0 - cos_t));
+    out.poa_shaded_wm2 = std::max(0.0, direct_and_circum_shaded + iso_poa + horiz_poa + ground_poa_shaded);
 
-    // ASHRAE IAM on direct beam + circumsolar
-    double iam = 1.0;
+    // ASHRAE IAM on direct beam + circumsolar; Martin-Ruiz effective diffuse/ground IAM (0.955)
+    double iam = 0.0;
     if (cos_i > 0.0) {
-        iam = 1.0 - iam_b0 * (1.0 / std::max(cos_i, 0.05) - 1.0);
-        iam = std::clamp(iam, 0.0, 1.0);
-    } else {
-        iam = 0.0;
+        iam = std::clamp(1.0 - iam_b0 * (1.0 / std::max(cos_i, 0.05) - 1.0), 0.0, 1.0);
     }
-    out.poa_iam_wm2 = std::max(0.0, direct_and_circum_shaded * iam + iso_poa + ground_poa);
+    constexpr double kDiffuseIam = 0.955;
+    out.poa_iam_wm2 = std::max(0.0, direct_and_circum_shaded * iam + (iso_poa + horiz_poa + ground_poa_shaded) * kDiffuseIam);
 
     // Faiman-modulated NOCT thermal derating (matches NOCT exactly at wind_ms = 1.0)
     const double u_noct = 800.0 / std::max(5.0, effective_noct_c - 20.0);
@@ -227,8 +270,12 @@ PlaneSimStep simulatePlaneStep(
     out.cell_temp_c = temp_c + (out.poa_iam_wm2 / u_eff);
     const double gamma = temp_coeff_pct_per_c / 100.0;
     const double thermal_factor = std::max(0.1, 1.0 + gamma * (out.cell_temp_c - 25.0));
+    // Low-light module efficiency roll-off below 200 W/m2
+    const double low_light_factor = (out.poa_iam_wm2 < 200.0)
+                                      ? (0.94 + 0.06 * (out.poa_iam_wm2 / 200.0))
+                                      : 1.0;
 
-    out.dc_kw = plane.rated_kwp * (out.poa_iam_wm2 / 1000.0) * thermal_factor;
+    out.dc_kw = plane.rated_kwp * (out.poa_iam_wm2 / 1000.0) * thermal_factor * low_light_factor;
     return out;
 }
 
@@ -783,7 +830,7 @@ PvAnalysisResult runPvAnalysis(const SiteData& site, const PvSystemConfig& cfg) 
                     st.solar_elev_deg, st.solar_az_deg, st.albedo, st.temp_c,
                     site.meta.svf, site.meta.horizon_deg_36, hp, noct_pre,
                     res.config.temp_coeff_pct_per_c, res.config.iam_b0,
-                    dayOfYearFromSec(st.timestamp_sec));
+                    dayOfYearFromSec(st.timestamp_sec), st.wind_10m_ms);
                 kwh += ps.dc_kw * site.step_hours;
             }
             if (kwh > best_kwh) {
@@ -805,7 +852,26 @@ PvAnalysisResult runPvAnalysis(const SiteData& site, const PvSystemConfig& cfg) 
 
     const double dt = site.step_hours;
     const double noct = res.config.effectiveNoctC();
-    const double sys_factor = std::max(0.0, 1.0 - res.config.system_loss_pct / 100.0);
+    const double itemized_factor =
+        std::clamp(1.0 - res.config.loss_soiling_pct / 100.0, 0.0, 1.0) *
+        std::clamp(1.0 - res.config.loss_mismatch_pct / 100.0, 0.0, 1.0) *
+        std::clamp(1.0 - res.config.loss_wiring_pct / 100.0, 0.0, 1.0) *
+        std::clamp(1.0 - res.config.loss_lid_pct / 100.0, 0.0, 1.0) *
+        std::clamp(1.0 - res.config.loss_availability_pct / 100.0, 0.0, 1.0) *
+        std::clamp(1.0 - res.config.loss_other_pct / 100.0, 0.0, 1.0);
+    const bool itemized_customized =
+        (std::abs(res.config.loss_soiling_pct - 2.0) > 1e-6) ||
+        (std::abs(res.config.loss_mismatch_pct - 2.0) > 1e-6) ||
+        (std::abs(res.config.loss_wiring_pct - 2.0) > 1e-6) ||
+        (std::abs(res.config.loss_lid_pct - 1.5) > 1e-6) ||
+        (std::abs(res.config.loss_availability_pct - 1.0) > 1e-6) ||
+        (std::abs(res.config.loss_other_pct - 5.5) > 1e-6);
+    double sys_factor = itemized_factor;
+    if (!itemized_customized && std::abs(res.config.system_loss_pct - 14.0) > 1e-6) {
+        sys_factor = std::max(0.0, 1.0 - res.config.system_loss_pct / 100.0);
+    } else {
+        res.config.system_loss_pct = 100.0 * (1.0 - sys_factor);
+    }
     const double inv_factor = std::max(0.0, res.config.inverter_eff_pct / 100.0);
     const double ac_max = res.config.inverter_ac_max_kw;
     const double total_kwp = std::max(1e-6, res.config.totalRatedKwp());
@@ -929,7 +995,9 @@ PvAnalysisResult runPvAnalysis(const SiteData& site, const PvSystemConfig& cfg) 
         const double sin_e_pos = std::max(0.0, std::sin(st.solar_elev_deg * kDegToRad));
         ma.direct_h_kwh_m2 += st.dni_wm2 * sin_e_pos * dt / 1000.0;
         ma.diffuse_kwh_m2 += st.dhi_wm2 * dt / 1000.0;
-        if (st.clearness_kt > 0.05 && st.ghi_wm2 > 0.0) {
+        if (st.ghi_clearsky_wm2 > 0.0) {
+            ma.clearsky_kwh_m2 += st.ghi_clearsky_wm2 * dt / 1000.0;
+        } else if (st.clearness_kt > 0.05 && st.ghi_wm2 > 0.0) {
             ma.clearsky_kwh_m2 += (st.ghi_wm2 / st.clearness_kt) * dt / 1000.0;
         }
         if (st.solar_elev_deg > 0.0) {
@@ -954,7 +1022,7 @@ PvAnalysisResult runPvAnalysis(const SiteData& site, const PvSystemConfig& cfg) 
                 st.ghi_wm2, st.dni_wm2, st.dhi_wm2, st.solar_elev_deg, st.solar_az_deg,
                 st.albedo, st.temp_c, site.meta.svf, site.meta.horizon_deg_36,
                 pl, noct, res.config.temp_coeff_pct_per_c, res.config.iam_b0,
-                dayOfYearFromSec(st.timestamp_sec));
+                dayOfYearFromSec(st.timestamp_sec), st.wind_10m_ms);
 
             const double nom_kwh = pl.rated_kwp * (ps.poa_nominal_wm2 / 1000.0) * dt;
             const double shad_kwh = pl.rated_kwp * (ps.poa_shaded_wm2 / 1000.0) * dt;
@@ -986,7 +1054,10 @@ PvAnalysisResult runPvAnalysis(const SiteData& site, const PvSystemConfig& cfg) 
         const double dc_after_sys = step_dc_kw * sys_factor;
         res.system_kwh += (step_dc_kw - dc_after_sys) * dt;
 
-        const double ac_before_clip = dc_after_sys * inv_factor;
+        const double inv_ref_kw = (ac_max > 0.0) ? ac_max : total_kwp;
+        const double step_inv_eff =
+            inv_factor * inverterPartLoadScale(dc_after_sys / std::max(1e-6, inv_ref_kw));
+        const double ac_before_clip = dc_after_sys * step_inv_eff;
         res.inverter_eff_kwh += (dc_after_sys - ac_before_clip) * dt;
 
         double ac_net = ac_before_clip;
@@ -997,7 +1068,7 @@ PvAnalysisResult runPvAnalysis(const SiteData& site, const PvSystemConfig& cfg) 
         }
         const double clip_ratio = (ac_before_clip > 1e-9) ? (ac_net / ac_before_clip) : 1.0;
         for (size_t p = 0; p < res.config.planes.size(); ++p) {
-            plane_det_kwh[p] += step_plane_dc_kw[p] * sys_factor * inv_factor * clip_ratio * dt;
+            plane_det_kwh[p] += step_plane_dc_kw[p] * sys_factor * step_inv_eff * clip_ratio * dt;
         }
         res.net_ac_kwh += ac_net * dt;
         res.peak_dc_kw = std::max(res.peak_dc_kw, step_dc_kw);
@@ -1158,7 +1229,7 @@ PvAnalysisResult runPvAnalysis(const SiteData& site, const PvSystemConfig& cfg) 
         res.monthly_resource.push_back(mr);
     }
 
-    // Correlated Matern-3/2 AR Monte Carlo UQ
+    // Correlated AR(1) (Matern-1/2) Monte Carlo UQ
     const int mc = std::max(1, res.config.mc_samples);
     res.has_uq = (mc > 1);
     res.kwh_samples.resize(mc, 0.0);
@@ -1199,12 +1270,19 @@ PvAnalysisResult runPvAnalysis(const SiteData& site, const PvSystemConfig& cfg) 
 
             const double t_pert = st.temp_c + z_t * st.temp_std_c;
             double s_scale = 1.0;
-            if (st.ghi_wm2 > 1.0 && st.solar_poa_std_wm2 > 0.0) {
+            if (st.ghi_wm2 > 1.0 && st.kt_std > 0.0) {
+                const double rel_std =
+                    (st.clearness_kt > 0.05) ? (st.kt_std / st.clearness_kt)
+                                             : (st.solar_poa_std_wm2 / std::max(10.0, st.ghi_wm2));
+                s_scale = std::max(0.0, 1.0 + z_s * std::clamp(rel_std, 0.0, 0.6));
+            } else if (st.ghi_wm2 > 1.0 && st.solar_poa_std_wm2 > 0.0) {
                 s_scale = std::max(0.0, 1.0 + z_s * (st.solar_poa_std_wm2 / std::max(10.0, st.ghi_wm2)));
             }
 
             const double step_s_only = det_ac_kw[i] * s_scale * dt;
-            const double dT = t_pert - st.temp_c;
+            // Include irradiance-induced cell heating delta alongside ambient temp uncertainty
+            const double dT_irr = (s_scale - 1.0) * (st.ghi_wm2 * 0.028);
+            const double dT = (t_pert - st.temp_c) + dT_irr;
             const double t_factor = std::max(0.1, 1.0 + (res.config.temp_coeff_pct_per_c / 100.0) * dT);
             const double step_t_only = det_ac_kw[i] * t_factor * dt;
             double step_both = det_ac_unclipped_kw[i] * s_scale * t_factor;
@@ -1299,9 +1377,12 @@ PvAnalysisResult runPvAnalysis(const SiteData& site, const PvSystemConfig& cfg) 
     res.sigma_data_pct = res.config.sigma_data_pct;
     res.sigma_model_pct = res.config.sigma_model_pct;
     res.sigma_deg_pct = res.config.sigma_deg_pct;
+    // When MCP is active, sigma_kriging_pct already incorporates MCP RMSE; avoid double-counting sigma_data_pct.
+    const double eff_data_pct =
+        res.site_meta.mcp.applied ? 0.0 : res.sigma_data_pct;
     const double sigma_sys_1yr = std::sqrt(
         res.sigma_kriging_pct * res.sigma_kriging_pct +
-        res.sigma_data_pct * res.sigma_data_pct +
+        eff_data_pct * eff_data_pct +
         res.sigma_model_pct * res.sigma_model_pct);
     const double sigma_sys_life = std::sqrt(
         sigma_sys_1yr * sigma_sys_1yr +
@@ -1753,7 +1834,7 @@ PvAnalysisResult runPvAnalysis(const SiteData& site, const PvSystemConfig& cfg) 
                     st.solar_elev_deg, st.solar_az_deg, st.albedo, st.temp_c,
                     site.meta.svf, site.meta.horizon_deg_36, hp, noct,
                     res.config.temp_coeff_pct_per_c, res.config.iam_b0,
-                    dayOfYearFromSec(st.timestamp_sec));
+                    dayOfYearFromSec(st.timestamp_sec), st.wind_10m_ms);
                 kwh += ps.dc_kw * sys_factor * inv_factor * dt;
             }
             kwh /= ann_div;
@@ -2107,6 +2188,10 @@ bool writeSolarAnalysisJson(const std::string& path, const PvAnalysisResult& res
     os << "      \"applied\": " << (res.site_meta.mcp.applied ? "true" : "false") << ",\n";
     os << "      \"mode\": \"" << jsonEscape(res.site_meta.mcp.mode) << "\",\n";
     os << "      \"warning\": \"" << jsonEscape(res.site_meta.mcp.warning) << "\",\n";
+    os << "      \"archive_source\": \"" << jsonEscape(res.site_meta.mcp.archive_source) << "\",\n";
+    os << "      \"archive_start_year\": " << res.site_meta.mcp.archive_start_year << ",\n";
+    os << "      \"archive_end_year\": " << res.site_meta.mcp.archive_end_year << ",\n";
+    os << "      \"missing_ghi_hours\": " << res.site_meta.mcp.missing_ghi_hours << ",\n";
     os << "      \"rate_limited\": " << (res.site_meta.mcp.rate_limited ? "true" : "false") << ",\n";
     os << "      \"ground_years\": " << res.site_meta.mcp.ground_years << ",\n";
     os << "      \"era5_years\": " << res.site_meta.mcp.era5_years << ",\n";

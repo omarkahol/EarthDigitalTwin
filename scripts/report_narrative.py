@@ -151,7 +151,7 @@ def build_executive_summary(data: dict[str, Any]) -> str:
         econ_str = (
             f" Economically, the system achieves an {inc_tag}discounted LCOE of \\texteuro{{}}{lcoe_p50:.4f}/kWh (P50) and "
             f"\\texteuro{{}}{lcoe_p90:.4f}/kWh (lifetime P90), generating \\texteuro{{}}{sav_p50:,.0f}/yr "
-            f"(\\texteuro{{}}{sav_p90:,.0f}/yr under lifetime P90{tc_note}) in Year-1 net cash flow with a simple payback of "
+            f"(\\texteuro{{}}{sav_p90:,.0f}/yr under Year-1 P90, excl. tax credit) in Year-1 net cash flow with a simple payback of "
             f"{pb_p50:.1f}\\,years (NPV \\texteuro{{}}{npv_p50:,.0f}, IRR {irr_p50:.1f}\\%)."
         )
 
@@ -505,9 +505,20 @@ def build_bankability_commentary(data: dict[str, Any]) -> str:
             f"payback and \\texteuro{{}}{net_p90:,.0f} in net 25-year savings."
         )
 
+    mcp_mode = str(data.get("site_meta", {}).get("mcp", {}).get("mode", ""))
+    if solar_pct >= 50.0 and mcp_mode != "era5_only":
+        cov_str = (
+            f"Dense ground-station coverage ({solar_pct:.1f}\\% solar, {temp_pct:.0f}\\% temperature "
+            f"sensor-backed)"
+        )
+    else:
+        cov_str = (
+            f"Reanalysis-backed resource modeling ({solar_pct:.1f}\\% solar, {temp_pct:.0f}\\% temperature "
+            f"local ground-station backed)"
+        )
+
     return (
-        f"Dense ground-station coverage ({solar_pct:.1f}\\% solar, {temp_pct:.0f}\\% temperature "
-        f"sensor-backed) constrains the P50--P90 bankability spread to {spread:.2f}\\%, with solar "
+        f"{cov_str} constrains the P50--P90 spread to {spread:.2f}\\%, with solar "
         f"irradiance variance dominating thermal uncertainty. Over 25\\,years, the array delivers "
         f"{life_mwh:,.1f}\\,MWh (P50) and offsets {life_co2:,.1f}\\,tonnes of CO$_2$.{fin_note}"
     )

@@ -2193,10 +2193,15 @@ class BrightSkyDwdProvider : public IStationProvider {
                         v >= -60.0 && v <= 55.0) {
                         obs.tempC = v;
                     }
-                    // BrightSky solar_60 is in kWh/m2 over 1h -> * 1000 = W/m2
-                    if (extractJsonNumber(wObj, "solar_60", v) && v >= 0.0 &&
-                        v <= 1.6) {
-                        obs.solarWm2 = v * 1000.0;
+                    // BrightSky solar_60 is hour-ending kWh/m2 over 3600s -> normalize with -1800s midpoint shift
+                    if (extractJsonNumber(wObj, "solar_60", v)) {
+                        double wm2 = 0.0;
+                        int64_t midTs = obs.timestampSec;
+                        if (normalizeSolarWm2(v, SolarUnit::KwhM2, 3600,
+                                              obs.timestampSec, wm2, midTs)) {
+                            obs.solarWm2 = wm2;
+                            obs.solarTimestampSec = midTs;
+                        }
                     }
                     // BrightSky wind_speed_10 is in km/h -> / 3.6 = m/s
                     if (extractJsonNumber(wObj, "wind_speed_10", v) &&

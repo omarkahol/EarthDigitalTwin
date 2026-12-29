@@ -168,27 +168,36 @@ class GenericJsonOrOgcAdapter final : public ConfiguredAdapterBase {
             obs.lonDeg = lon;
             extractDouble(item, spec_.elevField, obs.elevationM);
             obs.qualityTier = spec_.qualityTier;
-            obs.timestampSec = nowUtc;
+            obs.timestampSec = 0;
             if (!spec_.timeField.empty()) {
                 if (const auto *tNode = item.atPath(spec_.timeField)) {
                     if (tNode->isString()) {
-                        const int64_t parsed =
-                            parseIso8601Utc(tNode->asString());
-                        if (parsed > 0) obs.timestampSec = parsed;
+                        obs.timestampSec = parseIso8601Utc(tNode->asString());
                     } else if (tNode->isNumber()) {
-                        obs.timestampSec = tNode->asInt64(nowUtc);
+                        obs.timestampSec = tNode->asInt64(0);
                     }
                 }
+            } else {
+                obs.timestampSec = nowUtc;
             }
+            if (obs.timestampSec <= 0) continue;
 
             double v = 0.0;
             if (extractDouble(item, spec_.tempField, v)) {
-                obs.tempC = (spec_.tempUnit == "f") ? ((v - 32.0) * 5.0 / 9.0) : v;
-                obs.tempTimestampSec = obs.timestampSec;
+                const double c =
+                    (spec_.tempUnit == "f") ? ((v - 32.0) * 5.0 / 9.0) : v;
+                if (c >= -90.0 && c <= 65.0) {
+                    obs.tempC = c;
+                    obs.tempTimestampSec = obs.timestampSec;
+                }
             }
             if (extractDouble(item, spec_.windField, v)) {
-                obs.windSpeedMs = (spec_.windUnit == "kt") ? (v * 0.514444) : v;
-                obs.windTimestampSec = obs.timestampSec;
+                const double ms =
+                    (spec_.windUnit == "kt") ? (v * 0.514444) : v;
+                if (ms >= 0.0 && ms <= 120.0) {
+                    obs.windSpeedMs = ms;
+                    obs.windTimestampSec = obs.timestampSec;
+                }
             }
             if (extractDouble(item, spec_.solarField, v)) {
                 double wm2 = 0.0;
@@ -356,11 +365,13 @@ class GenericCsvOrErddapAdapter final : public ConfiguredAdapterBase {
             obs.lonDeg = lon;
             getD(iElev, obs.elevationM);
             obs.qualityTier = spec_.qualityTier;
-            obs.timestampSec = nowUtc;
+            obs.timestampSec = 0;
             if (iTime >= 0 && static_cast<size_t>(iTime) < cols.size()) {
-                const int64_t ts = parseIso8601Utc(cols[static_cast<size_t>(iTime)]);
-                if (ts > 0) obs.timestampSec = ts;
+                obs.timestampSec = parseIso8601Utc(cols[static_cast<size_t>(iTime)]);
+            } else if (iTime < 0) {
+                obs.timestampSec = nowUtc;
             }
+            if (obs.timestampSec <= 0) continue;
 
             double v = 0.0;
             if (getD(iTemp, v)) {

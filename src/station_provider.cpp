@@ -370,10 +370,11 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                 const SolarAngles sun =
                     computeSolarAngles(obs.latDeg, obs.lonDeg, obsSolarTs);
                 const double sunElevDeg = sun.elevRad * (180.0 / kPi);
-                const double toaHoriz =
-                    std::max(0.0, 1367.0 * std::sin(sun.elevRad));
+                const double sinElev = std::max(0.0, std::sin(sun.elevRad));
+                const double bsrnMax =
+                    1.5 * 1367.0 * std::pow(sinElev, 1.2) + 100.0;
                 if ((sunElevDeg < -3.0 && *obs.solarWm2 > 25.0) ||
-                    (*obs.solarWm2 > 1.45 * toaHoriz + 60.0)) {
+                    (*obs.solarWm2 > bsrnMax)) {
                     solarValid = false;
                 }
             }
@@ -440,8 +441,36 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                 evaluateClearSky(obs.latDeg, obs.lonDeg, obs.elevationM,
                                  obsSolarTs)
                     .ghi;
+            bool solarOk = true;
             if ((clearGhi <= 1.0 && *obs.solarWm2 > 25.0) ||
                 (*obs.solarWm2 > std::max(1400.0, 1.45 * clearGhi + 50.0))) {
+                solarOk = false;
+            }
+            // Spatial neighbor QC against official NMHS / reference pyranometers
+            if (solarOk && !officialTempTree.empty()) {
+                const auto nbs = officialTempTree.knnQueryLatLon(
+                    obs.latDeg, obs.lonDeg, 8);
+                std::vector<double> refGhi;
+                for (const auto &nb : nbs) {
+                    if (nb.distanceKm > 100.0) continue;
+                    const auto &off = merged_[officialTempIdx[nb.index]].obs;
+                    if (off.solarWm2.has_value() &&
+                        off.qualityTier >= QualityTier::OfficialNMHS) {
+                        refGhi.push_back(*off.solarWm2);
+                    }
+                }
+                if (!refGhi.empty()) {
+                    std::sort(refGhi.begin(), refGhi.end());
+                    const double refMed = refGhi[refGhi.size() / 2];
+                    if (refMed > 150.0) {
+                        const double ratio = *obs.solarWm2 / refMed;
+                        if (ratio < 0.45 || ratio > 1.65) {
+                            solarOk = false;
+                        }
+                    }
+                }
+            }
+            if (!solarOk) {
                 obs.solarWm2.reset();
                 if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value()) {
                     continue;
@@ -461,7 +490,9 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                         const auto it = spatialGrid.find(nk);
                         if (it == spatialGrid.end()) continue;
                         for (size_t idx : it->second) {
-                            if (chordDistKm(pos, keptPos[idx]) < radiusKm) {
+                            if (chordDistKm(pos, keptPos[idx]) < radiusKm &&
+                                std::abs(merged_[idx].obs.elevationM -
+                                         obs.elevationM) < 150.0) {
                                 dupIdx = idx;
                                 break;
                             }

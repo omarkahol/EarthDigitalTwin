@@ -20,23 +20,41 @@ namespace {
 constexpr double kPi = std::numbers::pi_v<double>;
 constexpr double kRadToDeg = 180.0 / kPi;
 
-int64_t parseIsoUtcSec(const std::string& iso) {
+int64_t parsePvgisOrIsoUtcSec(const std::string& ts, std::string* outIso = nullptr) {
     int y = 0, m = 0, d = 0, H = 0, M = 0;
-    if (std::sscanf(iso.c_str(), "%d-%d-%dT%d:%d", &y, &m, &d, &H, &M) < 5) {
-        return 0;
-    }
-    std::tm tm{};
-    tm.tm_year = y - 1900;
-    tm.tm_mon = m - 1;
-    tm.tm_mday = d;
-    tm.tm_hour = H;
-    tm.tm_min = M;
-    tm.tm_sec = 0;
+    if (std::sscanf(ts.c_str(), "%4d%2d%2d:%2d%2d", &y, &m, &d, &H, &M) == 5 ||
+        std::sscanf(ts.c_str(), "%d-%d-%dT%d:%d", &y, &m, &d, &H, &M) >= 5) {
+        if (outIso) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:00Z", y, m, d, H, M);
+            *outIso = buf;
+        }
+        std::tm tm{};
+        tm.tm_year = y - 1900;
+        tm.tm_mon = m - 1;
+        tm.tm_mday = d;
+        tm.tm_hour = H;
+        tm.tm_min = M;
+        tm.tm_sec = 0;
 #if defined(_WIN32)
-    return static_cast<int64_t>(_mkgmtime(&tm));
+        return static_cast<int64_t>(_mkgmtime(&tm));
 #else
-    return static_cast<int64_t>(timegm(&tm));
+        return static_cast<int64_t>(timegm(&tm));
 #endif
+    }
+    return 0;
+}
+
+int yearFromSec(int64_t ts) {
+    if (ts <= 0) return 0;
+    std::time_t t = static_cast<std::time_t>(ts);
+    std::tm tm{};
+#if defined(_WIN32)
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    return tm.tm_year + 1900;
 }
 
 int monthFromSec(int64_t ts) {
@@ -96,108 +114,118 @@ bool fetchEra5HourlyArchive(double lat_deg,
                             std::vector<Era5HourlyStep>& out,
                             std::string* err) {
     out.clear();
-    const int n_yrs = std::clamp(num_years, 1, 30);
+    const int n_yrs = std::clamp(num_years, 1, 19);
     const std::string base_dir = cache_dir.empty() ? ".cache/data" : cache_dir;
-    std::filesystem::create_directories(base_dir + "/era5_hist");
+    std::filesystem::create_directories(base_dir + "/pvgis_era5");
+
+    // PVGIS-ERA5 v5.3 covers 2005..2023
+    const int end_y = std::clamp(end_year_hint, 2005, 2023);
+    const int start_y = std::max(2005, end_y - n_yrs + 1);
+
+    char url[512];
+    std::snprintf(
+        url, sizeof(url),
+        "https://re.jrc.ec.europa.eu/api/v5_3/seriescalc?"
+        "lat=%.4f&lon=%.4f&startyear=%04d&endyear=%04d"
+        "&raddatabase=PVGIS-ERA5&components=1&outputformat=json",
+        lat_deg, lon_deg, start_y, end_y);
+
+    char cpath[512];
+    std::snprintf(
+        cpath, sizeof(cpath),
+        "%s/pvgis_era5/pvgis_era5_%.3f_%.3f_%04d_%04d.json",
+        base_dir.c_str(), lat_deg, lon_deg, start_y, end_y);
 
     std::string body;
-    bool ok = false;
-    for (int back = 0; back <= 3; ++back) {
-        const int end_y = end_year_hint - back;
-        const int start_y = end_y - n_yrs + 1;
-        char url[512];
-        std::snprintf(
-            url, sizeof(url),
-            "https://archive-api.open-meteo.com/v1/archive?"
-            "latitude=%.4f&longitude=%.4f&start_date=%04d-01-01&end_date=%04d-12-31"
-            "&hourly=temperature_2m,shortwave_radiation,direct_normal_irradiance,diffuse_radiation"
-            "&timezone=UTC",
-            lat_deg, lon_deg, start_y, end_y);
-
-        char cpath[512];
-        std::snprintf(
-            cpath, sizeof(cpath),
-            "%s/era5_hist/era5_%.3f_%.3f_%04d_%04d.json",
-            base_dir.c_str(), lat_deg, lon_deg, start_y, end_y);
-
-        if (http_utils::httpGetCached(url, cpath, 30 * 86400, body, 45L) && !body.empty()) {
-            // Check for API error JSON
-            if (body.find("\"hourly\"") != std::string::npos) {
-                ok = true;
-                break;
-            }
-        }
-    }
-
-    if (!ok) {
-        if (err) *err = "Failed to fetch ERA5 hourly archive from Open-Meteo.";
+    if (!http_utils::httpGetCached(url, cpath, 30 * 86400, body, 60L) ||
+        body.find("\"hourly\"") == std::string::npos) {
+        if (err) *err = "Failed to fetch PVGIS-ERA5 hourly archive (Copernicus C3S).";
         return false;
     }
 
     mini_json::JsonValue root;
     if (!mini_json::parseJson(body, root)) {
-        if (err) *err = "Failed to parse ERA5 JSON response.";
+        if (err) *err = "Failed to parse PVGIS-ERA5 JSON response.";
         return false;
     }
 
-    const auto* hourly = root.field("hourly");
-    if (!hourly) {
-        if (err) *err = "ERA5 JSON missing 'hourly' object.";
+    const auto* hourly = root.atPath("outputs.hourly");
+    const auto* rows = hourly ? hourly->asArray() : nullptr;
+    if (!rows || rows->empty()) {
+        if (err) *err = "PVGIS-ERA5 JSON missing outputs.hourly array.";
         return false;
     }
 
-    const auto* times_arr = hourly->field("time") ? hourly->field("time")->asArray() : nullptr;
-    const auto* t2m_arr = hourly->field("temperature_2m") ? hourly->field("temperature_2m")->asArray() : nullptr;
-    const auto* ghi_arr = hourly->field("shortwave_radiation") ? hourly->field("shortwave_radiation")->asArray() : nullptr;
-    const auto* dni_arr = hourly->field("direct_normal_irradiance") ? hourly->field("direct_normal_irradiance")->asArray() : nullptr;
-    const auto* dhi_arr = hourly->field("diffuse_radiation") ? hourly->field("diffuse_radiation")->asArray() : nullptr;
-
-    if (!times_arr || !ghi_arr || times_arr->empty()) {
-        if (err) *err = "ERA5 JSON missing hourly time/radiation arrays.";
-        return false;
-    }
-
-    const size_t N = times_arr->size();
+    const size_t N = rows->size();
     out.reserve(N);
     std::vector<bool> temp_valid(N, false);
     for (size_t i = 0; i < N; ++i) {
+        const auto& row = (*rows)[i];
+        const auto* tVal = row.field("time");
+        if (!tVal || !tVal->isString()) continue;
+
         Era5HourlyStep st;
-        const std::string& ts = (*times_arr)[i].asString();
-        st.timestamp_utc = (ts.size() == 16) ? (ts + ":00Z") : ts;
-        st.timestamp_sec = parseIsoUtcSec(ts);
-        st.ghi_wm2 = (i < ghi_arr->size() && !(*ghi_arr)[i].isNull()) ? (*ghi_arr)[i].asDouble(0.0) : 0.0;
-        st.dni_wm2 = (dni_arr && i < dni_arr->size() && !(*dni_arr)[i].isNull()) ? (*dni_arr)[i].asDouble(0.0) : 0.0;
-        st.dhi_wm2 = (dhi_arr && i < dhi_arr->size() && !(*dhi_arr)[i].isNull()) ? (*dhi_arr)[i].asDouble(0.0) : 0.0;
-        if (t2m_arr && i < t2m_arr->size() && !(*t2m_arr)[i].isNull()) {
-            st.temp_c = (*t2m_arr)[i].asDouble(15.0);
-            temp_valid[i] = std::isfinite(st.temp_c);
+        st.timestamp_sec = parsePvgisOrIsoUtcSec(tVal->asString(), &st.timestamp_utc);
+        if (st.timestamp_sec <= 0) continue;
+
+        const auto* gbVal = row.field("Gb(i)");
+        const auto* gdVal = row.field("Gd(i)");
+        const bool hasGb = gbVal && gbVal->isNumber();
+        const bool hasGd = gdVal && gdVal->isNumber();
+        if (hasGb || hasGd) {
+            const double gb = hasGb ? std::max(0.0, gbVal->asDouble(0.0)) : 0.0;
+            const double gd = hasGd ? std::max(0.0, gdVal->asDouble(0.0)) : 0.0;
+            st.ghi_wm2 = gb + gd;
+            st.dhi_wm2 = gd;
+            // PVGIS timestamps are UTC; compute solar elevation to convert Gb(i) horiz -> DNI
+            const SolarAngles sa = computeSolarAngles(lat_deg, lon_deg, st.timestamp_sec);
+            const double sinE = std::sin(sa.elevRad);
+            st.dni_wm2 = (sinE > 0.05) ? std::max(0.0, gb / sinE) : 0.0;
+            st.ghi_valid = true;
+        } else {
+            st.ghi_valid = false;
+        }
+
+        const auto* t2mVal = row.field("T2m");
+        if (t2mVal && t2mVal->isNumber()) {
+            st.temp_c = t2mVal->asDouble(15.0);
+            temp_valid[out.size()] = std::isfinite(st.temp_c);
+        }
+        const auto* wsVal = row.field("WS10m");
+        if (wsVal && wsVal->isNumber()) {
+            st.wind_10m_ms = std::max(0.0, wsVal->asDouble(1.0));
         }
         out.push_back(std::move(st));
     }
-    // Interpolate missing temperature_2m hours from nearest valid neighbors
+
+    // Bounded neighbor interpolation for missing temperature hours (max 6-hour gap)
+    const size_t M = out.size();
     int last_valid = -1;
-    for (size_t i = 0; i < N; ++i) {
+    for (size_t i = 0; i < M; ++i) {
         if (temp_valid[i]) {
             if (last_valid < 0) {
-                for (size_t k = 0; k < i; ++k) out[k].temp_c = out[i].temp_c;
-            } else if (static_cast<size_t>(last_valid) + 1 < i) {
-                const double t0 = out[last_valid].temp_c;
-                const double t1 = out[i].temp_c;
-                const double span = static_cast<double>(i - static_cast<size_t>(last_valid));
-                for (size_t k = static_cast<size_t>(last_valid) + 1; k < i; ++k) {
-                    const double f = static_cast<double>(k - static_cast<size_t>(last_valid)) / span;
-                    out[k].temp_c = t0 + f * (t1 - t0);
+                const size_t span = std::min<size_t>(i, 6);
+                for (size_t k = i - span; k < i; ++k) out[k].temp_c = out[i].temp_c;
+            } else {
+                const size_t gap = i - static_cast<size_t>(last_valid);
+                if (gap > 1 && gap <= 6) {
+                    const double t0 = out[last_valid].temp_c;
+                    const double t1 = out[i].temp_c;
+                    for (size_t k = static_cast<size_t>(last_valid) + 1; k < i; ++k) {
+                        const double f = static_cast<double>(k - static_cast<size_t>(last_valid)) /
+                                         static_cast<double>(gap);
+                        out[k].temp_c = t0 + f * (t1 - t0);
+                    }
                 }
             }
             last_valid = static_cast<int>(i);
         }
     }
     if (last_valid >= 0) {
-        for (size_t k = static_cast<size_t>(last_valid) + 1; k < N; ++k) {
-            out[k].temp_c = out[last_valid].temp_c;
+        const size_t tail = std::min<size_t>(M - 1 - static_cast<size_t>(last_valid), 6);
+        for (size_t k = 1; k <= tail; ++k) {
+            out[static_cast<size_t>(last_valid) + k].temp_c = out[last_valid].temp_c;
         }
-    } else {
-        for (auto& st : out) st.temp_c = 15.0;
     }
     return !out.empty();
 }
@@ -335,73 +363,31 @@ bool applyEra5Mcp(const SiteData& ground_site,
                 }
             }
         } else {
-            // 2. Monthly climatological MCP fallback (non-overlapping dates)
+            // 2. Non-overlapping / insufficient overlap (< 60 days):
+            // Do NOT scale long-term ERA5 by a short non-overlapping window.
             out_diag.exact_overlap = false;
-            out_diag.overlap_days = static_cast<int>(ground_site.steps.size() / 24);
-            out_diag.mode = "mcp_calibrated";
-
-            std::array<double, 12> gm_ghi{}, gm_t{}, em_ghi{}, em_t{};
-            std::array<int, 12> gm_cnt{}, em_cnt{};
-            for (const auto& gs : ground_site.steps) {
-                const int m = monthFromSec(gs.timestamp_sec);
-                gm_ghi[m] += gs.ghi_wm2;
-                gm_t[m] += gs.temp_c;
-                gm_cnt[m] += 1;
-            }
-            for (const auto& es : era5) {
-                const int m = monthFromSec(es.timestamp_sec);
-                em_ghi[m] += es.ghi_wm2;
-                em_t[m] += es.temp_c;
-                em_cnt[m] += 1;
-            }
-            std::vector<double> vg_ghi, ve_ghi, vg_t, ve_t;
-            double sum_g_ghi = 0.0, sum_e_ghi = 0.0, sum_g_t = 0.0, sum_e_t = 0.0;
-            int active_m = 0;
-            for (int m = 0; m < 12; ++m) {
-                if (gm_cnt[m] > 0 && em_cnt[m] > 0) {
-                    const double gg = gm_ghi[m] / gm_cnt[m];
-                    const double eg = em_ghi[m] / em_cnt[m];
-                    const double gt = gm_t[m] / gm_cnt[m];
-                    const double et = em_t[m] / em_cnt[m];
-                    if (eg > 5.0) {
-                        out_diag.monthly_ghi_scale[m] = std::clamp(gg / eg, 0.75, 1.30);
-                    }
-                    out_diag.monthly_temp_offset_c[m] = std::clamp(gt - et, -8.0, 8.0);
-                    vg_ghi.push_back(gg);
-                    ve_ghi.push_back(eg);
-                    vg_t.push_back(gt);
-                    ve_t.push_back(et);
-                    sum_g_ghi += gg;
-                    sum_e_ghi += eg;
-                    sum_g_t += gt;
-                    sum_e_t += et;
-                    ++active_m;
-                }
-            }
-            out_diag.ghi_r2 = computeR2(ve_ghi, vg_ghi);
-            out_diag.temp_r2 = computeR2(ve_t, vg_t);
-            out_diag.ghi_bias_pct = (sum_e_ghi > 1.0) ? (100.0 * (sum_g_ghi - sum_e_ghi) / sum_e_ghi) : 0.0;
-            out_diag.temp_bias_c = active_m > 0 ? ((sum_g_t - sum_e_t) / active_m) : 0.0;
-            double sq_err_m = 0.0;
-            for (size_t i = 0; i < vg_ghi.size(); ++i) {
-                const double d = vg_ghi[i] - ve_ghi[i];
-                sq_err_m += d * d;
-            }
-            const double mean_em = !ve_ghi.empty() ? (sum_e_ghi / static_cast<double>(ve_ghi.size())) : 1.0;
-            out_diag.ghi_rmse_pct = (mean_em > 1.0 && !vg_ghi.empty())
-                                        ? (100.0 * std::sqrt(sq_err_m / static_cast<double>(vg_ghi.size())) / mean_em)
-                                        : std::max(5.0, 15.0 * (1.0 - out_diag.ghi_r2));
+            out_diag.overlap_days = static_cast<int>(daily_pairs.size());
+            out_diag.mode = "era5_uncalibrated";
+            out_diag.warning =
+                "Ground/reanalysis overlap < 60 days; skipping MCP ratio scaling to avoid single-year weather bias.";
         }
     } else {
         out_diag.mode = "era5_only";
         out_diag.ground_years = 0;
     }
 
+    out_diag.archive_source = "PVGIS-ERA5 (Copernicus C3S)";
+    out_diag.archive_start_year = yearFromSec(era5.front().timestamp_sec);
+    out_diag.archive_end_year = yearFromSec(era5.back().timestamp_sec);
+    for (const auto& es : era5) {
+        if (!es.ghi_valid) ++out_diag.missing_ghi_hours;
+    }
+
     out_site.meta.mcp = out_diag;
     out_site.steps.reserve(era5.size());
 
     const double mcp_rel_unc =
-        has_ground
+        (out_diag.mode == "mcp_calibrated")
             ? ((out_diag.ghi_rmse_pct > 0.0) ? (out_diag.ghi_rmse_pct / 100.0)
                                              : (0.12 * (1.0 - out_diag.ghi_r2)))
             : 0.08;
@@ -418,40 +404,48 @@ bool applyEra5Mcp(const SiteData& ground_site,
         SiteTimestep st{};
         st.timestamp_utc = es.timestamp_utc;
         st.timestamp_sec = es.timestamp_sec;
-        st.ghi_wm2 = std::max(0.0, es.ghi_wm2 * g_scale);
+        st.ghi_wm2 = es.ghi_valid ? std::max(0.0, es.ghi_wm2 * g_scale) : 0.0;
         st.temp_c = es.temp_c + t_off;
+        st.wind_10m_ms = es.wind_10m_ms;
 
-        // Open-Meteo ERA5 hourly radiation is hour-ending: evaluate solar geometry at midpoint (-1800s)
+        // Evaluate solar geometry at interval midpoint (-1800s for hour-ending series)
         const int64_t mid_sec = es.timestamp_sec - 1800;
         const SolarAngles eph = computeSolarAngles(lat, lon, mid_sec);
         st.solar_elev_deg = eph.elevRad * kRadToDeg;
         st.solar_az_deg = eph.azRad * kRadToDeg;
+
+        std::time_t tt = static_cast<std::time_t>(mid_sec);
+        std::tm utc{};
+#if defined(_WIN32)
+        gmtime_s(&utc, &tt);
+#else
+        gmtime_r(&tt, &utc);
+#endif
+        const int doy = std::clamp(utc.tm_yday + 1, 1, 366);
+        st.albedo = estimateSurfaceAlbedo(lat, out_site.meta.elev_m, doy, st.temp_c);
+
         if (st.solar_elev_deg > 0.0) {
             const double hor_el = horizon.horizonAngleAt(eph.azRad) * kRadToDeg;
             st.beam_vis = (st.solar_elev_deg >= hor_el) ? 1.0 : 0.0;
+            const ClearSkyResult cs =
+                evaluateClearSky(lat, lon, out_site.meta.elev_m, mid_sec, horizon, false, st.temp_c);
+            st.ghi_clearsky_wm2 = cs.ghi;
+            // True Clear-Sky Index K_c = GHI / GHI_clear (consistent with solar_baseline)
+            st.clearness_kt = (cs.ghi > 20.0)
+                                  ? std::clamp(st.ghi_wm2 / cs.ghi, 0.0, 1.35)
+                                  : 0.0;
+            // Separate calibrated GHI into DHI/DNI via Erbs (1982) using TOA clearness K_t
             const double sin_e = std::max(0.05, std::sin(eph.elevRad));
-            std::time_t tt = static_cast<std::time_t>(mid_sec);
-            std::tm utc{};
-#if defined(_WIN32)
-            gmtime_s(&utc, &tt);
-#else
-            gmtime_r(&tt, &utc);
-#endif
-            const int doy = std::clamp(utc.tm_yday + 1, 1, 366);
             const double ecc = 1.0 + 0.033 * std::cos(2.0 * kPi * doy / 365.0);
             const double toa_h = 1361.0 * ecc * sin_e;
-            st.clearness_kt = (st.solar_elev_deg > 2.0 && toa_h > 20.0)
-                                  ? std::clamp(st.ghi_wm2 / toa_h, 0.0, 1.20)
-                                  : 0.0;
-            // Re-separate calibrated GHI into DHI/DNI via Erbs (1982)
-            if (st.solar_elev_deg > 2.0 && st.ghi_wm2 > 0.0) {
-                const double kt = std::clamp(st.clearness_kt, 0.0, 1.0);
+            if (st.solar_elev_deg > 2.0 && st.ghi_wm2 > 0.0 && toa_h > 20.0) {
+                const double kt_toa = std::clamp(st.ghi_wm2 / toa_h, 0.0, 1.0);
                 double kd = 0.165;
-                if (kt <= 0.22) {
-                    kd = 1.0 - 0.09 * kt;
-                } else if (kt <= 0.80) {
-                    const double kt2 = kt * kt;
-                    kd = 0.9511 - 0.1604 * kt + 4.388 * kt2 - 16.638 * kt2 * kt + 12.336 * kt2 * kt2;
+                if (kt_toa <= 0.22) {
+                    kd = 1.0 - 0.09 * kt_toa;
+                } else if (kt_toa <= 0.80) {
+                    const double kt2 = kt_toa * kt_toa;
+                    kd = 0.9511 - 0.1604 * kt_toa + 4.388 * kt2 - 16.638 * kt2 * kt_toa + 12.336 * kt2 * kt2;
                 }
                 kd = std::clamp(kd, 0.0, 1.0);
                 st.dhi_wm2 = st.ghi_wm2 * kd;
@@ -462,13 +456,13 @@ bool applyEra5Mcp(const SiteData& ground_site,
             }
         } else {
             st.beam_vis = 0.0;
+            st.ghi_clearsky_wm2 = 0.0;
             st.clearness_kt = 0.0;
             st.dhi_wm2 = 0.0;
             st.dni_wm2 = 0.0;
         }
         st.kt_std = std::clamp(eff_solar_std_ratio, 0.04, 0.35);
         st.solar_poa_std_wm2 = (st.ghi_wm2 > 0.0) ? (eff_solar_std_ratio * st.ghi_wm2) : 0.0;
-        st.albedo = 0.20;
         st.solar_n_stations = static_cast<int>(std::round(mean_solar_stn));
         st.solar_nearest_km = mean_solar_near;
         st.temp_std_c = mean_temp_std;

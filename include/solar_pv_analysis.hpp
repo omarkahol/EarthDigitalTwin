@@ -48,7 +48,7 @@ struct EconomicsConfig {
     int inverter_replacement_year = 12; // 0 = disabled
     double tariff_escalation_pct = 2.0;
     double subsidy_pct = 0.0;
-    double tax_credit_pct = 50.0; // e.g., 50.0 for Italian 50% Detrazione
+    double tax_credit_pct = 0.0; // opt-in tax credit (e.g., 50.0 for Italian Detrazione)
     int tax_credit_years = 10;   // e.g., 10 years
     double annual_load_kwh = 0.0; // optional; 0 = unspecified
     BatteryConfig battery;
@@ -76,8 +76,12 @@ struct McpConfig {
 
 struct McpDiagnostics {
     bool applied = false;
-    std::string mode = "ground_only"; // mcp_calibrated, era5_only, ground_only, baseline_only
+    std::string mode = "ground_only"; // mcp_calibrated, era5_uncalibrated, era5_only, ground_only, baseline_only
     std::string warning;
+    std::string archive_source = "PVGIS-ERA5 (Copernicus C3S)";
+    int archive_start_year = 0;
+    int archive_end_year = 0;
+    int missing_ghi_hours = 0;
     bool rate_limited = false;
     int ground_years = 0;
     int era5_years = 0;
@@ -134,6 +138,7 @@ struct SiteTimestep {
     double ghi_wm2 = 0.0;
     double dni_wm2 = 0.0;
     double dhi_wm2 = 0.0;
+    double ghi_clearsky_wm2 = 0.0;
     double clearness_kt = 0.0;
     double kt_std = 0.0;
     double solar_poa_std_wm2 = 0.0;
@@ -141,6 +146,7 @@ struct SiteTimestep {
     double solar_az_deg = 0.0;
     double beam_vis = 1.0;
     double albedo = 0.2;
+    double wind_10m_ms = 1.0;
     int solar_n_stations = 0;
     double solar_nearest_km = 0.0;
     double temp_c = 15.0;

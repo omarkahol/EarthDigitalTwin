@@ -93,14 +93,14 @@ CompositeDataset::CompositeDataset(
 bool CompositeDataset::fetchOrUpdate(const std::string &cacheDir) {
     if (children_.empty()) return false;
 
-    // Fetch all child datasets concurrently
-    std::vector<bool> okFlags(children_.size(), false);
+    // Fetch all child datasets concurrently (uint8_t avoids vector<bool> bit-packing data race)
+    std::vector<uint8_t> okFlags(children_.size(), 0);
     std::vector<std::thread> threads;
     threads.reserve(children_.size());
     for (size_t i = 0; i < children_.size(); ++i) {
         threads.emplace_back([this, i, &cacheDir, &okFlags]() {
             if (children_[i]) {
-                okFlags[i] = children_[i]->fetchOrUpdate(cacheDir);
+                okFlags[i] = children_[i]->fetchOrUpdate(cacheDir) ? 1 : 0;
             }
         });
     }
@@ -170,9 +170,13 @@ bool CompositeDataset::fetchOrUpdate(const std::string &cacheDir) {
             }
 
             if (dupIdx < points_.size()) {
-                // Keep primary/earlier observation unless the new one is
-                // meaningfully fresher (> 10 min newer).
-                if (dp.timestampSec > points_[dupIdx].timestampSec + 600) {
+                // Enforce QualityTier priority; break ties by freshness (> 10 min newer).
+                const bool higherTier =
+                    dp.qualityTier > points_[dupIdx].qualityTier;
+                const bool sameTierFresher =
+                    (dp.qualityTier == points_[dupIdx].qualityTier) &&
+                    (dp.timestampSec > points_[dupIdx].timestampSec + 600);
+                if (higherTier || sameTierFresher) {
                     const size_t oldOwner = keptOwner[dupIdx];
                     if (countsByChild[oldOwner] > 0) --countsByChild[oldOwner];
                     newOwners.erase(points_[dupIdx].stationId);

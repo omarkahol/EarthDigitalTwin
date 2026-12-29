@@ -1450,6 +1450,14 @@ def make_fig_vector_site_map(
     ax.plot([-2.55, -2.55], [-4.30, -4.14], color=NAVY, linewidth=1.2, zorder=9)
     ax.text(-3.55, -4.12, "2 km", ha="center", va="bottom", fontsize=6.5, fontweight="bold", color=NAVY, zorder=9)
 
+    # Mandatory OSM ODbL attribution watermark
+    ax.text(
+        4.75, -4.38, "© OpenStreetMap contributors",
+        ha="right", va="bottom", fontsize=5.5, color=SLATE,
+        bbox=dict(boxstyle="round,pad=0.12", facecolor=WHITE, edgecolor="none", alpha=0.82),
+        zorder=9,
+    )
+
     fig.tight_layout(pad=0.2)
     fig.savefig(out, format="pdf", bbox_inches="tight")
     plt.close(fig)
