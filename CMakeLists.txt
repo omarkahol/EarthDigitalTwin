@@ -55,6 +55,7 @@ if(EARTH_BUILD_TESTS)
         test_multifidelity_and_providers
         test_data_layers
         test_solar_pv_analysis
+        test_pressure_baseline
     )
     foreach(tname ${EARTH_UNIT_TESTS})
         add_executable(${tname} "${CMAKE_CURRENT_SOURCE_DIR}/tests/${tname}.cpp")
