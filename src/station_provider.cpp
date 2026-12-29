@@ -1,4 +1,7 @@
 #include "station_provider.hpp"
+#include "chelsa_baseline.hpp"
+#include "humidity_baseline.hpp"
+#include "pressure_baseline.hpp"
 #include "solar_baseline.hpp"
 
 #include "kriging.hpp"
@@ -155,6 +158,42 @@ std::optional<double> StationProviderPool::getVarValue(const StationObs &obs,
         return obs.solarWm2;
     case WeatherVar::WindSpeed:
         return obs.windSpeedMs;
+    case WeatherVar::Pressure: {
+        if (!obs.pressureHpa.has_value() || !std::isfinite(*obs.pressureHpa)) {
+            return std::nullopt;
+        }
+        const double tempC =
+            obs.tempC.value_or(ChelsaBaseline::fallbackTempC(obs.latDeg, obs.elevationM));
+        const double rhPct =
+            obs.humidityPct.value_or(50.0);
+        double mslp = 0.0;
+        if (!PressureBaseline::normalizeToMslp(
+                *obs.pressureHpa, PressureRef::Unknown, obs.elevationM, tempC,
+                obs.latDeg, mslp, rhPct, true)) {
+            return std::nullopt;
+        }
+        return mslp;
+    }
+    case WeatherVar::Humidity: {
+        if (obs.humidityPct.has_value() && std::isfinite(*obs.humidityPct) &&
+            *obs.humidityPct >= 0.5 && *obs.humidityPct <= 100.5) {
+            return std::clamp(*obs.humidityPct, 0.0, 100.0);
+        }
+        if (obs.tempC.has_value() && obs.dewPointC.has_value() &&
+            std::isfinite(*obs.tempC) && std::isfinite(*obs.dewPointC) &&
+            *obs.dewPointC <= *obs.tempC + 0.5) {
+            return HumidityBaseline::rhFromTempDewPoint(
+                *obs.tempC, std::min(*obs.dewPointC, *obs.tempC));
+        }
+        return std::nullopt;
+    }
+    case WeatherVar::Precip: {
+        if (obs.precipMmH.has_value() && std::isfinite(*obs.precipMmH) &&
+            *obs.precipMmH >= 0.0 && *obs.precipMmH <= 300.0) {
+            return obs.precipMmH;
+        }
+        return std::nullopt;
+    }
     }
     return std::nullopt;
 }
@@ -252,6 +291,9 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
     bool tempChanged = false;
     bool solarChanged = false;
     bool windChanged = false;
+    bool pressureChanged = false;
+    bool humidityChanged = false;
+    bool precipChanged = false;
     const double radiusKm = std::max(0.0, dedupRadiusKm_);
     const double cellSize =
         std::max(1e-4, (radiusKm > 0.0 ? radiusKm : 2.0) / kEarthRadiusKm);
@@ -529,6 +571,15 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
             const int64_t dstWindTs = (dst.windTimestampSec > 0)
                                           ? dst.windTimestampSec
                                           : dst.obs.timestampSec;
+            const int64_t dstPressureTs = (dst.pressureTimestampSec > 0)
+                                              ? dst.pressureTimestampSec
+                                              : dst.obs.timestampSec;
+            const int64_t dstHumidityTs = (dst.humidityTimestampSec > 0)
+                                              ? dst.humidityTimestampSec
+                                              : dst.obs.timestampSec;
+            const int64_t dstPrecipTs = (dst.precipTimestampSec > 0)
+                                            ? dst.precipTimestampSec
+                                            : dst.obs.timestampSec;
 
             auto shouldOverwrite = [&](bool hasExisting, QualityTier existingQ,
                                        int64_t obsTs, int64_t dstTs) {
@@ -576,6 +627,7 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                 shouldOverwrite(dst.obs.windSpeedMs.has_value(),
                                 dst.windQuality, obsWindTs, dstWindTs)) {
                 dst.obs.windSpeedMs = obs.windSpeedMs;
+                dst.obs.windDirDeg = obs.windDirDeg;
                 dst.windOwner = providerIdx;
                 dst.windStationId = obs.stationId;
                 dst.windQuality = qTier;
@@ -583,22 +635,59 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                     resolveNoiseVar(obs, provider, WeatherVar::WindSpeed);
                 dst.windTimestampSec = obsWindTs;
                 windChanged = true;
-            }
-            if (obs.windDirDeg.has_value() &&
-                (!dst.obs.windDirDeg.has_value() || fresher)) {
+            } else if (obs.windDirDeg.has_value() && !dst.obs.windDirDeg.has_value()) {
                 dst.obs.windDirDeg = obs.windDirDeg;
             }
-            if (obs.humidityPct.has_value() &&
-                (!dst.obs.humidityPct.has_value() || fresher)) {
-                dst.obs.humidityPct = obs.humidityPct;
+            if (!obs.dewPointC.has_value() && obs.tempC.has_value() &&
+                obs.humidityPct.has_value() && *obs.humidityPct >= 0.5 &&
+                *obs.humidityPct <= 100.5) {
+                obs.dewPointC = HumidityBaseline::dewPointFromTempRh(
+                    *obs.tempC, std::min(*obs.humidityPct, 100.0));
+            }
+            if ((obs.humidityPct.has_value() || obs.dewPointC.has_value()) &&
+                shouldOverwrite(dst.obs.humidityPct.has_value() ||
+                                    dst.obs.dewPointC.has_value(),
+                                dst.humidityQuality, obs.timestampSec,
+                                dstHumidityTs)) {
+                if (obs.humidityPct.has_value()) {
+                    dst.obs.humidityPct = obs.humidityPct;
+                }
+                if (obs.dewPointC.has_value()) {
+                    dst.obs.dewPointC = obs.dewPointC;
+                }
+                dst.humidityOwner = providerIdx;
+                dst.humidityStationId = obs.stationId;
+                dst.humidityQuality = qTier;
+                dst.humidityNoiseVar =
+                    resolveNoiseVar(obs, provider, WeatherVar::Humidity);
+                dst.humidityTimestampSec = obs.timestampSec;
+                humidityChanged = true;
             }
             if (obs.pressureHpa.has_value() &&
-                (!dst.obs.pressureHpa.has_value() || fresher)) {
+                shouldOverwrite(dst.obs.pressureHpa.has_value(),
+                                dst.pressureQuality, obs.timestampSec,
+                                dstPressureTs)) {
                 dst.obs.pressureHpa = obs.pressureHpa;
+                dst.pressureOwner = providerIdx;
+                dst.pressureStationId = obs.stationId;
+                dst.pressureQuality = qTier;
+                dst.pressureNoiseVar =
+                    resolveNoiseVar(obs, provider, WeatherVar::Pressure);
+                dst.pressureTimestampSec = obs.timestampSec;
+                pressureChanged = true;
             }
             if (obs.precipMmH.has_value() &&
-                (!dst.obs.precipMmH.has_value() || fresher)) {
+                shouldOverwrite(dst.obs.precipMmH.has_value(),
+                                dst.precipQuality, obs.timestampSec,
+                                dstPrecipTs)) {
                 dst.obs.precipMmH = obs.precipMmH;
+                dst.precipOwner = providerIdx;
+                dst.precipStationId = obs.stationId;
+                dst.precipQuality = qTier;
+                dst.precipNoiseVar =
+                    resolveNoiseVar(obs, provider, WeatherVar::Precip);
+                dst.precipTimestampSec = obs.timestampSec;
+                precipChanged = true;
             }
             if (obs.snowCm.has_value() &&
                 (!dst.obs.snowCm.has_value() || fresher)) {
@@ -646,6 +735,41 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
                 entry.windTimestampSec = obsWindTs;
                 windChanged = true;
             }
+            if (!entry.obs.dewPointC.has_value() && entry.obs.tempC.has_value() &&
+                entry.obs.humidityPct.has_value() &&
+                *entry.obs.humidityPct >= 0.5 &&
+                *entry.obs.humidityPct <= 100.5) {
+                entry.obs.dewPointC = HumidityBaseline::dewPointFromTempRh(
+                    *entry.obs.tempC, std::min(*entry.obs.humidityPct, 100.0));
+            }
+            if (entry.obs.humidityPct.has_value() ||
+                entry.obs.dewPointC.has_value()) {
+                entry.humidityOwner = providerIdx;
+                entry.humidityStationId = entry.obs.stationId;
+                entry.humidityQuality = qTier;
+                entry.humidityNoiseVar =
+                    resolveNoiseVar(entry.obs, provider, WeatherVar::Humidity);
+                entry.humidityTimestampSec = entry.obs.timestampSec;
+                humidityChanged = true;
+            }
+            if (entry.obs.pressureHpa.has_value()) {
+                entry.pressureOwner = providerIdx;
+                entry.pressureStationId = entry.obs.stationId;
+                entry.pressureQuality = qTier;
+                entry.pressureNoiseVar =
+                    resolveNoiseVar(entry.obs, provider, WeatherVar::Pressure);
+                entry.pressureTimestampSec = entry.obs.timestampSec;
+                pressureChanged = true;
+            }
+            if (entry.obs.precipMmH.has_value()) {
+                entry.precipOwner = providerIdx;
+                entry.precipStationId = entry.obs.stationId;
+                entry.precipQuality = qTier;
+                entry.precipNoiseVar =
+                    resolveNoiseVar(entry.obs, provider, WeatherVar::Precip);
+                entry.precipTimestampSec = entry.obs.timestampSec;
+                precipChanged = true;
+            }
 
             stationOwner_[entry.obs.stationId] = providerIdx;
             merged_.push_back(std::move(entry));
@@ -668,6 +792,18 @@ size_t StationProviderPool::mergeBatch(size_t providerIdx,
     }
     if (windChanged) {
         varVersions_[static_cast<size_t>(WeatherVar::WindSpeed)].fetch_add(
+            1, std::memory_order_acq_rel);
+    }
+    if (pressureChanged) {
+        varVersions_[static_cast<size_t>(WeatherVar::Pressure)].fetch_add(
+            1, std::memory_order_acq_rel);
+    }
+    if (humidityChanged) {
+        varVersions_[static_cast<size_t>(WeatherVar::Humidity)].fetch_add(
+            1, std::memory_order_acq_rel);
+    }
+    if (precipChanged) {
+        varVersions_[static_cast<size_t>(WeatherVar::Precip)].fetch_add(
             1, std::memory_order_acq_rel);
     }
     return changedCount;
@@ -707,6 +843,35 @@ void StationProviderPool::extractVariable(
             dp.noiseVar = entry.windNoiseVar;
             if (entry.windTimestampSec > 0) varTs = entry.windTimestampSec;
             break;
+        case WeatherVar::Pressure:
+            dp.stationId = entry.pressureStationId.empty()
+                               ? entry.obs.stationId
+                               : entry.pressureStationId;
+            dp.qualityTier = static_cast<uint8_t>(entry.pressureQuality);
+            dp.noiseVar = entry.pressureNoiseVar;
+            if (entry.pressureTimestampSec > 0) {
+                varTs = entry.pressureTimestampSec;
+            }
+            break;
+        case WeatherVar::Humidity:
+            dp.stationId = entry.humidityStationId.empty()
+                               ? entry.obs.stationId
+                               : entry.humidityStationId;
+            dp.qualityTier = static_cast<uint8_t>(entry.humidityQuality);
+            dp.noiseVar = entry.humidityNoiseVar;
+            if (entry.humidityTimestampSec > 0) {
+                varTs = entry.humidityTimestampSec;
+            }
+            break;
+        case WeatherVar::Precip:
+            dp.stationId = entry.precipStationId.empty() ? entry.obs.stationId
+                                                         : entry.precipStationId;
+            dp.qualityTier = static_cast<uint8_t>(entry.precipQuality);
+            dp.noiseVar = entry.precipNoiseVar;
+            if (entry.precipTimestampSec > 0) {
+                varTs = entry.precipTimestampSec;
+            }
+            break;
         }
         dp.latDeg = entry.obs.latDeg;
         dp.lonDeg = entry.obs.lonDeg;
@@ -714,6 +879,33 @@ void StationProviderPool::extractVariable(
         dp.value = *val;
         dp.timestampSec = varTs;
         outPoints.push_back(std::move(dp));
+    }
+}
+
+void StationProviderPool::extractWindVectors(
+    std::vector<PoolWindObs> &out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out.clear();
+    out.reserve(merged_.size());
+    for (const auto &entry : merged_) {
+        if (!entry.obs.windSpeedMs.has_value() ||
+            !entry.obs.windDirDeg.has_value() ||
+            !std::isfinite(*entry.obs.windSpeedMs) ||
+            !std::isfinite(*entry.obs.windDirDeg)) {
+            continue;
+        }
+        PoolWindObs w;
+        w.latDeg = entry.obs.latDeg;
+        w.lonDeg = entry.obs.lonDeg;
+        w.elevationM = entry.obs.elevationM;
+        w.speedMs = *entry.obs.windSpeedMs;
+        w.dirFromDeg = *entry.obs.windDirDeg;
+        w.timestampSec = (entry.windTimestampSec > 0) ? entry.windTimestampSec
+                                                      : entry.obs.timestampSec;
+        w.qualityTier = static_cast<uint8_t>(entry.windQuality);
+        w.stationId = entry.windStationId.empty() ? entry.obs.stationId
+                                                  : entry.windStationId;
+        out.push_back(std::move(w));
     }
 }
 
@@ -851,7 +1043,7 @@ bool StationProviderPool::saveSnapshot(const std::string &path) const {
     {
         std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
         if (!out) return false;
-        const char magic[4] = {'S', 'T', 'N', '3'};
+        const char magic[4] = {'S', 'T', 'N', '4'};
         const uint32_t count = static_cast<uint32_t>(copy.size());
         out.write(magic, 4);
         out.write(reinterpret_cast<const char *>(&count), sizeof(count));
@@ -895,7 +1087,13 @@ bool StationProviderPool::saveSnapshot(const std::string &path) const {
                 (e.obs.tempC.has_value() ? 1u : 0u) |
                 (e.obs.solarWm2.has_value() ? 2u : 0u) |
                 (e.obs.windSpeedMs.has_value() ? 4u : 0u) |
-                (e.obs.hasKnownElevation() ? 8u : 0u);
+                (e.obs.hasKnownElevation() ? 8u : 0u) |
+                (e.obs.windDirDeg.has_value() ? 16u : 0u) |
+                ((e.obs.humidityPct.has_value() || e.obs.dewPointC.has_value())
+                     ? 32u
+                     : 0u) |
+                (e.obs.pressureHpa.has_value() ? 64u : 0u) |
+                (e.obs.precipMmH.has_value() ? 128u : 0u);
             out.write(reinterpret_cast<const char *>(&mask), 1);
 
             if (mask & 1u) {
@@ -937,6 +1135,53 @@ bool StationProviderPool::saveSnapshot(const std::string &path) const {
                           sizeof(int64_t));
                 writeStr(e.windStationId);
             }
+            if (mask & 16u) {
+                const double v = *e.obs.windDirDeg;
+                out.write(reinterpret_cast<const char *>(&v), sizeof(double));
+            }
+            if (mask & 32u) {
+                const double rh =
+                    e.obs.humidityPct.value_or(std::numeric_limits<double>::quiet_NaN());
+                const double td =
+                    e.obs.dewPointC.value_or(std::numeric_limits<double>::quiet_NaN());
+                const uint8_t q = static_cast<uint8_t>(e.humidityQuality);
+                const uint16_t own = encodeOwner(e.humidityOwner);
+                out.write(reinterpret_cast<const char *>(&rh), sizeof(double));
+                out.write(reinterpret_cast<const char *>(&td), sizeof(double));
+                out.write(reinterpret_cast<const char *>(&e.humidityNoiseVar),
+                          sizeof(double));
+                out.write(reinterpret_cast<const char *>(&q), 1);
+                out.write(reinterpret_cast<const char *>(&own), sizeof(own));
+                out.write(reinterpret_cast<const char *>(&e.humidityTimestampSec),
+                          sizeof(int64_t));
+                writeStr(e.humidityStationId);
+            }
+            if (mask & 64u) {
+                const double v = *e.obs.pressureHpa;
+                const uint8_t q = static_cast<uint8_t>(e.pressureQuality);
+                const uint16_t own = encodeOwner(e.pressureOwner);
+                out.write(reinterpret_cast<const char *>(&v), sizeof(double));
+                out.write(reinterpret_cast<const char *>(&e.pressureNoiseVar),
+                          sizeof(double));
+                out.write(reinterpret_cast<const char *>(&q), 1);
+                out.write(reinterpret_cast<const char *>(&own), sizeof(own));
+                out.write(reinterpret_cast<const char *>(&e.pressureTimestampSec),
+                          sizeof(int64_t));
+                writeStr(e.pressureStationId);
+            }
+            if (mask & 128u) {
+                const double v = *e.obs.precipMmH;
+                const uint8_t q = static_cast<uint8_t>(e.precipQuality);
+                const uint16_t own = encodeOwner(e.precipOwner);
+                out.write(reinterpret_cast<const char *>(&v), sizeof(double));
+                out.write(reinterpret_cast<const char *>(&e.precipNoiseVar),
+                          sizeof(double));
+                out.write(reinterpret_cast<const char *>(&q), 1);
+                out.write(reinterpret_cast<const char *>(&own), sizeof(own));
+                out.write(reinterpret_cast<const char *>(&e.precipTimestampSec),
+                          sizeof(int64_t));
+                writeStr(e.precipStationId);
+            }
         }
         out.flush();
         if (!out) {
@@ -975,7 +1220,8 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
     const bool isV1 = (std::memcmp(magic, "STN1", 4) == 0);
     const bool isV2 = (std::memcmp(magic, "STN2", 4) == 0);
     const bool isV3 = (std::memcmp(magic, "STN3", 4) == 0);
-    if (!in || (!isV1 && !isV2 && !isV3)) return false;
+    const bool isV4 = (std::memcmp(magic, "STN4", 4) == 0);
+    if (!in || (!isV1 && !isV2 && !isV3 && !isV4)) return false;
     uint32_t count = 0;
     in.read(reinterpret_cast<char *>(&count), sizeof(count));
     if (!in || count == 0 || count > 500000) return false;
@@ -990,7 +1236,7 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
     };
 
     std::vector<std::string> snapProvNames;
-    if (isV2 || isV3) {
+    if (isV2 || isV3 || isV4) {
         uint16_t nProvs = 0;
         in.read(reinterpret_cast<char *>(&nProvs), sizeof(nProvs));
         if (!in) return false;
@@ -1024,7 +1270,7 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
         in.read(reinterpret_cast<char *>(&e.obs.timestampSec), sizeof(int64_t));
         uint8_t qBase = 0, mask = 0;
         in.read(reinterpret_cast<char *>(&qBase), 1);
-        if (isV2 || isV3) {
+        if (isV2 || isV3 || isV4) {
             uint16_t pOwn = 0xFFFFu;
             in.read(reinterpret_cast<char *>(&pOwn), sizeof(pOwn));
             e.primaryOwner = resolveOwner(pOwn);
@@ -1042,12 +1288,12 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
             in.read(reinterpret_cast<char *>(&v), sizeof(double));
             in.read(reinterpret_cast<char *>(&e.tempNoiseVar), sizeof(double));
             in.read(reinterpret_cast<char *>(&q), 1);
-            if (isV2 || isV3) {
+            if (isV2 || isV3 || isV4) {
                 uint16_t own = 0xFFFFu;
                 in.read(reinterpret_cast<char *>(&own), sizeof(own));
                 e.tempOwner = resolveOwner(own);
             }
-            if (isV3) {
+            if (isV3 || isV4) {
                 in.read(reinterpret_cast<char *>(&e.tempTimestampSec),
                         sizeof(int64_t));
             } else {
@@ -1063,12 +1309,12 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
             in.read(reinterpret_cast<char *>(&v), sizeof(double));
             in.read(reinterpret_cast<char *>(&e.solarNoiseVar), sizeof(double));
             in.read(reinterpret_cast<char *>(&q), 1);
-            if (isV2 || isV3) {
+            if (isV2 || isV3 || isV4) {
                 uint16_t own = 0xFFFFu;
                 in.read(reinterpret_cast<char *>(&own), sizeof(own));
                 e.solarOwner = resolveOwner(own);
             }
-            if (isV3) {
+            if (isV3 || isV4) {
                 in.read(reinterpret_cast<char *>(&e.solarTimestampSec),
                         sizeof(int64_t));
             } else {
@@ -1084,12 +1330,12 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
             in.read(reinterpret_cast<char *>(&v), sizeof(double));
             in.read(reinterpret_cast<char *>(&e.windNoiseVar), sizeof(double));
             in.read(reinterpret_cast<char *>(&q), 1);
-            if (isV2 || isV3) {
+            if (isV2 || isV3 || isV4) {
                 uint16_t own = 0xFFFFu;
                 in.read(reinterpret_cast<char *>(&own), sizeof(own));
                 e.windOwner = resolveOwner(own);
             }
-            if (isV3) {
+            if (isV3 || isV4) {
                 in.read(reinterpret_cast<char *>(&e.windTimestampSec),
                         sizeof(int64_t));
             } else {
@@ -1098,6 +1344,58 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
             if (!readStr(e.windStationId)) return false;
             e.obs.windSpeedMs = v;
             e.windQuality = static_cast<QualityTier>(q);
+        }
+        if (isV4 && (mask & 16u)) {
+            double wd = 0.0;
+            in.read(reinterpret_cast<char *>(&wd), sizeof(double));
+            if (std::isfinite(wd)) e.obs.windDirDeg = wd;
+        }
+        if (isV4 && (mask & 32u)) {
+            double rh = 0.0, td = 0.0;
+            uint8_t q = 0;
+            uint16_t own = 0xFFFFu;
+            in.read(reinterpret_cast<char *>(&rh), sizeof(double));
+            in.read(reinterpret_cast<char *>(&td), sizeof(double));
+            in.read(reinterpret_cast<char *>(&e.humidityNoiseVar), sizeof(double));
+            in.read(reinterpret_cast<char *>(&q), 1);
+            in.read(reinterpret_cast<char *>(&own), sizeof(own));
+            in.read(reinterpret_cast<char *>(&e.humidityTimestampSec),
+                    sizeof(int64_t));
+            if (!readStr(e.humidityStationId)) return false;
+            if (std::isfinite(rh)) e.obs.humidityPct = rh;
+            if (std::isfinite(td)) e.obs.dewPointC = td;
+            e.humidityQuality = static_cast<QualityTier>(q);
+            e.humidityOwner = resolveOwner(own);
+        }
+        if (isV4 && (mask & 64u)) {
+            double p = 0.0;
+            uint8_t q = 0;
+            uint16_t own = 0xFFFFu;
+            in.read(reinterpret_cast<char *>(&p), sizeof(double));
+            in.read(reinterpret_cast<char *>(&e.pressureNoiseVar), sizeof(double));
+            in.read(reinterpret_cast<char *>(&q), 1);
+            in.read(reinterpret_cast<char *>(&own), sizeof(own));
+            in.read(reinterpret_cast<char *>(&e.pressureTimestampSec),
+                    sizeof(int64_t));
+            if (!readStr(e.pressureStationId)) return false;
+            e.obs.pressureHpa = p;
+            e.pressureQuality = static_cast<QualityTier>(q);
+            e.pressureOwner = resolveOwner(own);
+        }
+        if (isV4 && (mask & 128u)) {
+            double r = 0.0;
+            uint8_t q = 0;
+            uint16_t own = 0xFFFFu;
+            in.read(reinterpret_cast<char *>(&r), sizeof(double));
+            in.read(reinterpret_cast<char *>(&e.precipNoiseVar), sizeof(double));
+            in.read(reinterpret_cast<char *>(&q), 1);
+            in.read(reinterpret_cast<char *>(&own), sizeof(own));
+            in.read(reinterpret_cast<char *>(&e.precipTimestampSec),
+                    sizeof(int64_t));
+            if (!readStr(e.precipStationId)) return false;
+            e.obs.precipMmH = r;
+            e.precipQuality = static_cast<QualityTier>(q);
+            e.precipOwner = resolveOwner(own);
         }
         loaded.push_back(std::move(e));
     }
@@ -1112,9 +1410,9 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
         }
     }
     hasFetched_ = !merged_.empty();
-    varVersions_[0].fetch_add(1, std::memory_order_acq_rel);
-    varVersions_[1].fetch_add(1, std::memory_order_acq_rel);
-    varVersions_[2].fetch_add(1, std::memory_order_acq_rel);
+    for (size_t vi = 0; vi < kWeatherVarCount; ++vi) {
+        varVersions_[vi].fetch_add(1, std::memory_order_acq_rel);
+    }
     return true;
 }
 
@@ -1148,6 +1446,15 @@ bool StationProviderPool::fetchHistory(
                 break;
             case WeatherVar::WindSpeed:
                 own = entry.windOwner;
+                break;
+            case WeatherVar::Pressure:
+                own = entry.pressureOwner;
+                break;
+            case WeatherVar::Humidity:
+                own = entry.humidityOwner;
+                break;
+            case WeatherVar::Precip:
+                own = entry.precipOwner;
                 break;
             }
             if (!entry.obs.stationId.empty()) {
@@ -1236,6 +1543,15 @@ std::string StationProviderPool::sourceSummary(WeatherVar var) const {
         case WeatherVar::WindSpeed:
             owner = entry.windOwner;
             break;
+        case WeatherVar::Pressure:
+            owner = entry.pressureOwner;
+            break;
+        case WeatherVar::Humidity:
+            owner = entry.humidityOwner;
+            break;
+        case WeatherVar::Precip:
+            owner = entry.precipOwner;
+            break;
         }
         if (owner < counts.size()) ++counts[owner];
     }
@@ -1293,6 +1609,42 @@ DatasetDisplayConfig MultiVarDataset::configForVariable(WeatherVar var) {
         cfg.minVal = 0.0;
         cfg.maxVal = 22.0;
         cfg.uncertaintyFadeScale = 3.5;
+        cfg.useElevationPrior = false;
+        cfg.priorLapsePerKm = 0.0;
+        cfg.priorLapseStdPerKm = 0.0;
+        cfg.useLatitudeBaseline = false;
+        break;
+    case WeatherVar::Pressure:
+        cfg.id = "pressure_mslp";
+        cfg.name = "Atmospheric Pressure (MSLP)";
+        cfg.unit = "hPa";
+        cfg.minVal = 975.0;
+        cfg.maxVal = 1040.0;
+        cfg.uncertaintyFadeScale = 4.0;
+        cfg.useElevationPrior = false;
+        cfg.priorLapsePerKm = 0.0;
+        cfg.priorLapseStdPerKm = 0.0;
+        cfg.useLatitudeBaseline = false;
+        break;
+    case WeatherVar::Humidity:
+        cfg.id = "humidity_rh";
+        cfg.name = "Relative Humidity (Surface)";
+        cfg.unit = "%";
+        cfg.minVal = 0.0;
+        cfg.maxVal = 100.0;
+        cfg.uncertaintyFadeScale = 15.0;
+        cfg.useElevationPrior = false;
+        cfg.priorLapsePerKm = 0.0;
+        cfg.priorLapseStdPerKm = 0.0;
+        cfg.useLatitudeBaseline = false;
+        break;
+    case WeatherVar::Precip:
+        cfg.id = "precip_rate";
+        cfg.name = "Precipitation Rate";
+        cfg.unit = "mm/h";
+        cfg.minVal = 0.0;
+        cfg.maxVal = 15.0;
+        cfg.uncertaintyFadeScale = 2.0;
         cfg.useElevationPrior = false;
         cfg.priorLapsePerKm = 0.0;
         cfg.priorLapseStdPerKm = 0.0;

@@ -104,8 +104,13 @@ MidFidelitySample GridMidFidelitySource::sample(
             return grid.solarWm2;
         case WeatherVar::WindSpeed:
             return grid.windMs;
+        case WeatherVar::Pressure:
+        case WeatherVar::Humidity:
+        case WeatherVar::Precip:
+            break;
         }
-        return grid.tempC;
+        static const std::vector<double> kEmpty;
+        return kEmpty;
     };
 
     double baseStd = 1.5;

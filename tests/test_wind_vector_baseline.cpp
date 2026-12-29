@@ -21,7 +21,6 @@ namespace {
 
 constexpr double kPi = std::numbers::pi_v<double>;
 constexpr double kDegToRad = kPi / 180.0;
-constexpr double kRadToDeg = 180.0 / kPi;
 constexpr double kEarthRadiusM = 6'371'000.0;
 
 void testConventionsAndWraparound() {

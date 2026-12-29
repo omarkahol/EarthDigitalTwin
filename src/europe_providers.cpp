@@ -1,4 +1,5 @@
 #include "europe_providers.hpp"
+#include "humidity_baseline.hpp"
 
 #include "http_utils.hpp"
 
@@ -504,6 +505,10 @@ class MetarProvider : public IStationProvider {
   public:
     std::string name() const override { return "METAR"; }
     GeoBounds bounds() const override { return {-90.0, 90.0, -180.0, 180.0}; }
+    VarMask supportedVars() const override {
+        return VarMask::Temp | VarMask::Wind | VarMask::Pressure |
+               VarMask::Humidity;
+    }
     bool isGlobal() const override { return true; }
 
     bool fetchLatest(const std::string &cacheDir,
@@ -525,7 +530,7 @@ class MetarProvider : public IStationProvider {
         if (!gunzipBuffer(rawBytes, csvText)) return false;
 
         int idxStn = -1, idxLat = -1, idxLon = -1, idxElev = -1, idxTemp = -1,
-            idxTime = -1, idxWspd = -1, idxWdir = -1, idxSlp = -1;
+            idxDewp = -1, idxTime = -1, idxWspd = -1, idxWdir = -1, idxSlp = -1;
         bool headerFound = false;
 
         std::unordered_map<std::string, StationObs> latest;
@@ -551,6 +556,7 @@ class MetarProvider : public IStationProvider {
                     else if (k == "longitude") idxLon = static_cast<int>(i);
                     else if (k == "elevation_m") idxElev = static_cast<int>(i);
                     else if (k == "temp_c") idxTemp = static_cast<int>(i);
+                    else if (k == "dewpoint_c") idxDewp = static_cast<int>(i);
                     else if (k == "observation_time")
                         idxTime = static_cast<int>(i);
                     else if (k == "wind_speed_kt")
@@ -599,6 +605,18 @@ class MetarProvider : public IStationProvider {
                     tc <= 70.0) {
                     obs.tempC = tc;
                 }
+            }
+            if (idxDewp >= 0 && static_cast<int>(cols.size()) > idxDewp) {
+                double td = 0.0;
+                if (parseDoubleStrict(cols[idxDewp], td) && td >= -100.0 &&
+                    td <= 60.0) {
+                    obs.dewPointC = td;
+                }
+            }
+            if (obs.tempC.has_value() && obs.dewPointC.has_value() &&
+                *obs.dewPointC <= *obs.tempC + 0.5) {
+                obs.humidityPct = HumidityBaseline::rhFromTempDewPoint(
+                    *obs.tempC, std::min(*obs.dewPointC, *obs.tempC));
             }
             if (idxWspd >= 0 && static_cast<int>(cols.size()) > idxWspd) {
                 double kt = 0.0;

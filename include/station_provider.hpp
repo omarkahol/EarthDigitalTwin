@@ -17,8 +17,12 @@
 enum class WeatherVar {
     Temperature,
     SolarGhi,
-    WindSpeed
+    WindSpeed,
+    Pressure,
+    Humidity,
+    Precip
 };
+inline constexpr size_t kWeatherVarCount = 6;
 
 enum class VarMask : uint16_t {
     None = 0,
@@ -47,6 +51,12 @@ inline bool hasVar(VarMask mask, WeatherVar var) {
         return (mask & VarMask::SolarGhi) != VarMask::None;
     case WeatherVar::WindSpeed:
         return (mask & VarMask::Wind) != VarMask::None;
+    case WeatherVar::Pressure:
+        return (mask & VarMask::Pressure) != VarMask::None;
+    case WeatherVar::Humidity:
+        return (mask & VarMask::Humidity) != VarMask::None;
+    case WeatherVar::Precip:
+        return (mask & VarMask::Precip) != VarMask::None;
     }
     return false;
 }
@@ -152,6 +162,7 @@ struct StationObs {
     std::optional<double> windSpeedMs;
     std::optional<double> windDirDeg;
     std::optional<double> humidityPct;
+    std::optional<double> dewPointC;
     std::optional<double> pressureHpa;
     std::optional<double> precipMmH;
     std::optional<double> snowCm;
@@ -215,6 +226,30 @@ class IStationProvider {
             case QualityTier::CitizenIoT: return 1.5;
             }
             break;
+        case WeatherVar::Pressure:
+            switch (qt) {
+            case QualityTier::ReferencePyranometer: return 0.3;
+            case QualityTier::OfficialNMHS: return 0.3;
+            case QualityTier::OfficialAviation: return 0.5;
+            case QualityTier::CitizenIoT: return 2.5;
+            }
+            break;
+        case WeatherVar::Humidity:
+            switch (qt) {
+            case QualityTier::ReferencePyranometer: return 2.0;
+            case QualityTier::OfficialNMHS: return 3.0;
+            case QualityTier::OfficialAviation: return 4.0;
+            case QualityTier::CitizenIoT: return 8.0;
+            }
+            break;
+        case WeatherVar::Precip:
+            switch (qt) {
+            case QualityTier::ReferencePyranometer: return 0.2;
+            case QualityTier::OfficialNMHS: return 0.3;
+            case QualityTier::OfficialAviation: return 0.4;
+            case QualityTier::CitizenIoT: return 0.8;
+            }
+            break;
         }
         return 0.5;
     }
@@ -253,6 +288,17 @@ class IStationProvider {
     }
 };
 
+struct PoolWindObs {
+    double latDeg{0.0};
+    double lonDeg{0.0};
+    double elevationM{0.0};
+    double speedMs{0.0};
+    double dirFromDeg{0.0};
+    int64_t timestampSec{0};
+    uint8_t qualityTier{0};
+    std::string stationId;
+};
+
 struct PoolSpatialCache;
 
 // Shared multi-provider ground-station pool:
@@ -277,6 +323,9 @@ class StationProviderPool {
     void extractVariable(WeatherVar var,
                          std::vector<DataPoint> &outPoints) const;
 
+    // Extracts all stations that have both windSpeedMs and windDirDeg.
+    void extractWindVectors(std::vector<PoolWindObs> &out) const;
+
     // Fetches viewport-specific observations from lazy/viewport providers whose
     // padded bounds intersect `vp`, deduplicating against existing pool stations
     // with QualityTier priority and registering per-variable ownership.
@@ -299,13 +348,16 @@ class StationProviderPool {
     size_t providerCount() const;
     uint64_t versionFor(WeatherVar var) const {
         const size_t idx = static_cast<size_t>(var);
-        return (idx < 3) ? varVersions_[idx].load(std::memory_order_acquire)
-                         : 0;
+        return (idx < kWeatherVarCount)
+                   ? varVersions_[idx].load(std::memory_order_acquire)
+                   : 0;
     }
     uint64_t version() const {
-        return varVersions_[0].load(std::memory_order_acquire) +
-               varVersions_[1].load(std::memory_order_acquire) +
-               varVersions_[2].load(std::memory_order_acquire);
+        uint64_t total = 0;
+        for (size_t i = 0; i < kWeatherVarCount; ++i) {
+            total += varVersions_[i].load(std::memory_order_acquire);
+        }
+        return total;
     }
 
     bool saveSnapshot(const std::string &path) const;
@@ -318,18 +370,33 @@ class StationProviderPool {
         size_t tempOwner{SIZE_MAX};
         size_t solarOwner{SIZE_MAX};
         size_t windOwner{SIZE_MAX};
+        size_t pressureOwner{SIZE_MAX};
+        size_t humidityOwner{SIZE_MAX};
+        size_t precipOwner{SIZE_MAX};
         std::string tempStationId;
         std::string solarStationId;
         std::string windStationId;
+        std::string pressureStationId;
+        std::string humidityStationId;
+        std::string precipStationId;
         QualityTier tempQuality{QualityTier::CitizenIoT};
         QualityTier solarQuality{QualityTier::CitizenIoT};
         QualityTier windQuality{QualityTier::CitizenIoT};
+        QualityTier pressureQuality{QualityTier::CitizenIoT};
+        QualityTier humidityQuality{QualityTier::CitizenIoT};
+        QualityTier precipQuality{QualityTier::CitizenIoT};
         double tempNoiseVar{0.25};
         double solarNoiseVar{625.0};
         double windNoiseVar{0.25};
+        double pressureNoiseVar{0.25};
+        double humidityNoiseVar{9.0};
+        double precipNoiseVar{0.15};
         int64_t tempTimestampSec{0};
         int64_t solarTimestampSec{0};
         int64_t windTimestampSec{0};
+        int64_t pressureTimestampSec{0};
+        int64_t humidityTimestampSec{0};
+        int64_t precipTimestampSec{0};
     };
 
     static std::optional<double> getVarValue(const StationObs &obs,
@@ -349,7 +416,8 @@ class StationProviderPool {
     std::chrono::steady_clock::time_point lastFetchTime_{};
     bool hasFetched_{false};
     uint8_t extractedVarMask_{0};
-    std::atomic<uint64_t> varVersions_[3]{{0}, {0}, {0}};
+    std::atomic<uint64_t> varVersions_[kWeatherVarCount]{{0}, {0}, {0},
+                                                         {0}, {0}, {0}};
     std::unique_ptr<PoolSpatialCache> spatialCache_;
 };
 

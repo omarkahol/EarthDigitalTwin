@@ -7,12 +7,15 @@
 #include "europe_providers.hpp"
 #include "http_utils.hpp"
 #include "hud.hpp"
+#include "humidity_baseline.hpp"
 #include "kriging.hpp"
 #include "label_renderer.hpp"
 #include "map_style.hpp"
 #include "mini_json.hpp"
 #include "multifidelity.hpp"
 #include "pmtiles_source.hpp"
+#include "precip_baseline.hpp"
+#include "pressure_baseline.hpp"
 #include "process_runner.hpp"
 #include "solar_baseline.hpp"
 #include "solar_mcp.hpp"
@@ -24,6 +27,8 @@
 #include "tile_source.hpp"
 #include "ui_overlay.hpp"
 #include "wind_baseline.hpp"
+#include "wind_particles.hpp"
+#include "wind_vector_baseline.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -145,7 +150,9 @@ std::vector<KrigingSample> buildDetrendedSamples(
     const GeoBounds *fineBounds = nullptr,
     const std::shared_ptr<ElevationService> &elevation = nullptr,
     const std::shared_ptr<const CloudBaseline> &cloud = nullptr,
-    bool solarUseCloud = false, double *outCloudRho = nullptr) {
+    bool solarUseCloud = false, double *outCloudRho = nullptr,
+    const std::shared_ptr<const HumidityBaseline> &humidity = nullptr,
+    const std::shared_ptr<const PrecipBaseline> &precip = nullptr) {
     std::vector<KrigingSample> out;
     if (pts.empty()) {
         return out;
@@ -375,7 +382,65 @@ std::vector<KrigingSample> buildDetrendedSamples(
                                           p.latDeg, p.lonDeg, ts, p.elevationM))
                              : WindBaseline::fallbackWind10m(p.elevationM);
                     transformed = WindBaseline::toLogRatio(p.value, base10);
-                    sampleNoiseVar = 0.02;
+                    sampleNoiseVar = std::max(
+                        0.02, WindVectorBaseline::speedLogRatioNoiseVar(
+                                  p.value, p.noiseVar));
+                } else if (mode == BaselineMode::PressureMslp) {
+                    const double baseP = PressureBaseline::baselineMslpHpa(
+                        p.latDeg, p.lonDeg, ts);
+                    transformed = p.value - baseP;
+                    sampleNoiseVar = std::max(0.09, p.noiseVar);
+                } else if (mode == BaselineMode::HumidityRh) {
+                    const bool useFine =
+                        !useCoarseGlobal ||
+                        (fineBounds && p.latDeg >= fineBounds->minLat &&
+                         p.latDeg <= fineBounds->maxLat &&
+                         p.lonDeg >= fineBounds->minLon &&
+                         p.lonDeg <= fineBounds->maxLon);
+                    const double obsT =
+                        chelsa
+                            ? (useFine
+                                   ? chelsa->sampleAtTimestamp(
+                                         p.latDeg, p.lonDeg, ts, p.elevationM)
+                                   : chelsa->sampleCoarseAtTimestamp(
+                                         p.latDeg, p.lonDeg, ts, p.elevationM))
+                            : ChelsaBaseline::fallbackTempC(p.latDeg,
+                                                            p.elevationM);
+                    const double tdObs =
+                        HumidityBaseline::dewPointFromTempRh(obsT, p.value);
+                    const double baseTd =
+                        humidity
+                            ? (useFine
+                                   ? humidity->sampleDewPointCAtTimestamp(
+                                         p.latDeg, p.lonDeg, ts, p.elevationM)
+                                   : humidity->sampleDewPointCCoarseAtTimestamp(
+                                         p.latDeg, p.lonDeg, ts, p.elevationM))
+                            : HumidityBaseline::fallbackDewPointC(p.latDeg,
+                                                                  p.elevationM);
+                    transformed = tdObs - baseTd;
+                    sampleNoiseVar = std::pow(
+                        HumidityBaseline::defaultTdNoiseStd(
+                            static_cast<QualityTier>(p.qualityTier)),
+                        2);
+                } else if (mode == BaselineMode::Precipitation) {
+                    const bool useFine =
+                        !useCoarseGlobal ||
+                        (fineBounds && p.latDeg >= fineBounds->minLat &&
+                         p.latDeg <= fineBounds->maxLat &&
+                         p.lonDeg >= fineBounds->minLon &&
+                         p.lonDeg <= fineBounds->maxLon);
+                    const double clim =
+                        precip
+                            ? (useFine
+                                   ? precip->sampleClimatologyAtTimestamp(
+                                         p.latDeg, p.lonDeg, ts)
+                                   : precip->sampleCoarseClimatologyAtTimestamp(
+                                         p.latDeg, p.lonDeg, ts))
+                            : PrecipBaseline::fallbackClimatologyMmH(p.latDeg);
+                    const double wetBase =
+                        PrecipBaseline::climatologicalWetRateMmH(clim);
+                    transformed = PrecipBaseline::toLogRatio(p.value, wetBase);
+                    sampleNoiseVar = std::max(0.05, p.noiseVar);
                 }
                 out[i] = {p.latDeg, p.lonDeg, p.elevationM, transformed, ts,
                           p.stationId, sampleNoiseVar};
@@ -404,6 +469,18 @@ size_t applySpatialMadQc(std::vector<KrigingSample> &samples,
     if (mode == BaselineMode::SolarClearSky) {
         return filterOutliersSpatialMAD(samples, 0.15);
     }
+    if (mode == BaselineMode::WindLogRatio) {
+        return filterOutliersSpatialMAD(samples, 0.35);
+    }
+    if (mode == BaselineMode::PressureMslp) {
+        return filterOutliersSpatialMAD(samples, 1.0, 4.0, 2.5, 400.0);
+    }
+    if (mode == BaselineMode::HumidityRh) {
+        return HumidityBaseline::filterHumidityOutliers(samples);
+    }
+    if (mode == BaselineMode::Precipitation) {
+        return filterOutliersSpatialMAD(samples, 0.6, 4.0, 2.8, 150.0);
+    }
     return 0;
 }
 
@@ -428,8 +505,13 @@ ElevationPrior elevationPriorForMode(BaselineMode mode,
     case BaselineMode::SolarClearSky:
     case BaselineMode::WindLogRatio:
     case BaselineMode::CloudCover:
+    case BaselineMode::PressureMslp:
+    case BaselineMode::Precipitation:
         ep.enabled = false;
         ep.useLatitudeBaseline = false;
+        break;
+    case BaselineMode::HumidityRh:
+        ep = HumidityBaseline::elevationPrior(useCoarseGlobal);
         break;
     case BaselineMode::None:
     default:
@@ -547,6 +629,68 @@ KrigingResult reconstructKrigingResult(
         out.stdDev = rec.stdDev;
         out.ci95Low = rec.ci95Low;
         out.ci95High = rec.ci95High;
+        break;
+    }
+    case BaselineMode::PressureMslp: {
+        const double tempC =
+            baseline.chelsa
+                ? (useCoarse
+                       ? baseline.chelsa->sampleCoarseAtTimestamp(
+                             latDeg, lonDeg, timestampSec, elevM)
+                       : baseline.chelsa->sampleAtTimestamp(
+                             latDeg, lonDeg, timestampSec, elevM))
+                : ChelsaBaseline::fallbackTempC(latDeg, elevM);
+        const PressureReconstruction rec = PressureBaseline::reconstruct(
+            rawRes.mean, rawRes.stdDev, latDeg, lonDeg, elevM, timestampSec,
+            tempC, 50.0);
+        out.mean = rec.mslpHpa;
+        out.stdDev = rec.mslpStdHpa;
+        out.ci95Low = rec.mslpCi95Low;
+        out.ci95High = rec.mslpCi95High;
+        break;
+    }
+    case BaselineMode::HumidityRh: {
+        const double tempC =
+            baseline.chelsa
+                ? (useCoarse
+                       ? baseline.chelsa->sampleCoarseAtTimestamp(
+                             latDeg, lonDeg, timestampSec, elevM)
+                       : baseline.chelsa->sampleAtTimestamp(
+                             latDeg, lonDeg, timestampSec, elevM))
+                : ChelsaBaseline::fallbackTempC(latDeg, elevM);
+        const double baseTd =
+            baseline.humidity
+                ? (useCoarse
+                       ? baseline.humidity->sampleDewPointCCoarseAtTimestamp(
+                             latDeg, lonDeg, timestampSec, elevM)
+                       : baseline.humidity->sampleDewPointCAtTimestamp(
+                             latDeg, lonDeg, timestampSec, elevM))
+                : HumidityBaseline::fallbackDewPointC(latDeg, elevM);
+        const HumidityReconstruction rec = HumidityBaseline::reconstruct(
+            tempC, 0.0, baseTd + rawRes.mean, rawRes.stdDev);
+        out.mean = rec.rhPct;
+        out.stdDev = rec.rhStdPct;
+        out.ci95Low = rec.ci95RhLow;
+        out.ci95High = rec.ci95RhHigh;
+        break;
+    }
+    case BaselineMode::Precipitation: {
+        const double climMmH =
+            baseline.precip
+                ? (useCoarse
+                       ? baseline.precip->sampleCoarseClimatologyAtTimestamp(
+                             latDeg, lonDeg, timestampSec)
+                       : baseline.precip->sampleClimatologyAtTimestamp(
+                             latDeg, lonDeg, timestampSec))
+                : PrecipBaseline::fallbackClimatologyMmH(latDeg);
+        const double pClim = PrecipBaseline::climatologicalPop(climMmH);
+        const double wetBase = PrecipBaseline::climatologicalWetRateMmH(climMmH);
+        const PrecipReconstruction rec = PrecipBaseline::reconstructHurdle(
+            0.0, 0.0, pClim, rawRes.mean, rawRes.stdDev, wetBase);
+        out.mean = rec.expectedMmH;
+        out.stdDev = rec.stdDevMmH;
+        out.ci95Low = rec.ci95LowMmH;
+        out.ci95High = rec.ci95HighMmH;
         break;
     }
     case BaselineMode::None:
@@ -878,6 +1022,12 @@ LocalKriging::HyperparamPriors hyperparamPriorsForMode(BaselineMode mode) {
         return LocalKriging::HyperparamPriors::forSolarKt();
     case BaselineMode::WindLogRatio:
         return LocalKriging::HyperparamPriors::forWind();
+    case BaselineMode::PressureMslp:
+        return PressureBaseline::krigingPriors();
+    case BaselineMode::HumidityRh:
+        return HumidityBaseline::forHumidityTd();
+    case BaselineMode::Precipitation:
+        return PrecipBaseline::forPrecipLogRate();
     default:
         return LocalKriging::HyperparamPriors::forTemperature();
     }
@@ -998,6 +1148,8 @@ int main(int argc, char *argv[]) {
 
     DataOverlay dataOverlay;
     const bool overlayOk = dataOverlay.init(device);
+    WindParticleSystem windParticles;
+    windParticles.init(device, window);
 
     UiOverlay ui;
     const bool uiOk = ui.init(device, window);
@@ -1036,6 +1188,7 @@ int main(int argc, char *argv[]) {
         if (starfieldTex) SDL_ReleaseGPUTexture(device, starfieldTex);
         ui.destroy();
         dataOverlay.destroy();
+        windParticles.destroy();
         labelRenderer.destroy();
         tileAtlas.destroy();
         if (hudPipeline) SDL_ReleaseGPUGraphicsPipeline(device, hudPipeline);
@@ -1075,6 +1228,85 @@ int main(int argc, char *argv[]) {
     auto cloudBaseline =
         std::make_shared<CloudBaseline>(".cache/baselines/clouds");
     cloudBaseline->refreshGlobalAsync(false);
+    auto pressureBaseline = std::make_shared<PressureBaseline>();
+    auto humidityBaseline = std::make_shared<HumidityBaseline>(
+        ".cache/baselines/cog", chelsaBaseline);
+    auto windVectorBaseline = std::make_shared<WindVectorBaseline>();
+    auto precipBaseline =
+        std::make_shared<PrecipBaseline>(".cache/baselines/cog");
+
+    std::mutex windFieldMutex;
+    std::vector<float> pendingWindFieldUV;
+    bool windFieldDirty = false;
+    auto rebuildWindParticles =
+        [&](const std::shared_ptr<const LocalKriging> &speedModel,
+            int64_t tsSec, bool hub100m) {
+            if (!speedModel || !speedModel->isBuilt()) return;
+            std::vector<PoolWindObs> rawVecs;
+            stationPool->extractWindVectors(rawVecs);
+            std::vector<WindDirSample> dirSamples;
+            dirSamples.reserve(rawVecs.size());
+            for (const auto &w : rawVecs) {
+                if (!WindVectorBaseline::isValidDirectionObs(w.speedMs,
+                                                             w.dirFromDeg)) {
+                    continue;
+                }
+                const WindVec2 unitObs =
+                    WindVectorBaseline::metDirSpeedToUV(w.dirFromDeg, 1.0);
+                WindDirSample ds{};
+                ds.latDeg = w.latDeg;
+                ds.lonDeg = w.lonDeg;
+                ds.elevationM = w.elevationM;
+                ds.du = unitObs.u;
+                ds.dv = unitObs.v;
+                ds.speedMs = w.speedMs;
+                ds.dirFromDeg = w.dirFromDeg;
+                ds.timestampSec = (w.timestampSec > 0) ? w.timestampSec : tsSec;
+                ds.stationId = w.stationId;
+                ds.noiseVar = WindVectorBaseline::directionNoiseVar(
+                    w.speedMs, static_cast<QualityTier>(w.qualityTier));
+                dirSamples.push_back(std::move(ds));
+            }
+            if (dirSamples.empty()) return;
+            filterDirectionOutliersCircularMAD(dirSamples);
+            WindDirectionKriging dirModel;
+            dirModel.build(dirSamples,
+                           WindDirectionKriging::defaultVariogramParams());
+            std::vector<float> uvBuf;
+            WindVectorBaseline::buildParticleFieldRG32F(
+                256, 128,
+                [&](double latDeg, double lonDeg) -> WindVec2 {
+                    const double elevM = elevationService->sampleGlobal(
+                        latDeg, lonDeg);
+                    const double base10m = windBaseline->sample10mCoarseAtTimestamp(
+                        latDeg, lonDeg, tsSec, elevM);
+                    const double base100m =
+                        hub100m
+                            ? windBaseline->sample100mCoarseAtTimestamp(
+                                  latDeg, lonDeg, tsSec, elevM)
+                            : base10m;
+                    const KrigingResult kr =
+                        (tsSec > 0)
+                            ? speedModel->querySpatioTemporalAt(
+                                  latDeg, lonDeg, elevM, tsSec, 16)
+                            : speedModel->query(latDeg, lonDeg, elevM, 16);
+                    const WindDirQueryResult dr =
+                        (tsSec > 0)
+                            ? dirModel.querySpatioTemporal(latDeg, lonDeg,
+                                                           tsSec, 16)
+                            : dirModel.query(latDeg, lonDeg, 16);
+                    const WindVec2 zeroBase{0.0, 0.0, false};
+                    const WindVectorReconstruction rec =
+                        WindVectorBaseline::reconstruct(
+                            kr.mean, kr.stdDev, base10m, base100m, hub100m,
+                            zeroBase, dr.duMean, dr.duStd, dr.dvMean, dr.dvStd);
+                    return {rec.u, rec.v, std::isfinite(rec.u) && std::isfinite(rec.v)};
+                },
+                uvBuf);
+            std::lock_guard<std::mutex> lock(windFieldMutex);
+            pendingWindFieldUV = std::move(uvBuf);
+            windFieldDirty = true;
+        };
 
     struct DatasetEntry {
         std::string displayName;
@@ -1101,6 +1333,34 @@ int main(int argc, char *argv[]) {
              "Baseline: DEM Shadow Clear-Sky + 3-Layer Cloud + Kt Kriging", "",
              BaselineMode::SolarClearSky, solarDs, solarDs});
 
+        auto windDs = std::make_shared<MultiVarDataset>(
+            stationPool, WeatherVar::WindSpeed);
+        datasetRegistry.push_back(
+            {"Wind (Ground + Vector Streamlines)",
+             "Baseline: 1 km Wind Log-Ratio + Hybrid Polar-Vector Streamlines",
+             "", BaselineMode::WindLogRatio, windDs, windDs});
+
+        auto pressDs = std::make_shared<MultiVarDataset>(
+            stationPool, WeatherVar::Pressure);
+        datasetRegistry.push_back(
+            {"Atmospheric Pressure (MSLP)",
+             "Baseline: WMO Hypsometric MSLP + Zonal/S2-Tide Anomaly Kriging",
+             "", BaselineMode::PressureMslp, pressDs, pressDs});
+
+        auto humDs = std::make_shared<MultiVarDataset>(
+            stationPool, WeatherVar::Humidity);
+        datasetRegistry.push_back(
+            {"Relative Humidity (CHELSA + Td)",
+             "Baseline: CHELSA hurs (1 km) + Dew-Point Td Kriging", "",
+             BaselineMode::HumidityRh, humDs, humDs});
+
+        auto precipDs = std::make_shared<MultiVarDataset>(
+            stationPool, WeatherVar::Precip);
+        datasetRegistry.push_back(
+            {"Precipitation Rate (CHELSA + Orographic)",
+             "Baseline: CHELSA pr (1 km) + Hurdle Log-Ratio Kriging", "",
+             BaselineMode::Precipitation, precipDs, precipDs});
+
         auto cloudDs = std::make_shared<CloudDataset>(cloudBaseline);
         datasetRegistry.push_back(
             {"Cloud Cover (NWP 3-Layer)",
@@ -1122,6 +1382,14 @@ int main(int argc, char *argv[]) {
             controls.datasetShortLabels.push_back("Temperature");
         } else if (entry.baselineMode == BaselineMode::SolarClearSky) {
             controls.datasetShortLabels.push_back("Solar");
+        } else if (entry.baselineMode == BaselineMode::WindLogRatio) {
+            controls.datasetShortLabels.push_back("Wind");
+        } else if (entry.baselineMode == BaselineMode::PressureMslp) {
+            controls.datasetShortLabels.push_back("Pressure");
+        } else if (entry.baselineMode == BaselineMode::HumidityRh) {
+            controls.datasetShortLabels.push_back("Humidity");
+        } else if (entry.baselineMode == BaselineMode::Precipitation) {
+            controls.datasetShortLabels.push_back("Precip");
         } else if (entry.baselineMode == BaselineMode::CloudCover) {
             controls.datasetShortLabels.push_back("Clouds");
         } else {
@@ -1169,6 +1437,9 @@ int main(int argc, char *argv[]) {
         cfg.chelsa = chelsaBaseline;
         cfg.wind = windBaseline;
         cfg.cloud = cloudBaseline;
+        cfg.pressure = pressureBaseline;
+        cfg.humidity = humidityBaseline;
+        cfg.precip = precipBaseline;
         cfg.timestampSec = tsSec;
         cfg.solarTerrainTilted = controls.solarTerrainTilted;
         cfg.solarUseCloudBaseline = controls.solarUseCloudBaseline;
@@ -1410,7 +1681,8 @@ int main(int argc, char *argv[]) {
             auto samples = buildDetrendedSamples(
                 pts, entry.baselineMode, chelsaBaseline, windBaseline, nowTs,
                 true, nullptr, elevationService, cloudBaseline,
-                controls.solarUseCloudBaseline, &fittedRho);
+                controls.solarUseCloudBaseline, &fittedRho, humidityBaseline,
+                precipBaseline);
             applySpatialMadQc(samples, entry.baselineMode);
             if (loadGen.load(std::memory_order_acquire) != gen) {
                 continue;
@@ -1510,6 +1782,9 @@ int main(int argc, char *argv[]) {
             }
 
             dataOverlay.triggerGlobalRebuild(model, elevationService, baseCfg);
+            if (entry.baselineMode == BaselineMode::WindLogRatio) {
+                rebuildWindParticles(model, nowTs, baseCfg.windHubHeight100m);
+            }
         }
     });
 
@@ -1741,7 +2016,8 @@ int main(int argc, char *argv[]) {
             auto mergedSamples = buildDetrendedSamples(
                 mergedRaw, req.baseCfg.mode, chelsaBaseline, windBaseline,
                 req.ts, true, &fineBounds, elevationService, cloudBaseline,
-                req.baseCfg.solarUseCloudBaseline, &vpRho);
+                req.baseCfg.solarUseCloudBaseline, &vpRho, humidityBaseline,
+                precipBaseline);
             applySpatialMadQc(mergedSamples, req.baseCfg.mode);
             if (mergedSamples.empty()) {
                 auto rawCopy = std::make_shared<std::vector<DataPoint>>(
@@ -1825,6 +2101,10 @@ int main(int argc, char *argv[]) {
 
             dataOverlay.triggerGlobalRebuild(refined, elevationService,
                                              req.baseCfg);
+            if (req.baseCfg.mode == BaselineMode::WindLogRatio) {
+                rebuildWindParticles(refined, req.ts,
+                                     req.baseCfg.windHubHeight100m);
+            }
         }
     });
 
@@ -2088,7 +2368,8 @@ int main(int argc, char *argv[]) {
                         mergedPts, req.baseCfg.mode, chelsaBaseline,
                         windBaseline, req.ts, false, &localBounds,
                         elevationService, cloudBaseline,
-                        req.baseCfg.solarUseCloudBaseline, &localRho);
+                        req.baseCfg.solarUseCloudBaseline, &localRho,
+                        humidityBaseline, precipBaseline);
                     applySpatialMadQc(localSamples, req.baseCfg.mode);
                 }
                 if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
@@ -4839,6 +5120,26 @@ int main(int argc, char *argv[]) {
                 }
             }
             dataOverlay.uploadPending(cmd);
+            {
+                std::vector<float> uploadUV;
+                {
+                    std::lock_guard<std::mutex> lock(windFieldMutex);
+                    if (windFieldDirty &&
+                        pendingWindFieldUV.size() == 256u * 128u * 2u) {
+                        uploadUV.swap(pendingWindFieldUV);
+                        windFieldDirty = false;
+                    }
+                }
+                if (!uploadUV.empty()) {
+                    windParticles.uploadWindField(cmd, 256, 128,
+                                                  uploadUV.data());
+                }
+            }
+            if (currentBaselineMode == BaselineMode::WindLogRatio &&
+                windParticles.hasWindField()) {
+                windParticles.update(
+                    cmd, static_cast<float>(std::clamp(dt, 0.001, 0.05)));
+            }
 
             // 0b. Viewport-adaptive ground-station refinement (GHCNh / BrightSky)
             if (currentDataset && currentDataset->supportsViewportRefinement() &&
@@ -5169,6 +5470,12 @@ int main(int argc, char *argv[]) {
             SDL_BindGPUFragmentSamplers(pass, 0, fragSamplers, 5);
             SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
 
+            if (currentBaselineMode == BaselineMode::WindLogRatio &&
+                windParticles.hasWindField()) {
+                windParticles.draw(pass, cmd, camera,
+                                   static_cast<float>(aspect), 0.85f);
+            }
+
             labelRenderer.draw(pass, cmd, static_cast<float>(logicalW),
                                static_cast<float>(logicalH));
 
@@ -5233,6 +5540,7 @@ int main(int argc, char *argv[]) {
 
     SDL_WaitForGPUIdle(device);
     ui.destroy();
+    windParticles.destroy();
     dataOverlay.destroy();
     SDL_ReleaseGPUTransferBuffer(device, hudTransfer);
     SDL_ReleaseGPUBuffer(device, hudVertexBuffer);

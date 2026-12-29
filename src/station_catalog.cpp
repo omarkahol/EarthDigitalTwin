@@ -245,6 +245,14 @@ bool StationCatalog::fetchWithBackfill(double latDeg, double lonDeg,
         case WeatherVar::WindSpeed:
             return obs.windSpeedMs.has_value() &&
                    std::isfinite(*obs.windSpeedMs);
+        case WeatherVar::Pressure:
+            return obs.pressureHpa.has_value() &&
+                   std::isfinite(*obs.pressureHpa);
+        case WeatherVar::Humidity:
+            return obs.humidityPct.has_value() &&
+                   std::isfinite(*obs.humidityPct);
+        case WeatherVar::Precip:
+            return obs.precipMmH.has_value() && std::isfinite(*obs.precipMmH);
         }
         return false;
     };

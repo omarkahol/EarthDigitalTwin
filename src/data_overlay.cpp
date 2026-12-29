@@ -179,6 +179,62 @@ void DataOverlay::reconstructPixel(const OverlayBaselineConfig &baseline,
         outStd = static_cast<float>(rec.stdDev);
         return;
     }
+    case BaselineMode::PressureMslp: {
+        const double tempC =
+            baseline.chelsa
+                ? (useCoarse
+                       ? baseline.chelsa->sampleCoarseAtTimestamp(
+                             latDeg, lonDeg, baseline.timestampSec, elevM)
+                       : baseline.chelsa->sampleAtTimestamp(
+                             latDeg, lonDeg, baseline.timestampSec, elevM))
+                : ChelsaBaseline::fallbackTempC(latDeg, elevM);
+        const PressureReconstruction rec = PressureBaseline::reconstruct(
+            rawRes.mean, rawRes.stdDev, latDeg, lonDeg, elevM,
+            baseline.timestampSec, tempC, 50.0);
+        outMean = static_cast<float>(rec.mslpHpa);
+        outStd = static_cast<float>(rec.mslpStdHpa);
+        return;
+    }
+    case BaselineMode::HumidityRh: {
+        const double tempC =
+            baseline.chelsa
+                ? (useCoarse
+                       ? baseline.chelsa->sampleCoarseAtTimestamp(
+                             latDeg, lonDeg, baseline.timestampSec, elevM)
+                       : baseline.chelsa->sampleAtTimestamp(
+                             latDeg, lonDeg, baseline.timestampSec, elevM))
+                : ChelsaBaseline::fallbackTempC(latDeg, elevM);
+        const double baseTd =
+            baseline.humidity
+                ? (useCoarse
+                       ? baseline.humidity->sampleDewPointCCoarseAtTimestamp(
+                             latDeg, lonDeg, baseline.timestampSec, elevM)
+                       : baseline.humidity->sampleDewPointCAtTimestamp(
+                             latDeg, lonDeg, baseline.timestampSec, elevM))
+                : HumidityBaseline::fallbackDewPointC(latDeg, elevM);
+        const HumidityReconstruction rec = HumidityBaseline::reconstruct(
+            tempC, 0.0, baseTd + rawRes.mean, rawRes.stdDev);
+        outMean = static_cast<float>(rec.rhPct);
+        outStd = static_cast<float>(rec.rhStdPct);
+        return;
+    }
+    case BaselineMode::Precipitation: {
+        const double climMmH =
+            baseline.precip
+                ? (useCoarse
+                       ? baseline.precip->sampleCoarseClimatologyAtTimestamp(
+                             latDeg, lonDeg, baseline.timestampSec)
+                       : baseline.precip->sampleClimatologyAtTimestamp(
+                             latDeg, lonDeg, baseline.timestampSec))
+                : PrecipBaseline::fallbackClimatologyMmH(latDeg);
+        const double pClim = PrecipBaseline::climatologicalPop(climMmH);
+        const double wetBase = PrecipBaseline::climatologicalWetRateMmH(climMmH);
+        const PrecipReconstruction rec = PrecipBaseline::reconstructHurdle(
+            0.0, 0.0, pClim, rawRes.mean, rawRes.stdDev, wetBase);
+        outMean = static_cast<float>(std::max(0.0, rec.expectedMmH));
+        outStd = static_cast<float>(rec.stdDevMmH);
+        return;
+    }
     case BaselineMode::None:
     default:
         outMean = static_cast<float>(rawRes.mean);

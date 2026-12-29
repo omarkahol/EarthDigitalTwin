@@ -6,7 +6,10 @@
 #include "dataset.hpp"
 #include "elevation.hpp"
 #include "hud.hpp"
+#include "humidity_baseline.hpp"
 #include "kriging.hpp"
+#include "precip_baseline.hpp"
+#include "pressure_baseline.hpp"
 #include "solar_baseline.hpp"
 #include "wind_baseline.hpp"
 
@@ -28,6 +31,9 @@ enum class BaselineMode {
     SolarClearSky,
     WindLogRatio,
     CloudCover,
+    PressureMslp,
+    HumidityRh,
+    Precipitation,
 };
 
 struct OverlayBaselineConfig {
@@ -35,6 +41,9 @@ struct OverlayBaselineConfig {
     std::shared_ptr<const ChelsaBaseline> chelsa;
     std::shared_ptr<const WindBaseline> wind;
     std::shared_ptr<const CloudBaseline> cloud;
+    std::shared_ptr<const PressureBaseline> pressure;
+    std::shared_ptr<const HumidityBaseline> humidity;
+    std::shared_ptr<const PrecipBaseline> precip;
     int64_t timestampSec{0};
     bool solarTerrainTilted{true};
     bool solarUseCloudBaseline{true};
