@@ -391,8 +391,9 @@ void testLogNormalAndHurdleMoments() {
 
         const WindReconstruction wRec =
             WindBaseline::fromLogRatio(muR, sigR, u10, u100, true);
-        const double median100 =
-            std::max(0.0, u100 * std::exp(muR) - 0.2 * (u100 / u10));
+        const double median100 = std::max(
+            0.0, u100 * std::exp(muR) -
+                     WindBaseline::kLogRatioEpsMs * (u100 / u10));
         FORENSIC_CHECK(wRec.mean > median100);
         FORENSIC_CHECK(wRec.ci95Low >= 0.0);
 
@@ -400,7 +401,7 @@ void testLogNormalAndHurdleMoments() {
         std::normal_distribution<double> norm(muR, sigR);
         double sum = 0.0, sum2 = 0.0;
         int inside = 0;
-        const double offset = 0.2 * (u100 / u10);
+        const double offset = WindBaseline::kLogRatioEpsMs * (u100 / u10);
         for (int i = 0; i < kDraws; ++i) {
             const double v = std::max(0.0, u100 * std::exp(norm(rng)) - offset);
             sum += v;
