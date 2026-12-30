@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace {
@@ -213,6 +214,141 @@ void testMountainLapseAndColdFrontRegressions() {
     std::cout << "[PASS] Regressions H1/H2 (no mountain Td double-lapse, cold-front T+sigmaT coupling)\n";
 }
 
+void testCorrelatedReconstructAndEmpiricalCorrelation() {
+    // 1. Correlated bivariate normal (T, Td) Monte Carlo verification (20,000 draws)
+    {
+        constexpr int kDraws = 20000;
+        const double muT = 22.0, sigT = 0.9;
+        const double muTd = 13.0, sigTd = 0.8;
+        const double corrTTd = 0.75;
+
+        const auto recUncorr = HumidityBaseline::reconstructCorrelated(
+            muT, sigT, muTd, sigTd, 0.0);
+        const auto recCorr = HumidityBaseline::reconstructCorrelated(
+            muT, sigT, muTd, sigTd, corrTTd);
+
+        assert(recCorr.rhStdPct < recUncorr.rhStdPct);
+
+        std::mt19937_64 rng(4242ULL);
+        std::normal_distribution<double> norm(0.0, 1.0);
+        const double c = std::sqrt(1.0 - corrTTd * corrTTd);
+
+        double sumRh = 0.0;
+        double sumRh2 = 0.0;
+        int insideCi = 0;
+        for (int i = 0; i < kDraws; ++i) {
+            const double z1 = norm(rng);
+            const double z2 = norm(rng);
+            const double tDraw = muT + sigT * z1;
+            const double tdDraw = muTd + sigTd * (corrTTd * z1 + c * z2);
+            const double rhDraw =
+                HumidityBaseline::rhFromTempDewPoint(tDraw, tdDraw);
+            sumRh += rhDraw;
+            sumRh2 += rhDraw * rhDraw;
+            if (rhDraw >= recCorr.ci95RhLow && rhDraw <= recCorr.ci95RhHigh) {
+                ++insideCi;
+            }
+        }
+        const double mcMean = sumRh / kDraws;
+        const double mcStd =
+            std::sqrt(std::max(0.0, sumRh2 / kDraws - mcMean * mcMean));
+        const double coverage = static_cast<double>(insideCi) / kDraws;
+
+        assert(std::abs(recCorr.rhStdPct - mcStd) < 0.35);
+        assert(coverage >= 0.93 && coverage <= 0.97);
+    }
+
+    // 2. Near-saturation truncated-normal variance reduction (Td approaching T)
+    {
+        constexpr int kDraws = 20000;
+        const double muT = 15.0, sigT = 0.8;
+        const double muTd = 14.8, sigTd = 0.8;
+        const double corrTTd = 0.60;
+
+        const auto recUnreduced = HumidityBaseline::reconstruct(
+            muT, sigT, muTd, sigTd, 1013.25, corrTTd);
+        const auto recNearSat = HumidityBaseline::reconstructCorrelated(
+            muT, sigT, muTd, sigTd, corrTTd);
+
+        assert(recNearSat.rhStdPct < recUnreduced.rhStdPct);
+        assert(recNearSat.ci95RhLow >= 0.0 && recNearSat.ci95RhHigh <= 100.0);
+        assert(recNearSat.ci95RhLow <= recNearSat.rhPct &&
+               recNearSat.rhPct <= recNearSat.ci95RhHigh);
+
+        std::mt19937_64 rng(7777ULL);
+        std::normal_distribution<double> norm(0.0, 1.0);
+        const double c = std::sqrt(1.0 - corrTTd * corrTTd);
+        double sumRh = 0.0;
+        double sumRh2 = 0.0;
+        for (int i = 0; i < kDraws; ++i) {
+            const double z1 = norm(rng);
+            const double z2 = norm(rng);
+            const double tDraw = muT + sigT * z1;
+            const double tdDraw = muTd + sigTd * (corrTTd * z1 + c * z2);
+            const double rhDraw =
+                HumidityBaseline::rhFromTempDewPoint(tDraw, tdDraw);
+            sumRh += rhDraw;
+            sumRh2 += rhDraw * rhDraw;
+        }
+        const double mcMean = sumRh / kDraws;
+        const double mcStd =
+            std::sqrt(std::max(0.0, sumRh2 / kDraws - mcMean * mcMean));
+        assert(std::abs(recNearSat.rhStdPct - mcStd) < 0.5);
+    }
+
+    // 3. Empirical (T, Td) residual correlation estimator
+    {
+        std::vector<KrigingSample> tSmall, tdSmall;
+        for (int i = 0; i < 10; ++i) {
+            KrigingSample ts, ds;
+            ts.stationId = "ST_" + std::to_string(i);
+            ds.stationId = ts.stationId;
+            ts.timestampSec = 1700000000LL;
+            ds.timestampSec = 1700000000LL;
+            ts.value = static_cast<double>(i);
+            ds.value = static_cast<double>(i);
+            tSmall.push_back(ts);
+            tdSmall.push_back(ds);
+        }
+        assert(std::abs(HumidityBaseline::estimateTempTdCorrelation(tSmall, tdSmall) - 0.65) < 1e-12);
+
+        // 40 co-located pairs with known positive correlation, plus clamping checks
+        std::vector<KrigingSample> tSamps, tdSamps, tdNeg, tdPerfect;
+        std::mt19937_64 rng(12345ULL);
+        std::normal_distribution<double> norm(0.0, 1.0);
+        const double trueRho = 0.72;
+        const double c = std::sqrt(1.0 - trueRho * trueRho);
+        for (int i = 0; i < 40; ++i) {
+            const double z1 = norm(rng);
+            const double z2 = norm(rng);
+            KrigingSample ts, ds, dn, dp;
+            ts.stationId = "OBS_" + std::to_string(i);
+            ds.stationId = ts.stationId;
+            dn.stationId = ts.stationId;
+            dp.stationId = ts.stationId;
+            ts.timestampSec = 1700000000LL + i * 3600LL;
+            ds.timestampSec = ts.timestampSec;
+            dn.timestampSec = ts.timestampSec;
+            dp.timestampSec = ts.timestampSec;
+            ts.value = z1;
+            ds.value = trueRho * z1 + c * z2;
+            dn.value = -z1;
+            dp.value = 1.5 * z1;
+            tSamps.push_back(ts);
+            tdSamps.push_back(ds);
+            tdNeg.push_back(dn);
+            tdPerfect.push_back(dp);
+        }
+        const double estRho =
+            HumidityBaseline::estimateTempTdCorrelation(tSamps, tdSamps);
+        assert(estRho >= 0.45 && estRho <= 0.90);
+        assert(std::abs(HumidityBaseline::estimateTempTdCorrelation(tSamps, tdNeg) - 0.0) < 1e-12);
+        assert(std::abs(HumidityBaseline::estimateTempTdCorrelation(tSamps, tdPerfect) - 0.90) < 1e-12);
+    }
+
+    std::cout << "[PASS] Correlated (T, Td) UQ propagation (MC 20k) & empirical correlation\n";
+}
+
 } // namespace
 
 int main() {
@@ -222,6 +358,7 @@ int main() {
     testSanitizeAndQcRules();
     testSyntheticTdKrigingAndSpatialMadQc();
     testMountainLapseAndColdFrontRegressions();
+    testCorrelatedReconstructAndEmpiricalCorrelation();
     std::cout << "ALL HUMIDITY BASELINE TESTS PASSED!\n";
     return 0;
 }

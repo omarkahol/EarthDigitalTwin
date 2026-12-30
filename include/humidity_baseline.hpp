@@ -131,6 +131,20 @@ class HumidityBaseline {
                                               double pressureHpa = 1013.25,
                                               double tempTdCorr = 0.35);
 
+    // Correlated (T, Td) psychrometric UQ propagation with corrTTd in [0.0, 0.95]
+    // and truncated/censored-normal near-saturation variance reduction when
+    // tdMeanC approaches tempC.
+    static HumidityReconstruction reconstructCorrelated(
+        double tempC, double tempStdC, double tdMeanC, double tdStdC,
+        double corrTTd, double pressureHpa = 1013.25);
+
+    // Empirical Pearson correlation rho_{T, Td} in [0.0, 0.90] estimated from
+    // co-located station-timestamp (T, Td) residual pairs (defaults to 0.65
+    // when fewer than 12 matched pairs are available).
+    static double estimateTempTdCorrelation(
+        const std::vector<KrigingSample> &tempSamps,
+        const std::vector<KrigingSample> &tdSamps);
+
     // ---- Station QC, Noise Tiers & Variogram Priors ----
 
     // Default dew-point observation noise std (deg C) by provider QualityTier.

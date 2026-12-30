@@ -4,6 +4,8 @@
 #include <cmath>
 #include <iomanip>
 #include <sstream>
+#include <unordered_map>
+#include <utility>
 
 namespace {
 
@@ -171,6 +173,139 @@ HumidityReconstruction HumidityBaseline::reconstruct(double tempC,
     rec.ci95RhHigh =
         std::clamp(rec.rhPct * std::exp(1.96 * stdLogRh), 0.0, 100.0);
     return rec;
+}
+
+HumidityReconstruction HumidityBaseline::reconstructCorrelated(
+    double tempC, double tempStdC, double tdMeanC, double tdStdC,
+    double corrTTd, double pressureHpa) {
+    HumidityReconstruction rec;
+    rec.tempC = tempC;
+    rec.dewPointC = std::min(tdMeanC, tempC);
+    rec.dewPointStdC = std::max(0.0, tdStdC);
+
+    rec.rhPct = rhFromTempDewPoint(rec.tempC, rec.dewPointC);
+    rec.vpdHpa = vpdHpa(rec.tempC, rec.dewPointC);
+    rec.specificHumidityKgKg = specificHumidity(rec.dewPointC, pressureHpa);
+    rec.lclMeters = lclMeters(rec.tempC, rec.dewPointC);
+
+    const double sT = std::max(0.0, tempStdC);
+    const double sTd = rec.dewPointStdC;
+    const double rho = std::clamp(corrTTd, 0.0, 0.95);
+
+    const double dTdDenom = std::max(1.0, kBWaterC + rec.dewPointC);
+    const double dTDenom = std::max(1.0, kBWaterC + rec.tempC);
+    const double jTd = (kAWater * kBWaterC) / (dTdDenom * dTdDenom);
+    const double jT = -(kAWater * kBWaterC) / (dTDenom * dTDenom);
+
+    const double varLogRhRaw = std::max(
+        0.0, jT * jT * sT * sT + jTd * jTd * sTd * sTd +
+                 2.0 * rho * jT * jTd * sT * sTd);
+    const double stdLogRhRaw = std::sqrt(varLogRhRaw);
+
+    double stdLogRh = stdLogRhRaw;
+    if (stdLogRhRaw > 1e-12) {
+        // Near-saturation censored/truncated-normal variance reduction:
+        // ln(RH/100) <= 0 imposes upper bound alpha = -mu_lnRH / sigma_lnRH.
+        const double muLogRh =
+            (kAWater * tdMeanC) / std::max(1.0, kBWaterC + tdMeanC) -
+            (kAWater * tempC) / std::max(1.0, kBWaterC + tempC);
+        const double alpha = -muLogRh / stdLogRhRaw;
+        if (alpha < 6.0) {
+            constexpr double kInvSqrt2Pi = 0.39894228040143267794;
+            constexpr double kInvSqrt2 = 0.70710678118654752440;
+            const double phi = kInvSqrt2Pi * std::exp(-0.5 * alpha * alpha);
+            const double bigPhi = 0.5 * std::erfc(-alpha * kInvSqrt2);
+            const double factor = std::clamp(
+                alpha * alpha * bigPhi * (1.0 - bigPhi) + bigPhi - phi * phi -
+                    alpha * phi * (2.0 * bigPhi - 1.0),
+                0.0, 1.0);
+            stdLogRh = std::sqrt(varLogRhRaw * factor);
+        }
+    }
+
+    rec.rhStdPct = std::clamp(rec.rhPct * stdLogRh, 0.0, 50.0);
+    rec.ci95RhLow =
+        std::clamp(rec.rhPct * std::exp(-1.96 * stdLogRh), 0.0, 100.0);
+    rec.ci95RhHigh =
+        std::clamp(rec.rhPct * std::exp(1.96 * stdLogRh), 0.0, 100.0);
+    return rec;
+}
+
+double HumidityBaseline::estimateTempTdCorrelation(
+    const std::vector<KrigingSample> &tempSamps,
+    const std::vector<KrigingSample> &tdSamps) {
+    constexpr double kDefaultCorr = 0.65;
+    constexpr size_t kMinMatchedPairs = 12;
+
+    if (tempSamps.size() < kMinMatchedPairs ||
+        tdSamps.size() < kMinMatchedPairs) {
+        return kDefaultCorr;
+    }
+
+    auto makeKey = [](const KrigingSample &s) -> std::string {
+        if (!s.stationId.empty()) {
+            return "id:" + s.stationId + "@" +
+                   std::to_string(s.timestampSec);
+        }
+        const long long latQ = std::llround(s.latDeg * 1e4);
+        const long long lonQ = std::llround(s.lonDeg * 1e4);
+        return "ll:" + std::to_string(latQ) + "," + std::to_string(lonQ) +
+               "@" + std::to_string(s.timestampSec);
+    };
+
+    std::unordered_map<std::string, double> tempByKey;
+    tempByKey.reserve(tempSamps.size());
+    for (const auto &ts : tempSamps) {
+        if (std::isfinite(ts.value)) {
+            tempByKey.emplace(makeKey(ts), ts.value);
+        }
+    }
+
+    std::vector<std::pair<double, double>> pairs;
+    pairs.reserve(std::min(tempSamps.size(), tdSamps.size()));
+    for (const auto &ds : tdSamps) {
+        if (!std::isfinite(ds.value)) {
+            continue;
+        }
+        auto it = tempByKey.find(makeKey(ds));
+        if (it != tempByKey.end()) {
+            pairs.emplace_back(it->second, ds.value);
+        }
+    }
+
+    if (pairs.size() < kMinMatchedPairs) {
+        return kDefaultCorr;
+    }
+
+    double sumT = 0.0;
+    double sumTd = 0.0;
+    for (const auto &[t, td] : pairs) {
+        sumT += t;
+        sumTd += td;
+    }
+    const double n = static_cast<double>(pairs.size());
+    const double meanT = sumT / n;
+    const double meanTd = sumTd / n;
+
+    double cov = 0.0;
+    double varT = 0.0;
+    double varTd = 0.0;
+    for (const auto &[t, td] : pairs) {
+        const double dt = t - meanT;
+        const double dtd = td - meanTd;
+        cov += dt * dtd;
+        varT += dt * dt;
+        varTd += dtd * dtd;
+    }
+
+    if (!(varT > 1e-12) || !(varTd > 1e-12)) {
+        return kDefaultCorr;
+    }
+    const double rho = cov / std::sqrt(varT * varTd);
+    if (!std::isfinite(rho)) {
+        return kDefaultCorr;
+    }
+    return std::clamp(rho, 0.0, 0.90);
 }
 
 double HumidityBaseline::defaultTdNoiseStd(QualityTier qt) {

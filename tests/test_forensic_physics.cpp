@@ -138,6 +138,70 @@ void testPsychrometricsAndMonteCarloUQ() {
         FORENSIC_CHECK(recSat.ci95RhLow >= 0.0 && recSat.ci95RhHigh <= 100.0);
         FORENSIC_CHECK(recSat.ci95RhLow <= recSat.rhPct &&
                recSat.rhPct <= recSat.ci95RhHigh);
+
+        const auto recSatCorr = HumidityBaseline::reconstructCorrelated(
+            15.0, 0.7, 14.8, 0.7, 0.65);
+        FORENSIC_CHECK(recSatCorr.rhStdPct < recSat.rhStdPct);
+        FORENSIC_CHECK(recSatCorr.ci95RhLow >= 0.0 &&
+                       recSatCorr.ci95RhHigh <= 100.0);
+    }
+
+    // 1e. Correlated (T, Td) Monte Carlo verification (20,000 draws) for
+    //     reconstructCorrelated + estimateTempTdCorrelation
+    {
+        constexpr int kDraws = 20000;
+        const double muT = 20.0, sigT = 0.85;
+        const double muTd = 11.0, sigTd = 0.75;
+        const double corrTTd = 0.70;
+
+        const auto recUncorr = HumidityBaseline::reconstructCorrelated(
+            muT, sigT, muTd, sigTd, 0.0);
+        const auto recCorr = HumidityBaseline::reconstructCorrelated(
+            muT, sigT, muTd, sigTd, corrTTd);
+        FORENSIC_CHECK(recCorr.rhStdPct < recUncorr.rhStdPct);
+
+        std::mt19937_64 rng(2026ULL);
+        std::normal_distribution<double> norm(0.0, 1.0);
+        const double c = std::sqrt(1.0 - corrTTd * corrTTd);
+
+        double sumRh = 0.0;
+        double sumRh2 = 0.0;
+        int insideCi = 0;
+        for (int i = 0; i < kDraws; ++i) {
+            const double z1 = norm(rng);
+            const double z2 = norm(rng);
+            const double tDraw = muT + sigT * z1;
+            const double tdDraw = muTd + sigTd * (corrTTd * z1 + c * z2);
+            const double rhDraw =
+                HumidityBaseline::rhFromTempDewPoint(tDraw, tdDraw);
+            sumRh += rhDraw;
+            sumRh2 += rhDraw * rhDraw;
+            if (rhDraw >= recCorr.ci95RhLow && rhDraw <= recCorr.ci95RhHigh) {
+                ++insideCi;
+            }
+        }
+        const double mcMean = sumRh / kDraws;
+        const double mcStd =
+            std::sqrt(std::max(0.0, sumRh2 / kDraws - mcMean * mcMean));
+        const double coverage = static_cast<double>(insideCi) / kDraws;
+
+        FORENSIC_CHECK(std::abs(recCorr.rhStdPct - mcStd) < 0.35);
+        FORENSIC_CHECK(coverage >= 0.93 && coverage <= 0.97);
+
+        // Empirical correlation estimator: < 12 pairs -> 0.65 default
+        std::vector<KrigingSample> tS, tdS;
+        for (int i = 0; i < 8; ++i) {
+            KrigingSample a, b;
+            a.stationId = "S" + std::to_string(i);
+            b.stationId = a.stationId;
+            a.timestampSec = 1000;
+            b.timestampSec = 1000;
+            a.value = static_cast<double>(i);
+            b.value = static_cast<double>(i);
+            tS.push_back(a);
+            tdS.push_back(b);
+        }
+        FORENSIC_CHECK(std::abs(HumidityBaseline::estimateTempTdCorrelation(tS, tdS) - 0.65) < 1e-12);
     }
 
     std::cout << "[PASS] Psychrometrics, thermodynamics & Monte Carlo sigma_RH UQ\n";
