@@ -1568,11 +1568,19 @@ LoocvMetrics LocalKriging::evaluateSpatioTemporalLOOCV(
     }
 
     const double invN = 1.0 / static_cast<double>(n);
+    // Re-evaluate empirical 95% CI coverage with conformalScale_ applied so
+    // reported LOOCV coverage reflects the calibrated predictive intervals.
+    size_t calibratedInsideCi95 = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (absZ[i] <= 1.96 * conformalScale_) {
+            ++calibratedInsideCi95;
+        }
+    }
     out.nEval = static_cast<int>(n);
     out.rmse = std::sqrt(sumSq * invN);
     out.mae = sumAbs * invN;
     out.bias = sumBias * invN;
-    out.ci95Coverage = static_cast<double>(insideCi95) * invN;
+    out.ci95Coverage = static_cast<double>(calibratedInsideCi95) * invN;
     out.meanZ2 = sumZ2 * invN;
     out.valid = true;
     return out;
@@ -1788,7 +1796,7 @@ KrigingResult LocalKriging::solveLocalSystem(
         double sumWeightedRatio = 0.0;
         const double localPredRes = skMean + trendMeanAdj;
         for (size_t i = 0; i < m; ++i) {
-            const double w = std::clamp(kStar[i] / sill, 0.0, 1.0);
+            const double w = std::clamp(kStar[i] / std::max(sill, 1e-12), 0.0, 1.0);
             const double elevAdj =
                 elevPrior_.enabled ? (elevKm[i] - queryElevKm) * deltaBeta : 0.0;
             const double r = residuals[i] - (localPredRes + elevAdj);
@@ -1796,14 +1804,13 @@ KrigingResult LocalKriging::solveLocalSystem(
                 (i < sampleNoiseVar.size()) ? std::max(0.0, sampleNoiseVar[i])
                                             : 0.0;
             const double priorVar = std::max(
-                1e-12, sill + nugget + extraVar + (sill - skVar) -
-                           2.0 * kStar[i]);
+                1e-12, sill * (1.0 - w * w) + nugget + extraVar);
             sumW += w;
             sumWeightedRatio += w * (r * r) / priorVar;
         }
-        constexpr double kNu0 = 6.0;
+        constexpr double kNu0 = 10.0;
         heteroScale = std::clamp(
-            std::sqrt((kNu0 + sumWeightedRatio) / (kNu0 + sumW)), 0.65, 1.80);
+            std::sqrt((kNu0 + sumWeightedRatio) / (kNu0 + sumW)), 0.65, 1.45);
     }
 
     const double stdDev =
