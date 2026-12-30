@@ -802,9 +802,12 @@ PrecipQcStats filterPrecipOutliers(std::vector<PrecipObservation> &obs,
                 }
             }
             if (totalNbrs >= 4 && dryNbrs == totalNbrs) {
-                // If L1 radar/NWP confirms rain here, preserve as isolated
-                // convective cell with Huber noise inflation; else reject.
-                if (o.l1SupportMmH >= 0.2) {
+                // If L1 radar/NWP confirms rain here, or if this is an official
+                // gauge in a plausible convective range (<= 120 mm/h) with no
+                // L1 data available, preserve with Huber noise inflation.
+                if (o.l1SupportMmH >= 0.2 ||
+                    (o.isOfficial && o.l1SupportMmH < 0.0 &&
+                     o.rateMmH <= 120.0)) {
                     bounded[i].noiseVar = std::max(bounded[i].noiseVar * 2.5, 0.5);
                     ++stats.huberInflated;
                 } else {

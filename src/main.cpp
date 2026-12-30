@@ -9,6 +9,7 @@
 #include "hud.hpp"
 #include "humidity_baseline.hpp"
 #include "kriging.hpp"
+#include "kriging_pipeline.hpp"
 #include "label_renderer.hpp"
 #include "map_style.hpp"
 #include "mini_json.hpp"
@@ -138,443 +139,6 @@ std::string loadTextFile(const std::string &path) {
     std::ostringstream ss;
     ss << file.rdbuf();
     return ss.str();
-}
-
-// Detrends physical observations into Kriging latent space (CHELSA anomaly,
-// Solar clearness index K_t, or Wind log-ratio r).
-std::vector<KrigingSample> buildDetrendedSamples(
-    const std::vector<DataPoint> &pts, BaselineMode mode,
-    const std::shared_ptr<const ChelsaBaseline> &chelsa,
-    const std::shared_ptr<const WindBaseline> &wind, int64_t fallbackTimestamp,
-    bool useCoarseGlobal = true,
-    const GeoBounds *fineBounds = nullptr,
-    const std::shared_ptr<ElevationService> &elevation = nullptr,
-    const std::shared_ptr<const CloudBaseline> &cloud = nullptr,
-    bool solarUseCloud = false, double *outCloudRho = nullptr,
-    const std::shared_ptr<const HumidityBaseline> &humidity = nullptr,
-    const std::shared_ptr<const PrecipBaseline> &precip = nullptr) {
-    std::vector<KrigingSample> out;
-    if (pts.empty()) {
-        return out;
-    }
-
-    if (mode == BaselineMode::None) {
-        out.reserve(pts.size());
-        for (const auto &p : pts) {
-            out.push_back({p.latDeg, p.lonDeg, p.elevationM, p.value,
-                           p.timestampSec, p.stationId, p.noiseVar});
-        }
-        return out;
-    }
-
-    if (mode == BaselineMode::SolarClearSky) {
-        out.reserve(pts.size());
-        constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
-        struct SolarPre {
-            double lat;
-            double lon;
-            double elev;
-            int64_t ts;
-            double ktObs;
-            double ktCloud;
-            bool hasCloud;
-            double noiseVar;
-            uint8_t qTier;
-            std::string stationId;
-        };
-        struct OfficialRef {
-            double lat;
-            double lon;
-            double ktObs;
-        };
-        std::vector<SolarPre> pre;
-        pre.reserve(pts.size());
-        std::vector<OfficialRef> officialRefs;
-        std::unordered_map<std::string, HorizonProfile> stationHorizons;
-        std::unordered_map<std::string, double> stationElevs;
-
-        for (const auto &p : pts) {
-            const int64_t ts =
-                (p.timestampSec > 0) ? p.timestampSec : fallbackTimestamp;
-            const SolarAngles sun =
-                computeSolarAngles(p.latDeg, p.lonDeg, ts);
-            if (sun.elevRad < 5.0 * kDegToRad) {
-                continue; // exclude twilight observations to prevent 0/0 K_t blowup
-            }
-            double stElev = p.elevationM;
-            if (elevation && std::abs(stElev) < 0.5) {
-                if (!p.stationId.empty()) {
-                    auto [it, ins] = stationElevs.emplace(p.stationId, 0.0);
-                    if (ins) {
-                        it->second = std::max(
-                            0.0, elevation->sampleGlobal(p.latDeg, p.lonDeg));
-                    }
-                    stElev = it->second;
-                } else {
-                    stElev =
-                        std::max(0.0, elevation->sampleGlobal(p.latDeg, p.lonDeg));
-                }
-            }
-            HorizonProfile stHp{};
-            if (elevation && fineBounds &&
-                p.latDeg >= fineBounds->minLat &&
-                p.latDeg <= fineBounds->maxLat &&
-                p.lonDeg >= fineBounds->minLon &&
-                p.lonDeg <= fineBounds->maxLon) {
-                if (!p.stationId.empty()) {
-                    auto it = stationHorizons.find(p.stationId);
-                    if (it == stationHorizons.end()) {
-                        it = stationHorizons
-                                 .emplace(p.stationId,
-                                          computeHorizonProfile(
-                                              p.latDeg, p.lonDeg, *elevation))
-                                 .first;
-                    }
-                    stHp = it->second;
-                } else {
-                    stHp = computeHorizonProfile(p.latDeg, p.lonDeg, *elevation);
-                }
-            }
-            const ClearSkyResult cs =
-                evaluateClearSky(p.latDeg, p.lonDeg, stElev, ts, stHp, false);
-            if (cs.inShadow && cs.ghi < 30.0) {
-                continue; // skip deeply shadowed stations for K_t kriging
-            }
-            if (cs.ghi < 25.0) {
-                continue; // skip nighttime / low-irradiance stations for K_t kriging
-            }
-            const double ktObs = toClearnessIndex(p.value, cs.ghi);
-            double ktCloud = 1.0;
-            bool hasCloud = false;
-            if (solarUseCloud && cloud) {
-                const CloudSample csCloud =
-                    cloud->sample(p.latDeg, p.lonDeg, ts);
-                if (csCloud.valid) {
-                    const SolarAngles sa =
-                        computeSolarAngles(p.latDeg, p.lonDeg, ts);
-                    const double sinElev =
-                        std::sin(std::max(0.0, sa.elevRad));
-                    const double albedo = estimateSurfaceAlbedo(
-                        p.latDeg, stElev,
-                        ChelsaBaseline::dayOfYearFromTimestamp(ts));
-                    ktCloud = evaluateCloudTransmission(
-                                  csCloud.low, csCloud.mid, csCloud.high,
-                                  sinElev, albedo)
-                                  .ktCloud;
-                    hasCloud = true;
-                }
-            }
-            double ktNoiseVar =
-                std::clamp(p.noiseVar / (cs.ghi * cs.ghi), 0.001, 0.05);
-            if (p.qualityTier == 0) {
-                ktNoiseVar = std::max(ktNoiseVar, 0.015);
-            } else if (p.qualityTier >= 2) {
-                officialRefs.push_back({p.latDeg, p.lonDeg, ktObs});
-            }
-            pre.push_back({p.latDeg, p.lonDeg, stElev, ts, ktObs, ktCloud,
-                           hasCloud, ktNoiseVar, p.qualityTier, p.stationId});
-        }
-
-        // Solar CrowdQC: reject shaded/over-reading CitizenIoT vs nearby official
-        std::vector<SolarPre> filtered;
-        filtered.reserve(pre.size());
-        for (const auto &sp : pre) {
-            if (sp.qTier == 0 && !officialRefs.empty()) {
-                std::vector<double> nearKt;
-                const double cosLat =
-                    std::max(0.15, std::cos(sp.lat * kDegToRad));
-                for (const auto &ref : officialRefs) {
-                    const double dLatKm = (ref.lat - sp.lat) * 111.32;
-                    if (std::abs(dLatKm) > 40.0) continue;
-                    const double dLonKm =
-                        std::remainder(ref.lon - sp.lon, 360.0) * 111.32 *
-                        cosLat;
-                    if (dLatKm * dLatKm + dLonKm * dLonKm <= 40.0 * 40.0) {
-                        nearKt.push_back(ref.ktObs);
-                    }
-                }
-                if (!nearKt.empty()) {
-                    std::sort(nearKt.begin(), nearKt.end());
-                    const double ktRef = nearKt[nearKt.size() / 2];
-                    if (sp.ktObs < ktRef - 0.35 || sp.ktObs > ktRef + 0.35) {
-                        continue; // shaded or faulty citizen solar sensor
-                    }
-                }
-            }
-            filtered.push_back(sp);
-        }
-
-        // Fit empirical cloud-trust weight rho in [0, 1]
-        double rho = 1.0;
-        if (solarUseCloud && cloud) {
-            std::vector<double> l2Anom, l1Anom, l1W;
-            for (const auto &sp : filtered) {
-                if (!sp.hasCloud) continue;
-                l2Anom.push_back(sp.ktObs - 1.0);
-                l1Anom.push_back(sp.ktCloud - 1.0);
-                l1W.push_back(1.0);
-            }
-            if (l2Anom.size() >= 8) {
-                rho = std::clamp(
-                    MultiFidelityEstimator::fitEmpiricalRho(l2Anom, l1Anom, l1W),
-                    0.0, 1.0);
-            }
-        }
-        if (outCloudRho) {
-            *outCloudRho = rho;
-        }
-
-        for (const auto &sp : filtered) {
-            double kt = sp.ktObs;
-            if (sp.hasCloud) {
-                const double ktCloudEff = 1.0 + rho * (sp.ktCloud - 1.0);
-                kt -= ktCloudEff;
-            }
-            out.push_back({sp.lat, sp.lon, sp.elev, kt, sp.ts, sp.stationId,
-                           sp.noiseVar});
-        }
-        return out;
-    }
-
-    // ChelsaTemp or WindLogRatio: parallelize baseline lookup across threads
-    out.resize(pts.size());
-    const unsigned hw = std::thread::hardware_concurrency();
-    const unsigned numThreads =
-        std::clamp(hw == 0 ? 4u : hw, 2u, 8u);
-    std::atomic<size_t> nextIdx{0};
-
-    auto worker = [&]() {
-        while (true) {
-            const size_t start = nextIdx.fetch_add(64, std::memory_order_relaxed);
-            if (start >= pts.size()) return;
-            const size_t end = std::min(start + 64, pts.size());
-            for (size_t i = start; i < end; ++i) {
-                const auto &p = pts[i];
-                const int64_t ts =
-                    (p.timestampSec > 0) ? p.timestampSec : fallbackTimestamp;
-                double transformed = p.value;
-                double sampleNoiseVar = p.noiseVar;
-                if (mode == BaselineMode::ChelsaTemp) {
-                    const bool useFine =
-                        !useCoarseGlobal ||
-                        (fineBounds && p.latDeg >= fineBounds->minLat &&
-                         p.latDeg <= fineBounds->maxLat &&
-                         p.lonDeg >= fineBounds->minLon &&
-                         p.lonDeg <= fineBounds->maxLon);
-                    const double baseT =
-                        chelsa
-                            ? (useFine
-                                   ? chelsa->sampleAtTimestamp(
-                                         p.latDeg, p.lonDeg, ts, p.elevationM)
-                                   : chelsa->sampleCoarseAtTimestamp(
-                                         p.latDeg, p.lonDeg, ts, p.elevationM))
-                            : ChelsaBaseline::fallbackTempC(p.latDeg,
-                                                            p.elevationM);
-                    double m1 = baseT;
-                    transformed = p.value - m1;
-                    sampleNoiseVar = std::max(0.05, p.noiseVar);
-                } else if (mode == BaselineMode::WindLogRatio) {
-                    const bool useFine =
-                        !useCoarseGlobal ||
-                        (fineBounds && p.latDeg >= fineBounds->minLat &&
-                         p.latDeg <= fineBounds->maxLat &&
-                         p.lonDeg >= fineBounds->minLon &&
-                         p.lonDeg <= fineBounds->maxLon);
-                    const double base10 =
-                        wind ? (useFine
-                                    ? wind->sample10mAtTimestamp(
-                                          p.latDeg, p.lonDeg, ts, p.elevationM)
-                                    : wind->sample10mCoarseAtTimestamp(
-                                          p.latDeg, p.lonDeg, ts, p.elevationM))
-                             : WindBaseline::fallbackWind10m(p.elevationM);
-                    transformed = WindBaseline::toLogRatio(p.value, base10);
-                    sampleNoiseVar = std::max(
-                        0.02, WindVectorBaseline::speedLogRatioNoiseVar(
-                                  p.value, p.noiseVar));
-                } else if (mode == BaselineMode::PressureMslp) {
-                    // Handled via PressureBaseline::prepareKrigingSamples below
-                    transformed = p.value;
-                } else if (mode == BaselineMode::HumidityRh) {
-                    // When called via extractHumidityTd(), p.value is already
-                    // true observed dew-point Td (deg C). If called with raw
-                    // RH [0..100] (e.g. legacy caller), sanitize via CHELSA.
-                    const bool useFine =
-                        !useCoarseGlobal ||
-                        (fineBounds && p.latDeg >= fineBounds->minLat &&
-                         p.latDeg <= fineBounds->maxLat &&
-                         p.lonDeg >= fineBounds->minLon &&
-                         p.lonDeg <= fineBounds->maxLon);
-                    const double baseTd =
-                        humidity
-                            ? (useFine
-                                   ? humidity->sampleDewPointCAtTimestamp(
-                                         p.latDeg, p.lonDeg, ts, p.elevationM)
-                                   : humidity->sampleDewPointCCoarseAtTimestamp(
-                                         p.latDeg, p.lonDeg, ts, p.elevationM))
-                            : HumidityBaseline::fallbackDewPointC(p.latDeg,
-                                                                  p.elevationM);
-                    transformed = p.value - baseTd;
-                    sampleNoiseVar = std::pow(
-                        HumidityBaseline::defaultTdNoiseStd(
-                            static_cast<QualityTier>(p.qualityTier)),
-                        2);
-                } else if (mode == BaselineMode::Precipitation) {
-                    const bool useFine =
-                        !useCoarseGlobal ||
-                        (fineBounds && p.latDeg >= fineBounds->minLat &&
-                         p.latDeg <= fineBounds->maxLat &&
-                         p.lonDeg >= fineBounds->minLon &&
-                         p.lonDeg <= fineBounds->maxLon);
-                    const double clim =
-                        precip
-                            ? (useFine
-                                   ? precip->sampleClimatologyAtTimestamp(
-                                         p.latDeg, p.lonDeg, ts)
-                                   : precip->sampleCoarseClimatologyAtTimestamp(
-                                         p.latDeg, p.lonDeg, ts))
-                            : PrecipBaseline::fallbackClimatologyMmH(p.latDeg);
-                    const double wetBase =
-                        PrecipBaseline::climatologicalWetRateMmH(clim);
-                    transformed = PrecipBaseline::toLogRatio(p.value, wetBase);
-                    sampleNoiseVar = std::max(0.05, p.noiseVar);
-                }
-                out[i] = {p.latDeg, p.lonDeg, p.elevationM, transformed, ts,
-                          p.stationId, sampleNoiseVar};
-            }
-        }
-    };
-
-    std::vector<std::thread> pool;
-    pool.reserve(numThreads);
-    for (unsigned t = 0; t < numThreads; ++t) {
-        pool.emplace_back(worker);
-    }
-    for (auto &th : pool) {
-        th.join();
-    }
-    if (mode == BaselineMode::PressureMslp) {
-        std::vector<PressureObsInput> pInputs;
-        pInputs.reserve(pts.size());
-        for (const auto &p : pts) {
-            PressureObsInput pi{};
-            pi.latDeg = p.latDeg;
-            pi.lonDeg = p.lonDeg;
-            pi.elevationM = p.elevationM;
-            pi.rawPressureHpa = p.value;
-            pi.ref = PressureRef::Mslp; // Pool already normalized to MSLP
-            pi.tempC = chelsa
-                           ? chelsa->sampleCoarseAtTimestamp(
-                                 p.latDeg, p.lonDeg,
-                                 (p.timestampSec > 0) ? p.timestampSec
-                                                      : fallbackTimestamp,
-                                 p.elevationM)
-                           : ChelsaBaseline::fallbackTempC(p.latDeg,
-                                                           p.elevationM);
-            pi.timestampSec = p.timestampSec;
-            pi.stationId = p.stationId;
-            pi.qualityTier = p.qualityTier;
-            pInputs.push_back(std::move(pi));
-        }
-        return PressureBaseline::prepareKrigingSamples(pInputs,
-                                                       fallbackTimestamp);
-    }
-    return out;
-}
-
-std::shared_ptr<PrecipHurdleKriging> buildPrecipHurdleModel(
-    const std::vector<DataPoint> &pts,
-    const std::shared_ptr<const PrecipBaseline> &precip, int64_t tsSec,
-    bool useCoarseL0, bool fitLoocv, double focusLatDeg, double focusLonDeg) {
-    std::vector<PrecipObservation> pObs;
-    pObs.reserve(pts.size());
-    for (const auto &p : pts) {
-        if (!std::isfinite(p.value) || p.value < 0.0 ||
-            p.value > PrecipBaseline::kMaxPhysicalRateMmH) {
-            continue;
-        }
-        PrecipObservation po{};
-        po.latDeg = p.latDeg;
-        po.lonDeg = p.lonDeg;
-        po.elevationM = p.elevationM;
-        po.rateMmH = p.value;
-        po.timestampSec = (p.timestampSec > 0) ? p.timestampSec : tsSec;
-        po.stationId = p.stationId;
-        po.noiseVar = std::max(0.05, p.noiseVar);
-        po.isOfficial = (p.qualityTier >= 1);
-        pObs.push_back(std::move(po));
-    }
-    auto hurdle = std::make_shared<PrecipHurdleKriging>();
-    if (!pObs.empty()) {
-        hurdle->build(pObs, precip.get(), nullptr, tsSec, useCoarseL0, true,
-                      fitLoocv, focusLatDeg, focusLonDeg);
-    }
-    return hurdle;
-}
-
-// Universal Spatial MAD + Huber Anti-Outlier QC applied to all stations
-// (official + citizen) in detrended Kriging space.
-size_t applySpatialMadQc(std::vector<KrigingSample> &samples,
-                         BaselineMode mode) {
-    if (mode == BaselineMode::ChelsaTemp) {
-        return filterOutliersSpatialMAD(samples, 1.2);
-    }
-    if (mode == BaselineMode::SolarClearSky) {
-        return filterOutliersSpatialMAD(samples, 0.15);
-    }
-    if (mode == BaselineMode::WindLogRatio) {
-        return filterOutliersSpatialMAD(samples, 0.35);
-    }
-    if (mode == BaselineMode::PressureMslp) {
-        // Already QC'd by PressureBaseline::prepareKrigingSamples
-        return 0;
-    }
-    if (mode == BaselineMode::HumidityRh) {
-        return HumidityBaseline::filterHumidityOutliers(samples);
-    }
-    if (mode == BaselineMode::Precipitation) {
-        return filterOutliersSpatialMAD(samples, 0.6, 4.0, 2.8, 150.0);
-    }
-    return 0;
-}
-
-ElevationPrior elevationPriorForMode(BaselineMode mode,
-                                     const DatasetDisplayConfig &cfg,
-                                     bool useCoarseGlobal = false) {
-    ElevationPrior ep{};
-    switch (mode) {
-    case BaselineMode::ChelsaTemp:
-        if (useCoarseGlobal) {
-            ep.enabled = true;
-            ep.priorSlopePerKm = cfg.priorLapsePerKm;
-            ep.priorStdPerKm = cfg.priorLapseStdPerKm;
-            ep.useLatitudeBaseline = false;
-        } else {
-            ep.enabled = false;
-            ep.priorSlopePerKm = 0.0;
-            ep.priorStdPerKm = 0.0;
-            ep.useLatitudeBaseline = false;
-        }
-        break;
-    case BaselineMode::SolarClearSky:
-    case BaselineMode::WindLogRatio:
-    case BaselineMode::CloudCover:
-    case BaselineMode::PressureMslp:
-    case BaselineMode::Precipitation:
-        ep.enabled = false;
-        ep.useLatitudeBaseline = false;
-        break;
-    case BaselineMode::HumidityRh:
-        ep = HumidityBaseline::elevationPrior(useCoarseGlobal);
-        break;
-    case BaselineMode::None:
-    default:
-        ep.enabled = cfg.useElevationPrior;
-        ep.priorSlopePerKm = cfg.priorLapsePerKm;
-        ep.priorStdPerKm = cfg.priorLapseStdPerKm;
-        ep.useLatitudeBaseline = cfg.useLatitudeBaseline;
-        break;
-    }
-    return ep;
 }
 
 KrigingResult reconstructKrigingResult(
@@ -775,18 +339,6 @@ KrigingResult reconstructKrigingResult(
         break;
     }
     return out;
-}
-
-const char *kernelName(KernelType k) {
-    switch (k) {
-    case KernelType::Matern32:
-        return "Matern32";
-    case KernelType::Exponential:
-        return "Exponential";
-    case KernelType::Spherical:
-        return "Spherical";
-    }
-    return "Matern32";
 }
 
 bool parseUtcDateYmd(const char *str, bool endOfDay, int64_t &outUtcSec) {
@@ -1091,23 +643,6 @@ void populateInspectorCloudInfo(InspectorState &inspector,
     inspector.cloudMidPct = cs.mid * 100.0;
     inspector.cloudHighPct = cs.high * 100.0;
     inspector.cloudTransmittance = ct.ktCloud;
-}
-
-LocalKriging::HyperparamPriors hyperparamPriorsForMode(BaselineMode mode) {
-    switch (mode) {
-    case BaselineMode::SolarClearSky:
-        return LocalKriging::HyperparamPriors::forSolarKt();
-    case BaselineMode::WindLogRatio:
-        return LocalKriging::HyperparamPriors::forWind();
-    case BaselineMode::PressureMslp:
-        return PressureBaseline::krigingPriors();
-    case BaselineMode::HumidityRh:
-        return HumidityBaseline::forHumidityTd();
-    case BaselineMode::Precipitation:
-        return PrecipBaseline::forPrecipLogRate();
-    default:
-        return LocalKriging::HyperparamPriors::forTemperature();
-    }
 }
 
 KrigingResult queryModelOrBaseline(
@@ -1738,10 +1273,16 @@ int main(int argc, char *argv[]) {
                         return;
                     }
                     const int64_t progTs = static_cast<int64_t>(std::time(nullptr));
+                    BaselineRefs progRefs{chelsaBaseline,
+                                          windBaseline,
+                                          cloudBaseline,
+                                          pressureBaseline,
+                                          humidityBaseline,
+                                          precipBaseline,
+                                          elevationService,
+                                          controls.solarUseCloudBaseline};
                     auto progSamples = buildDetrendedSamples(
-                        progPts, entry.baselineMode, chelsaBaseline,
-                        windBaseline, progTs, true, nullptr, nullptr,
-                        cloudBaseline, controls.solarUseCloudBaseline);
+                        progPts, entry.baselineMode, progRefs, progTs, true);
                     applySpatialMadQc(progSamples, entry.baselineMode);
                     if (progSamples.empty()) {
                         return;
@@ -1854,11 +1395,17 @@ int main(int argc, char *argv[]) {
                  !humidityTdPts.empty())
                     ? humidityTdPts
                     : pts;
+            BaselineRefs loadRefs{chelsaBaseline,
+                                  windBaseline,
+                                  cloudBaseline,
+                                  pressureBaseline,
+                                  humidityBaseline,
+                                  precipBaseline,
+                                  elevationService,
+                                  controls.solarUseCloudBaseline};
             auto samples = buildDetrendedSamples(
-                detrendInputPts, entry.baselineMode, chelsaBaseline,
-                windBaseline, nowTs, true, nullptr, elevationService,
-                cloudBaseline, controls.solarUseCloudBaseline, &fittedRho,
-                humidityBaseline, precipBaseline);
+                detrendInputPts, entry.baselineMode, loadRefs, nowTs, true,
+                nullptr, &fittedRho);
             applySpatialMadQc(samples, entry.baselineMode);
             if (loadGen.load(std::memory_order_acquire) != gen) {
                 continue;
@@ -2216,11 +1763,17 @@ int main(int argc, char *argv[]) {
                  !vpHumidityTdPts.empty())
                     ? vpHumidityTdPts
                     : mergedRaw;
+            BaselineRefs vpRefs{chelsaBaseline,
+                                windBaseline,
+                                cloudBaseline,
+                                pressureBaseline,
+                                humidityBaseline,
+                                precipBaseline,
+                                elevationService,
+                                req.baseCfg.solarUseCloudBaseline};
             auto mergedSamples = buildDetrendedSamples(
-                vpDetrendInput, req.baseCfg.mode, chelsaBaseline, windBaseline,
-                req.ts, true, &fineBounds, elevationService, cloudBaseline,
-                req.baseCfg.solarUseCloudBaseline, &vpRho, humidityBaseline,
-                precipBaseline);
+                vpDetrendInput, req.baseCfg.mode, vpRefs, req.ts, true,
+                &fineBounds, &vpRho);
             applySpatialMadQc(mergedSamples, req.baseCfg.mode);
             if (mergedSamples.empty()) {
                 auto rawCopy = std::make_shared<std::vector<DataPoint>>(
@@ -2602,12 +2155,17 @@ int main(int argc, char *argv[]) {
                          !humTdPts.empty())
                             ? humTdPts
                             : mergedPts;
+                    BaselineRefs inspectRefs{chelsaBaseline,
+                                             windBaseline,
+                                             cloudBaseline,
+                                             pressureBaseline,
+                                             humidityBaseline,
+                                             precipBaseline,
+                                             elevationService,
+                                             req.baseCfg.solarUseCloudBaseline};
                     localSamples = buildDetrendedSamples(
-                        detrendSrc, req.baseCfg.mode, chelsaBaseline,
-                        windBaseline, req.ts, false, &localBounds,
-                        elevationService, cloudBaseline,
-                        req.baseCfg.solarUseCloudBaseline, &localRho,
-                        humidityBaseline, precipBaseline);
+                        detrendSrc, req.baseCfg.mode, inspectRefs, req.ts,
+                        false, &localBounds, &localRho);
                     applySpatialMadQc(localSamples, req.baseCfg.mode);
                 }
                 if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
@@ -2781,10 +2339,17 @@ int main(int argc, char *argv[]) {
                 continue;
             }
             double reRho = 1.0;
+            BaselineRefs reRefs{chelsaBaseline,
+                                windBaseline,
+                                cloudBaseline,
+                                pressureBaseline,
+                                humidityBaseline,
+                                precipBaseline,
+                                elevationService,
+                                req.solarUseCloud};
             auto reSamples = buildDetrendedSamples(
-                *req.rawPoints, BaselineMode::SolarClearSky, chelsaBaseline,
-                windBaseline, req.snapshotTs, true, nullptr, elevationService,
-                cloudBaseline, req.solarUseCloud, &reRho);
+                *req.rawPoints, BaselineMode::SolarClearSky, reRefs,
+                req.snapshotTs, true, nullptr, &reRho);
             applySpatialMadQc(reSamples, BaselineMode::SolarClearSky);
             if (loadGen.load(std::memory_order_acquire) != req.gen ||
                 reSamples.empty()) {
@@ -3372,10 +2937,16 @@ int main(int argc, char *argv[]) {
                     stationPool->fetchViewportFor(siteVp, ".cache/data", WeatherVar::SolarGhi, tmpPts);
                     stationPool->fetchViewportFor(siteVp, ".cache/data", WeatherVar::Temperature, tmpPts);
 
+                    BaselineRefs solarExportRefs{chelsaBaseline,
+                                                 windBaseline,
+                                                 cloudBaseline,
+                                                 pressureBaseline,
+                                                 humidityBaseline,
+                                                 precipBaseline,
+                                                 elevationService,
+                                                 false};
                     auto prepareVar = [&](WeatherVar var, BaselineMode bMode,
-                                          const LocalKriging::HyperparamPriors &priors,
-                                          LocalKriging &outModel, VariogramParams &outVp,
-                                          std::vector<KrigingSample> &outSamples,
+                                          SpatioTemporalModel &outStm,
                                           float progBase, float progSpan, const char *label) {
                         std::vector<DataPoint> varPts;
                         stationPool->extractHistoryCapableVariable(var, varPts);
@@ -3409,31 +2980,19 @@ int main(int argc, char *argv[]) {
                         if (solarCancelFlag.load(std::memory_order_acquire) || histPts.empty()) {
                             return;
                         }
-                        outSamples = buildDetrendedSamples(histPts, bMode, chelsaBaseline, windBaseline, startUtc, false, &siteVp, elevationService);
-                        std::sort(outSamples.begin(), outSamples.end(),
-                                  [](const auto &a, const auto &b) { return a.timestampSec < b.timestampSec; });
-                        if (outSamples.empty()) return;
-                        std::vector<KrigingSample> seed;
-                        const size_t stride = std::max<size_t>(1, outSamples.size() / 512);
-                        for (size_t i = 0; i < outSamples.size(); i += stride) {
-                            seed.push_back(outSamples[i]);
-                        }
-                        DatasetDisplayConfig dCfg = MultiVarDataset::configForVariable(var);
-                        ElevationPrior ep = elevationPriorForMode(bMode, dCfg);
-                        outModel.build(seed, outVp, ep);
-                        if (outSamples.size() >= 16) {
-                            setStage(progBase + progSpan * 0.85f,
-                                     std::string("Stage 1/5: Fitting ") + label + " spatio-temporal LOOCV...");
-                            outVp = outModel.fitSpatioTemporalLOOCV(outSamples, priors);
-                            if (var == WeatherVar::SolarGhi) {
-                                outVp.sill = std::max(outVp.sill, 1e-4);
-                            }
-                        }
+                        setStage(progBase + progSpan * 0.85f,
+                                 std::string("Stage 1/5: Fitting ") + label + " spatio-temporal LOOCV...");
+                        outStm = fitSpatioTemporalVar(
+                            histPts, var, bMode, solarExportRefs, startUtc,
+                            &siteVp, &solarCancelFlag);
                     };
 
+                    SpatioTemporalModel solarStm, tempStm;
                     prepareVar(WeatherVar::SolarGhi, BaselineMode::SolarClearSky,
-                               LocalKriging::HyperparamPriors::forSolarKt(),
-                               stSolarKriging, stSolarVp, sSamples, 0.12f, 0.18f, "Solar");
+                               solarStm, 0.12f, 0.18f, "Solar");
+                    stSolarKriging = std::move(solarStm.model);
+                    stSolarVp = solarStm.vp;
+                    sSamples = std::move(solarStm.samples);
                     if (solarCancelFlag.load(std::memory_order_acquire)) {
                         std::lock_guard<std::mutex> lock(solarSyncMutex);
                         solarSyncRunning = false;
@@ -3441,8 +3000,10 @@ int main(int argc, char *argv[]) {
                         return;
                     }
                     prepareVar(WeatherVar::Temperature, BaselineMode::ChelsaTemp,
-                               LocalKriging::HyperparamPriors::forTemperature(),
-                               stTempKriging, stTempVp, tSamples, 0.30f, 0.18f, "Temperature");
+                               tempStm, 0.30f, 0.18f, "Temperature");
+                    stTempKriging = std::move(tempStm.model);
+                    stTempVp = tempStm.vp;
+                    tSamples = std::move(tempStm.samples);
                 }
 
                 const uint64_t rateLimitAfter = http_utils::HttpMetrics::global().snapshot().http429Count;
@@ -4601,12 +4162,17 @@ int main(int argc, char *argv[]) {
                                 }
                             }
 
+                            BaselineRefs exportRefs{chelsaBaseline,
+                                                    windBaseline,
+                                                    cloudBaseline,
+                                                    pressureBaseline,
+                                                    humidityBaseline,
+                                                    precipBaseline,
+                                                    elevationService,
+                                                    false};
                             auto prepareVar = [&](WeatherVar var,
                                                   BaselineMode bMode,
-                                                  LocalKriging &outModel,
-                                                  VariogramParams &outVp,
-                                                  std::vector<KrigingSample>
-                                                      &outSamples) {
+                                                  SpatioTemporalModel &outStm) {
                                 if (!stationPool) return;
                                 std::vector<DataPoint> varPts;
                                 stationPool->extractHistoryCapableVariable(
@@ -4649,139 +4215,63 @@ int main(int argc, char *argv[]) {
                                         ".cache/data", histPts, nullptr,
                                         &exportSync.cancelRequested);
                                 }
-                                if (!histPts.empty()) {
-                                    outSamples = buildDetrendedSamples(
-                                        histPts, bMode, chelsaBaseline,
-                                        windBaseline, startUtc, false, &siteVp,
-                                        elevationService);
-                                    std::sort(outSamples.begin(),
-                                              outSamples.end(),
-                                              [](const KrigingSample &a,
-                                                 const KrigingSample &b) {
-                                                  return a.timestampSec <
-                                                         b.timestampSec;
-                                              });
-                                }
-                                DatasetDisplayConfig dCfg =
-                                    MultiVarDataset::configForVariable(var);
-                                ElevationPrior ep =
-                                    elevationPriorForMode(bMode, dCfg);
-                                if (!outSamples.empty()) {
-                                    std::vector<KrigingSample> seed;
-                                    const size_t stride = std::max<size_t>(
-                                        1, outSamples.size() / 512);
-                                    for (size_t i = 0; i < outSamples.size();
-                                         i += stride) {
-                                        seed.push_back(outSamples[i]);
-                                    }
-                                    outModel.build(seed, outVp, ep);
-                                    if (outSamples.size() >= 16 &&
-                                        !exportSync.cancelRequested.load(
-                                            std::memory_order_acquire)) {
-                                        const auto priors =
-                                            hyperparamPriorsForMode(bMode);
-                                        outVp = outModel.fitSpatioTemporalLOOCV(
-                                            outSamples, priors);
-                                    }
-                                } else {
-                                    outVp.sill = 0.08;
-                                    outVp.nugget = 0.015;
-                                    outVp.rangeKm = 120.0;
-                                    outVp.timeRangeHours = 4.0;
-                                    outModel.setVariogramParams(outVp);
-                                    outModel.setElevationPrior(ep);
-                                }
-                                if (bMode == BaselineMode::SolarClearSky) {
-                                    outVp.sill = std::max(outVp.sill, 1e-4);
-                                    outModel.setVariogramParams(outVp);
-                                }
+                                outStm = fitSpatioTemporalVar(
+                                    histPts, var, bMode, exportRefs, startUtc,
+                                    &siteVp, &exportSync.cancelRequested);
                             };
 
-                            LocalKriging solarModel, tempModel, windModel,
-                                pressModel, humModel, precipOccModel,
-                                precipRateModel;
-                            VariogramParams solarVp{}, tempVp{}, windVp{},
-                                pressVp{}, humVp{}, precipVp{};
-                            std::vector<KrigingSample> solarSamples,
-                                tempSamples, windSamples, pressSamples,
-                                humSamples, precipSamples;
+                            SpatioTemporalModel solarStm, tempStm, windStm,
+                                pressStm, humStm, precipStm;
                             if (incSolar) {
                                 prepareVar(WeatherVar::SolarGhi,
                                            BaselineMode::SolarClearSky,
-                                           solarModel, solarVp, solarSamples);
+                                           solarStm);
                             }
                             if ((incTemp || incHumidity || incPressure) &&
                                 !exportSync.cancelRequested.load(
                                     std::memory_order_acquire)) {
                                 prepareVar(WeatherVar::Temperature,
-                                           BaselineMode::ChelsaTemp, tempModel,
-                                           tempVp, tempSamples);
+                                           BaselineMode::ChelsaTemp, tempStm);
                             }
                             if (incWind && !exportSync.cancelRequested.load(
                                                std::memory_order_acquire)) {
                                 prepareVar(WeatherVar::WindSpeed,
                                            BaselineMode::WindLogRatio,
-                                           windModel, windVp, windSamples);
+                                           windStm);
                             }
                             if (incPressure && !exportSync.cancelRequested.load(
                                                    std::memory_order_acquire)) {
                                 prepareVar(WeatherVar::Pressure,
                                            BaselineMode::PressureMslp,
-                                           pressModel, pressVp, pressSamples);
+                                           pressStm);
                             }
                             if (incHumidity && !exportSync.cancelRequested.load(
                                                    std::memory_order_acquire)) {
-                                // Extract RH history and convert to Td residuals
                                 prepareVar(WeatherVar::Humidity,
-                                           BaselineMode::HumidityRh, humModel,
-                                           humVp, humSamples);
+                                           BaselineMode::HumidityRh, humStm);
                             }
                             if (incPrecip && !exportSync.cancelRequested.load(
                                                  std::memory_order_acquire)) {
                                 prepareVar(WeatherVar::Precip,
                                            BaselineMode::Precipitation,
-                                           precipRateModel, precipVp,
-                                           precipSamples);
-                                // Build occurrence indicator samples from precipSamples
-                                if (!precipSamples.empty()) {
-                                    std::vector<KrigingSample> occSamples;
-                                    occSamples.reserve(precipSamples.size());
-                                    for (const auto &s : precipSamples) {
-                                        const double clim =
-                                            precipBaseline
-                                                ? precipBaseline->sampleClimatologyAtTimestamp(
-                                                      s.latDeg, s.lonDeg,
-                                                      s.timestampSec)
-                                                : PrecipBaseline::fallbackClimatologyMmH(
-                                                      s.latDeg);
-                                        const double wetBase =
-                                            PrecipBaseline::climatologicalWetRateMmH(
-                                                clim);
-                                        const double pClim =
-                                            PrecipBaseline::climatologicalPop(
-                                                clim);
-                                        const double rateMmH = std::max(
-                                            0.0,
-                                            (wetBase + PrecipBaseline::kLogRatioEpsMmH) *
-                                                    std::exp(s.value) -
-                                                PrecipBaseline::kLogRatioEpsMmH);
-                                        const double ind =
-                                            (rateMmH >
-                                             PrecipBaseline::kWetThresholdMmH)
-                                                ? 1.0
-                                                : 0.0;
-                                        occSamples.push_back(
-                                            {s.latDeg, s.lonDeg, s.elevationM,
-                                             ind - pClim, s.timestampSec,
-                                             s.stationId, 0.05});
-                                    }
-                                    auto occVp =
-                                        precipOccModel.variogramParams();
-                                    precipOccModel.build(
-                                        occSamples, occVp,
-                                        ElevationPrior{false, 0.0, 0.0, false});
-                                }
+                                           precipStm);
                             }
+                            const auto &solarModel = solarStm.model;
+                            const auto &solarVp = solarStm.vp;
+                            const auto &solarSamples = solarStm.samples;
+                            const auto &tempModel = tempStm.model;
+                            const auto &tempVp = tempStm.vp;
+                            const auto &tempSamples = tempStm.samples;
+                            const auto &windModel = windStm.model;
+                            const auto &windVp = windStm.vp;
+                            const auto &windSamples = windStm.samples;
+                            const auto &pressModel = pressStm.model;
+                            const auto &pressVp = pressStm.vp;
+                            const auto &pressSamples = pressStm.samples;
+                            const auto &humModel = humStm.model;
+                            const auto &humVp = humStm.vp;
+                            const auto &humSamples = humStm.samples;
+                            const auto &precipVp = precipStm.vp;
                             if (exportSync.cancelRequested.load(
                                     std::memory_order_acquire)) {
                                 std::lock_guard<std::mutex> lock(
@@ -4836,8 +4326,7 @@ int main(int argc, char *argv[]) {
                             const bool hasHumSensors =
                                 !humSamples.empty() && humModel.isBuilt();
                             const bool hasPrecipSensors =
-                                !precipSamples.empty() &&
-                                precipRateModel.isBuilt();
+                                precipStm.hasSensors();
 
                             const int64_t nowSec =
                                 static_cast<int64_t>(std::time(nullptr));
@@ -5219,44 +4708,29 @@ int main(int argc, char *argv[]) {
                                 }
 
                                 if (incPrecip) {
-                                    const double clim =
-                                        precipBaseline
-                                            ? precipBaseline
-                                                  ->sampleClimatologyAtTimestamp(
-                                                      latDeg, lonDeg, t)
-                                            : PrecipBaseline::
-                                                  fallbackClimatologyMmH(
-                                                      latDeg);
-                                    const double pClim =
-                                        PrecipBaseline::climatologicalPop(clim);
-                                    const double wetBase =
-                                        PrecipBaseline::climatologicalWetRateMmH(
-                                            clim);
-                                    const KrigingResult rawOcc = queryWindow(
-                                        precipSamples, precipOccModel, precipVp,
-                                        6 * 3600,
-                                        hasPrecipSensors &&
-                                            precipOccModel.isBuilt(),
-                                        0.0);
-                                    const KrigingResult rawR = queryWindow(
-                                        precipSamples, precipRateModel,
-                                        precipVp, 4 * 3600, hasPrecipSensors,
-                                        0.0);
+                                    int precipNStn = 0;
+                                    double precipNearKm = -1.0;
                                     const PrecipReconstruction rRec =
-                                        PrecipBaseline::reconstructHurdle(
-                                            rawOcc.mean, rawOcc.stdDev, pClim,
-                                            rawR.mean, rawR.stdDev, wetBase);
-                                    ur.precipBaselineMmH = clim;
+                                        precipStm.queryPrecipAt(
+                                            latDeg, lonDeg, exportElevM, t,
+                                            precipBaseline.get(), winBuf,
+                                            &precipNStn, &precipNearKm);
+                                    ur.precipBaselineMmH =
+                                        rRec.basePop * rRec.baseRateMmH;
                                     ur.precipMmH = rRec.expectedMmH;
                                     ur.precipStdMmH =
                                         hasPrecipSensors ? rRec.stdDevMmH : 0.0;
-                                    ur.precipCi95Low = rRec.ci95LowMmH;
-                                    ur.precipCi95High = rRec.ci95HighMmH;
+                                    ur.precipCi95Low = hasPrecipSensors
+                                                           ? rRec.ci95LowMmH
+                                                           : rRec.expectedMmH;
+                                    ur.precipCi95High = hasPrecipSensors
+                                                            ? rRec.ci95HighMmH
+                                                            : rRec.expectedMmH;
                                     ur.precipPop = rRec.pop;
                                     ur.precipNStations =
-                                        hasPrecipSensors ? rawR.stationsUsed : 0;
+                                        hasPrecipSensors ? precipNStn : 0;
                                     ur.precipNearestKm =
-                                        hasPrecipSensors ? rawR.nearestKm : -1.0;
+                                        hasPrecipSensors ? precipNearKm : -1.0;
                                 }
 
                                 if (incClouds) {
@@ -5552,9 +5026,17 @@ int main(int argc, char *argv[]) {
                             }
 
                             if (!historyPts.empty()) {
+                                BaselineRefs stExportRefs{
+                                    chelsaBaseline,   windBaseline,
+                                    cloudBaseline,    pressureBaseline,
+                                    humidityBaseline, precipBaseline,
+                                    elevationService,
+                                    exportBaseCfg.solarUseCloudBaseline};
                                 spaceTimeSamples = buildDetrendedSamples(
-                                    historyPts, exportBaseCfg.mode, chelsaBaseline,
-                                    windBaseline, startUtc, false);
+                                    historyPts, exportBaseCfg.mode,
+                                    stExportRefs, startUtc, false);
+                                applySpatialMadQc(spaceTimeSamples,
+                                                  exportBaseCfg.mode);
                             }
 
                             // Sort historical samples by timestamp for O(log N) temporal windowing

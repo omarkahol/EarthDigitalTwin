@@ -189,9 +189,12 @@ struct HyperparamPriors {
     static HyperparamPriors forWind() {
         HyperparamPriors p;
         p.rangeMeanKm = 100.0;
+        p.minRangeKm = 30.0;
         p.nuggetMean = 0.08;
         p.minNugget = 0.005;
-        p.maxNugget = 0.5;
+        p.maxNugget = 0.25;
+        p.sillLogStd = 0.7;
+        p.maxSill = 0.40;
         p.timeRangeMeanHours = 4.0;
         p.minTimeRangeHours = 0.5;
         p.maxTimeRangeHours = 24.0;

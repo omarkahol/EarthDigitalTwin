@@ -702,7 +702,7 @@ double WindVectorBaseline::speedLogRatioNoiseVar(double speedMs,
     const double v = std::max(0.0, std::isfinite(speedMs) ? speedMs : 0.0);
     const double var =
         std::max(0.0, std::isfinite(speedNoiseVar) ? speedNoiseVar : 0.25);
-    const double denom = v + 0.5;
+    const double denom = v + WindBaseline::kLogRatioEpsMs;
     return std::clamp(var / (denom * denom), 0.005, 1.0);
 }
 

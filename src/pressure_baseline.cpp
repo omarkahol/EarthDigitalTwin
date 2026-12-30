@@ -477,7 +477,7 @@ std::vector<KrigingSample> PressureBaseline::prepareKrigingSamples(
     }
 
     // Universal Spatial-MAD + Huber QC in MSLP residual space
-    rejected += filterOutliersSpatialMAD(samples, 1.0, 4.0, 2.5, 400.0);
+    rejected += filterOutliersSpatialMAD(samples, 2.0, 5.0, 3.0, 250.0);
 
     if (outRejectedCount) {
         *outRejectedCount = rejected;

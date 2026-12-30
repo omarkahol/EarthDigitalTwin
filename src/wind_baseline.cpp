@@ -234,7 +234,8 @@ double WindBaseline::sample100mCoarseAtTimestamp(double latDeg, double lonDeg,
 }
 
 double WindBaseline::toLogRatio(double obsMs, double base10m) {
-    return std::log((std::max(obsMs, 0.0) + 0.2) / std::max(base10m, 0.5));
+    return std::log((std::max(obsMs, 0.0) + kLogRatioEpsMs) /
+                    std::max(base10m, 0.5));
 }
 
 WindReconstruction WindBaseline::fromLogRatio(double rMean, double rStd,
@@ -244,9 +245,9 @@ WindReconstruction WindBaseline::fromLogRatio(double rMean, double rStd,
     const double uTarget =
         std::max(extrapolate100m ? base100m : base10m, 0.5);
     const double s = std::max(0.0, rStd);
-    // Invert the +0.2 m/s regularization offset from toLogRatio() so calm
-    // wind regimes do not incur a +0.2 m/s positive bias.
-    const double offsetTarget = 0.2 * (uTarget / safeBase10);
+    // Invert the +kLogRatioEpsMs regularization offset from toLogRatio() so
+    // calm wind regimes do not incur a positive bias or variance explosion.
+    const double offsetTarget = kLogRatioEpsMs * (uTarget / safeBase10);
 
     WindReconstruction out;
     const double rawMean = uTarget * std::exp(rMean + 0.5 * s * s);

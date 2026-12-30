@@ -56,8 +56,10 @@ class WindBaseline {
                                        int64_t timestampSec,
                                        double elevM = 0.0) const;
 
+    static constexpr double kLogRatioEpsMs = 0.5;
+
     // Multiplicative Log-Ratio forward transform:
-    //   r = log((max(obsMs, 0.0) + 0.2) / max(base10m, 0.5))
+    //   r = log((max(obsMs, 0.0) + 0.5) / max(base10m, 0.5))
     static double toLogRatio(double obsMs, double base10m);
 
     // Exact log-normal reconstruction U_target * exp(r) (strictly positive).

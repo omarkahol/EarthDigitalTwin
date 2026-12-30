@@ -8,6 +8,7 @@
 #include "hud.hpp"
 #include "humidity_baseline.hpp"
 #include "kriging.hpp"
+#include "kriging_pipeline.hpp"
 #include "precip_baseline.hpp"
 #include "pressure_baseline.hpp"
 #include "solar_baseline.hpp"
@@ -24,17 +25,6 @@
 #include <optional>
 #include <thread>
 #include <vector>
-
-enum class BaselineMode {
-    None,
-    ChelsaTemp,
-    SolarClearSky,
-    WindLogRatio,
-    CloudCover,
-    PressureMslp,
-    HumidityRh,
-    Precipitation,
-};
 
 struct OverlayBaselineConfig {
     BaselineMode mode{BaselineMode::None};
