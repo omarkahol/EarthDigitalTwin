@@ -125,7 +125,7 @@ bool exportSiteAuditCsv(const std::filesystem::path &path,
         out << "qc_rejection," << csvEscapeAudit(r.variable) << ','
             << csvEscapeAudit(r.stationId) << ','
             << formatAuditUtcIso(r.timestampSec) << ',' << r.latDeg << ','
-            << r.lonDeg << ',' << r.elevationM << ",,,,," << r.residualValue
+            << r.lonDeg << ',' << r.elevationM << ",,,,,," << r.residualValue
             << ',' << csvEscapeAudit(r.reason) << '\n';
     }
 

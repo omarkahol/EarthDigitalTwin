@@ -384,6 +384,14 @@ void testStationProvenanceAndQcRejectionAudit() {
               "Audit CSV must contain T_OUTLIER station row");
         check(content.find("qc_rejection,temp,T_OUTLIER") != std::string::npos,
               "Audit CSV must contain T_OUTLIER qc_rejection row");
+        std::istringstream iss(content);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (line.empty()) continue;
+            const auto commas = std::count(line.begin(), line.end(), ',');
+            check(commas == 13,
+                  "Every audit CSV row must have exactly 14 columns (13 commas)");
+        }
     }
     std::remove(csvPath.c_str());
     std::remove(auditPath.c_str());
