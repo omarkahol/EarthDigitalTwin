@@ -468,6 +468,7 @@ void LocalKriging::build(const std::vector<KrigingSample> &samples,
     kdTree_.clear();
     baseA_ = 0.0;
     baseB_ = 0.0;
+    conformalScale_ = 1.0;
     built_ = false;
 
     if (samples_.empty()) {
@@ -487,6 +488,11 @@ void LocalKriging::build(const std::vector<KrigingSample> &samples,
 
 void LocalKriging::setVariogramParams(const VariogramParams &params) {
     params_ = params;
+}
+
+void LocalKriging::setConformalScale(double scale) {
+    conformalScale_ =
+        std::isfinite(scale) ? std::clamp(scale, 0.55, 1.50) : 1.0;
 }
 
 void LocalKriging::setElevationPrior(const ElevationPrior &elevPrior) {
@@ -827,6 +833,7 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
     double bestRange = std::exp(th0);
     double bestSill = std::exp(th1);
     double bestNugget = std::exp(th2);
+    std::vector<double> bestAbsZ;
 
     // Adam optimizer state
     double m0 = 0, m1 = 0, m2 = 0;
@@ -925,6 +932,13 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
             bestRange = rangeKm;
             bestSill = sill;
             bestNugget = nugget;
+            if (n >= 20) {
+                bestAbsZ.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const double kii = std::max(1e-12, Kinv[i * n + i]);
+                    bestAbsZ[i] = std::abs(alpha[i]) / std::sqrt(kii);
+                }
+            }
         }
 
         // Rasmussen & Williams Eq. 5.14 analytical gradients with hoisted dK*alpha:
@@ -1011,6 +1025,19 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
     params_.rangeKm = bestRange;
     params_.sill = std::max(1e-4, bestSill);
     params_.nugget = bestNugget;
+    if (bestAbsZ.size() >= 20) {
+        std::sort(bestAbsZ.begin(), bestAbsZ.end());
+        const double pos = 0.95 * static_cast<double>(bestAbsZ.size() - 1);
+        const size_t lo = static_cast<size_t>(std::floor(pos));
+        const size_t hi = std::min(bestAbsZ.size() - 1, lo + 1);
+        const double frac = pos - static_cast<double>(lo);
+        const double q95 = bestAbsZ[lo] * (1.0 - frac) + bestAbsZ[hi] * frac;
+        conformalScale_ = std::isfinite(q95)
+                              ? std::clamp(q95 / 1.96, 0.55, 1.50)
+                              : 1.0;
+    } else {
+        conformalScale_ = 1.0;
+    }
     return params_;
 }
 
@@ -1211,6 +1238,7 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
     double bestRange = std::exp(th0);
     double bestSill = std::exp(th1);
     double bestNugget = std::exp(th2);
+    std::vector<double> bestAbsZ;
     double bestTimeRange = std::exp(th3);
 
     // Adam optimizer state
@@ -1504,6 +1532,7 @@ LoocvMetrics LocalKriging::evaluateSpatioTemporalLOOCV(
     double sumBias = 0.0;
     double sumZ2 = 0.0;
     size_t insideCi95 = 0;
+    std::vector<double> absZ(n);
 
     for (size_t i = 0; i < n; ++i) {
         const double kii = std::max(1e-12, Kinv[i * n + i]);
@@ -1513,6 +1542,7 @@ LoocvMetrics LocalKriging::evaluateSpatioTemporalLOOCV(
         if (!std::isfinite(e_i) || !std::isfinite(var_i)) {
             return LoocvMetrics{};
         }
+        absZ[i] = std::abs(e_i) / std::max(1e-12, std_i);
         sumSq += e_i * e_i;
         sumAbs += std::abs(e_i);
         // e_i = obs - pred, so pred - obs = -e_i
@@ -1521,6 +1551,20 @@ LoocvMetrics LocalKriging::evaluateSpatioTemporalLOOCV(
             ++insideCi95;
         }
         sumZ2 += (e_i * e_i) / var_i;
+    }
+
+    if (n >= 20) {
+        std::sort(absZ.begin(), absZ.end());
+        const double pos = 0.95 * static_cast<double>(n - 1);
+        const size_t lo = static_cast<size_t>(std::floor(pos));
+        const size_t hi = std::min(n - 1, lo + 1);
+        const double frac = pos - static_cast<double>(lo);
+        const double q95 = absZ[lo] * (1.0 - frac) + absZ[hi] * frac;
+        conformalScale_ = std::isfinite(q95)
+                              ? std::clamp(q95 / 1.96, 0.55, 1.50)
+                              : 1.0;
+    } else {
+        conformalScale_ = 1.0;
     }
 
     const double invN = 1.0 / static_cast<double>(n);
@@ -1733,7 +1777,37 @@ KrigingResult LocalKriging::solveLocalSystem(
         evaluateBaseline(queryLatDeg, queryElevKm * 1e3, baseA, baseB);
     const double totalMean = baseMean + skMean + trendMeanAdj;
     const double totalVar = std::max(0.0, skVar + trendVarAdj);
-    const double stdDev = std::sqrt(totalVar);
+    const double baseStdDev = std::sqrt(totalVar);
+
+    // Regime-adaptive (local-innovation heteroscedastic) Empirical Bayes
+    // variance modulation. Disabled when < 4 neighbors or nugget <= 1e-12
+    // so exact interpolation at zero nugget is 100% preserved.
+    double heteroScale = 1.0;
+    if (m >= 4 && nugget > 1e-12 && baseStdDev > 0.0) {
+        double sumW = 0.0;
+        double sumWeightedRatio = 0.0;
+        const double localPredRes = skMean + trendMeanAdj;
+        for (size_t i = 0; i < m; ++i) {
+            const double w = std::clamp(kStar[i] / sill, 0.0, 1.0);
+            const double elevAdj =
+                elevPrior_.enabled ? (elevKm[i] - queryElevKm) * deltaBeta : 0.0;
+            const double r = residuals[i] - (localPredRes + elevAdj);
+            const double extraVar =
+                (i < sampleNoiseVar.size()) ? std::max(0.0, sampleNoiseVar[i])
+                                            : 0.0;
+            const double priorVar = std::max(
+                1e-12, sill + nugget + extraVar + (sill - skVar) -
+                           2.0 * kStar[i]);
+            sumW += w;
+            sumWeightedRatio += w * (r * r) / priorVar;
+        }
+        constexpr double kNu0 = 6.0;
+        heteroScale = std::clamp(
+            std::sqrt((kNu0 + sumWeightedRatio) / (kNu0 + sumW)), 0.65, 1.80);
+    }
+
+    const double stdDev =
+        (baseStdDev > 0.0) ? (baseStdDev * conformalScale_ * heteroScale) : 0.0;
 
     res.mean = totalMean;
     res.stdDev = stdDev;
