@@ -107,10 +107,16 @@ def main() -> int:
     # Regression: x-axis tick labels must never repeat (e.g. "12-29 12-29 12-29")
     sys.path.insert(0, str(ROOT / "scripts"))
     import matplotlib.pyplot as plt  # noqa: E402
-    from build_export_report import configure_time_axis  # noqa: E402
+    from build_export_report import (  # noqa: E402
+        VARIABLE_SPECS,
+        compute_provenance,
+        configure_time_axis,
+        fmt_num,
+        parse_unified_csv,
+    )
 
     t_start = dt.datetime(2026, 12, 28, 0, 0, tzinfo=dt.timezone.utc)
-    for hours in (24, 48, 14 * 24):
+    for hours in (24, 48, 14 * 24, 90 * 24, 730 * 24):
         times = [t_start + dt.timedelta(hours=h) for h in range(hours)]
         fig, ax = plt.subplots()
         ax.plot(times, list(range(hours)))
@@ -121,7 +127,37 @@ def main() -> int:
         assert len(labels) >= 2, f"Too few ticks for {hours}h: {labels}"
         assert len(labels) == len(set(labels)), f"Duplicate x-ticks for {hours}h: {labels}"
 
-    print("[PASS] Export report pipeline (.xlsx 3-sheet workbook + vector PDF report + unique ticks)")
+    # Regression: NaN formatting and 0-sensor / NWP provenance
+    assert fmt_num(float("nan")) == "-"
+    assert fmt_num(12.345) == "12.35"
+    zero_rows = [{"temp_n_stations": 0, "temp_nearest_km": -1.0, "cloud_total_pct": float("nan")}]
+    temp_sp = next(s for s in VARIABLE_SPECS if s["key"] == "temp")
+    cloud_sp = next(s for s in VARIABLE_SPECS if s["key"] == "clouds")
+    assert compute_provenance(zero_rows, temp_sp) == ("0", "-", "Climatology only")
+    assert compute_provenance(zero_rows, cloud_sp) == ("-", "-", "No data")
+
+    # Regression: single-variable CSV with 0 stations and NaNs must succeed cleanly
+    with tempfile.TemporaryDirectory(prefix="earth_export_zerosens_") as tmp2:
+        t2 = Path(tmp2)
+        c2 = t2 / "zero.csv"
+        x2 = t2 / "zero.xlsx"
+        p2 = t2 / "zero.pdf"
+        c2.write_text(
+            "# query_lat_deg=46.0, query_lon_deg=12.5, query_elev_m=150.0, svf=1.0\n"
+            "# use_ground_sensors=0, step_sec=3600, start_date=2026-12-28, end_date=2026-12-28\n"
+            "timestamp_utc,timestamp_sec,temp_c,temp_std_c,temp_ci95_low,temp_ci95_high,temp_baseline_c,temp_n_stations,temp_nearest_km\n"
+            "2026-12-28T00:00:00Z,1766880000,5.0,0.0,5.0,5.0,5.0,0,-1.0\n"
+            "2026-12-28T06:00:00Z,1766901600,nan,0.0,nan,nan,5.0,0,-1.0\n",
+            encoding="utf-8",
+        )
+        res2 = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "build_export_report.py"), str(c2), "--xlsx", str(x2), "--pdf", str(p2)],
+            capture_output=True, text=True, check=False,
+        )
+        assert res2.returncode == 0, f"Zero-sensor report failed: {res2.stderr}"
+        assert x2.exists() and p2.exists()
+
+    print("[PASS] Export report pipeline (.xlsx 3-sheet workbook + vector PDF report + unique ticks + provenance)")
     return 0
 
 

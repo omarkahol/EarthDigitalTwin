@@ -1,7 +1,16 @@
+#include "chelsa_baseline.hpp"
+#include "cloud_baseline.hpp"
+#include "elevation.hpp"
+#include "europe_providers.hpp"
 #include "http_utils.hpp"
+#include "humidity_baseline.hpp"
 #include "hybrid_energy.hpp"
+#include "precip_baseline.hpp"
+#include "pressure_baseline.hpp"
 #include "process_runner.hpp"
+#include "site_export.hpp"
 #include "vws.hpp"
+#include "wind_baseline.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -27,6 +36,9 @@ void printUsage() {
            "[--hub-m <m>] [--bess-kwh <kWh>] [--grid-kw <kW>] [--load-kwh <kWh>] "
            "[--offline-synthetic] -o <out.json>\n"
         << "  earth-cli batch --sites <sites.csv> --out-dir <dir> [--offline-synthetic]\n"
+        << "  earth-cli export --lat <deg> --lon <deg> --start <YYYY-MM-DD> --end <YYYY-MM-DD> "
+           "[--elev <m>] [--step <sec>] [--tz <tz>] [--vars solar,temp,wind,pressure,humidity,precip,clouds] "
+           "[--out-dir <dir>] [--csv] [--xlsx] [--pdf] [--no-sensors]\n"
         << "  earth-cli check-deps\n";
 }
 
@@ -240,6 +252,94 @@ int cmdBatch(int argc, char *argv[]) {
     return 0;
 }
 
+int cmdExport(int argc, char *argv[]) {
+    earth::export_site::SiteExportRequest req;
+    std::string varsCsv = "solar,temp,wind,pressure,humidity,precip,clouds";
+    bool anyFmtFlag = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--lat" && i + 1 < argc) req.latDeg = std::atof(argv[++i]);
+        else if (a == "--lon" && i + 1 < argc) req.lonDeg = std::atof(argv[++i]);
+        else if (a == "--elev" && i + 1 < argc) req.elevM = std::atof(argv[++i]);
+        else if (a == "--start" && i + 1 < argc) req.startDate = argv[++i];
+        else if (a == "--end" && i + 1 < argc) req.endDate = argv[++i];
+        else if (a == "--step" && i + 1 < argc) req.stepSec = std::atoll(argv[++i]);
+        else if (a == "--tz" && i + 1 < argc) req.timezone = argv[++i];
+        else if (a == "--out-dir" && i + 1 < argc) req.outDir = argv[++i];
+        else if (a == "--vars" && i + 1 < argc) varsCsv = argv[++i];
+        else if (a == "--no-sensors") req.useGroundSensors = false;
+        else if (a == "--csv") {
+            if (!anyFmtFlag) { req.exportCsv = req.exportXlsx = req.exportPdf = false; anyFmtFlag = true; }
+            req.exportCsv = true;
+        } else if (a == "--xlsx") {
+            if (!anyFmtFlag) { req.exportCsv = req.exportXlsx = req.exportPdf = false; anyFmtFlag = true; }
+            req.exportXlsx = true;
+        } else if (a == "--pdf") {
+            if (!anyFmtFlag) { req.exportCsv = req.exportXlsx = req.exportPdf = false; anyFmtFlag = true; }
+            req.exportPdf = true;
+        }
+    }
+
+    if (req.startDate.empty() || req.endDate.empty() ||
+        !earth::export_site::parseUtcDateYmd(req.startDate.c_str(), false, req.startUtc) ||
+        !earth::export_site::parseUtcDateYmd(req.endDate.c_str(), true, req.endUtc) ||
+        req.endUtc <= req.startUtc) {
+        std::cerr << "Invalid or missing --start / --end (YYYY-MM-DD)\n";
+        return 1;
+    }
+
+    req.includeSolar = req.includeTemp = req.includeWind = req.includePressure =
+        req.includeHumidity = req.includePrecip = req.includeClouds = false;
+    std::stringstream vss(varsCsv);
+    std::string tok;
+    while (std::getline(vss, tok, ',')) {
+        if (tok == "solar") req.includeSolar = true;
+        else if (tok == "temp") req.includeTemp = true;
+        else if (tok == "wind") req.includeWind = true;
+        else if (tok == "pressure") req.includePressure = true;
+        else if (tok == "humidity") req.includeHumidity = true;
+        else if (tok == "precip") req.includePrecip = true;
+        else if (tok == "clouds") req.includeClouds = true;
+        else if (tok == "all") {
+            req.includeSolar = req.includeTemp = req.includeWind = req.includePressure =
+                req.includeHumidity = req.includePrecip = req.includeClouds = true;
+        }
+    }
+
+    auto stationPool = req.useGroundSensors ? createDefaultStationPool() : nullptr;
+    if (stationPool) {
+        if (!stationPool->loadSnapshot(".cache/data/station_pool.bin", 1800)) {
+            stationPool->loadSnapshot(".cache/data/station_pool.bin", 0);
+        }
+    }
+    auto elevation = std::make_shared<ElevationService>(".cache/tiles");
+    auto chelsa = std::make_shared<ChelsaBaseline>(".cache/baselines/cog");
+    auto wind = std::make_shared<WindBaseline>(".cache/baselines/cog");
+    auto cloud = std::make_shared<CloudBaseline>(".cache/baselines/cog");
+    auto pressure = std::make_shared<PressureBaseline>();
+    auto humidity = std::make_shared<HumidityBaseline>(".cache/baselines/cog", chelsa);
+    auto precip = std::make_shared<PrecipBaseline>(".cache/baselines/cog");
+
+    earth::export_site::SiteExportServices services;
+    services.stationPool = stationPool.get();
+    services.elevation = elevation;
+    services.chelsa = chelsa;
+    services.wind = wind;
+    services.pressure = pressure;
+    services.humidity = humidity;
+    services.precip = precip;
+    services.cloud = cloud;
+
+    earth::export_site::SiteExportResult res;
+    if (!earth::export_site::runUnifiedSiteExport(req, services, res)) {
+        std::cerr << "Export failed: " << res.statusMessage << "\n";
+        return 1;
+    }
+    std::cout << res.statusMessage << "\n";
+    return 0;
+}
+
 } // namespace
 
 void loadDotEnvFile(const std::string &path) {
@@ -285,6 +385,7 @@ int main(int argc, char *argv[]) {
     if (cmd == "vws") return cmdVws(argc, argv);
     if (cmd == "hybrid") return cmdHybrid(argc, argv);
     if (cmd == "batch") return cmdBatch(argc, argv);
+    if (cmd == "export") return cmdExport(argc, argv);
     if (cmd == "check-deps") return cmdCheckDeps();
     printUsage();
     return 1;

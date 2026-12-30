@@ -52,6 +52,41 @@ def parse_tz(tz_str: str) -> tuple[dt.tzinfo, str]:
         return dt.timezone.utc, "UTC"
 
 
+def tex_unit(unit: str) -> str:
+    if unit == "W/m2":
+        return r"W/m$^2$"
+    if unit == "C":
+        return r"$^\circ$C"
+    return tex_escape(unit)
+
+
+def fmt_num(val: float, decimals: int = 2) -> str:
+    return f"{val:.{decimals}f}" if math.isfinite(val) else "-"
+
+
+def compute_provenance(rows: list[dict[str, Any]], sp: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (stations_str, nearest_km_str, provenance_str) for a variable spec."""
+    nstn_col = sp.get("nstn")
+    nkm_col = sp.get("nkm")
+    if not nstn_col:
+        arr = col_array(rows, sp["col"])
+        has_data = bool(arr.size and np.any(np.isfinite(arr)))
+        return ("NWP" if has_data else "-"), "-", ("NWP only" if has_data else "No data")
+
+    nstn_vals = [int(r.get(nstn_col, 0)) for r in rows if r.get(nstn_col, 0) is not None]
+    max_stn = max(nstn_vals) if nstn_vals else 0
+    nkm_vals = [
+        float(r.get(nkm_col, float("nan")))
+        for r in rows
+        if nkm_col and r.get(nkm_col) is not None
+    ]
+    valid_km = [v for v in nkm_vals if math.isfinite(v) and v >= 0.0]
+    min_km = min(valid_km) if valid_km else float("nan")
+    if max_stn > 0:
+        return str(max_stn), fmt_num(min_km, 1), "Kriged"
+    return "0", "-", "Climatology only"
+
+
 def tex_escape(text: Any) -> str:
     s = str(text)
     repl = {
@@ -281,7 +316,10 @@ def write_xlsx(
     r_idx += 1
     ws_sum.write(r_idx, 0, "Variable Summary Statistics", sec_fmt)
     r_idx += 1
-    stat_cols = ["Variable", "Unit", "Min", "P10", "Median", "Mean", "P90", "Max", "Baseline Mean"]
+    stat_cols = [
+        "Variable", "Unit", "Min", "P10", "Median", "Mean", "P90", "Max",
+        "Baseline Mean", "Stations", "Nearest (km)", "Provenance",
+    ]
     for c_i, h in enumerate(stat_cols):
         ws_sum.write(r_idx, c_i, h, hdr_fmt)
     r_idx += 1
@@ -291,14 +329,21 @@ def write_xlsx(
         st = compute_stats(arr)
         b_arr = col_array(rows, sp["base"])
         b_mean = float(np.nanmean(b_arr)) if b_arr.size and np.any(np.isfinite(b_arr)) else float("nan")
+        stn_str, nkm_str, prov_str = compute_provenance(rows, sp)
         ws_sum.write(r_idx, 0, sp["title"], key_fmt)
         ws_sum.write(r_idx, 1, sp["unit"], val_fmt)
         for c_i, k in enumerate(("min", "p10", "p50", "mean", "p90", "max"), start=2):
-            ws_sum.write_number(r_idx, c_i, st[k], num_fmt)
+            if math.isfinite(st[k]):
+                ws_sum.write_number(r_idx, c_i, st[k], num_fmt)
+            else:
+                ws_sum.write(r_idx, c_i, "-", val_fmt)
         if math.isfinite(b_mean):
             ws_sum.write_number(r_idx, 8, b_mean, num_fmt)
         else:
             ws_sum.write(r_idx, 8, "-", val_fmt)
+        ws_sum.write(r_idx, 9, stn_str, val_fmt)
+        ws_sum.write(r_idx, 10, nkm_str, val_fmt)
+        ws_sum.write(r_idx, 11, prov_str, val_fmt)
         r_idx += 1
 
     # Sheet 2: Time Series
@@ -369,7 +414,10 @@ def configure_time_axis(ax: plt.Axes, times: list[dt.datetime]) -> None:
         return
     span_hours = (times[-1] - times[0]).total_seconds() / 3600.0
     tz = times[0].tzinfo
-    if span_hours <= 36.0:
+    if span_hours <= 0.5:
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=3, maxticks=5, tz=tz))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S", tz=tz))
+    elif span_hours <= 36.0:
         same_day = (times[0].date() == times[-1].date()) and (span_hours < 18.0)
         fmt = "%H:%M" if same_day else "%m-%d %H:%M"
         ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=6, tz=tz))
@@ -382,9 +430,12 @@ def configure_time_axis(ax: plt.Axes, times: list[dt.datetime]) -> None:
         interval = max(1, int(math.ceil((span_hours / 24.0) / 6.0)))
         ax.xaxis.set_major_locator(mdates.DayLocator(interval=interval, tz=tz))
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d", tz=tz))
-    else:
+    elif span_hours <= 365.0 * 24.0:
         ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=6, tz=tz))
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d", tz=tz))
+    else:
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=6, tz=tz))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m", tz=tz))
 
 
 def plot_variable_figure(
@@ -400,21 +451,28 @@ def plot_variable_figure(
     base = col_array(rows, sp["base"])
 
     fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(7.6, 2.55), gridspec_kw={"width_ratios": [2.2, 1.0]}
+        1, 2, figsize=(7.6, 2.15), gridspec_kw={"width_ratios": [2.2, 1.0]}
     )
     apply_report_style(ax1)
     apply_report_style(ax2)
 
-    if lo.size == len(times) and hi.size == len(times):
-        ax1.fill_between(times, lo, hi, color=sp["color"], alpha=0.18, lw=0, label="95% CI")
+    has_ci = (
+        lo.size == len(times)
+        and hi.size == len(times)
+        and bool(np.any(np.isfinite(lo) & np.isfinite(hi) & ((hi - lo) > 1e-9)))
+    )
+    if has_ci:
+        ax1.fill_between(
+            times, lo, hi, color=sp["color"], alpha=0.18, lw=0, edgecolor="none", label="95% CI"
+        )
     if base.size == len(times) and np.any(np.isfinite(base)):
         ax1.plot(times, base, color="#64748B", lw=1.0, ls="--", label="Physics Baseline")
-    ax1.plot(times, y, color=sp["color"], lw=1.4, label=f"Kriged ({sp['unit']})")
-    ax1.set_title(f"{sp['title']} — Time Series ({tz_label})", fontsize=9.5, fontweight="bold", color="#0F2942")
-    ax1.set_ylabel(sp["unit"], fontsize=8.5)
-    ax1.tick_params(labelsize=7.5)
+    ax1.plot(times, y, color=sp["color"], lw=1.4, label=f"Series ({sp['unit']})")
+    ax1.set_title(f"{sp['title']} ({tz_label})", fontsize=9.2, fontweight="bold", color="#0F2942")
+    ax1.set_ylabel(sp["unit"], fontsize=8.2)
+    ax1.tick_params(labelsize=7.2)
     configure_time_axis(ax1, times)
-    ax1.legend(fontsize=7.0, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=3)
+    ax1.legend(fontsize=6.8, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.26), ncol=3)
 
     # Right subplot: Diurnal mean cycle (hour 0..23)
     hr_vals: dict[int, list[float]] = defaultdict(list)
@@ -426,17 +484,19 @@ def plot_variable_figure(
     p25 = [float(np.percentile(hr_vals[h], 25)) for h in hrs]
     p75 = [float(np.percentile(hr_vals[h], 75)) for h in hrs]
     if hrs:
-        ax2.fill_between(hrs, p25, p75, color=sp["color"], alpha=0.16, lw=0, label="IQR")
-        ax2.plot(hrs, means, color=sp["color"], lw=1.5, marker="o", ms=2.5, label="Mean")
-        ax2.legend(fontsize=7.0, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=2)
-    ax2.set_title("Diurnal Profile", fontsize=9.5, fontweight="bold", color="#0F2942")
-    ax2.set_xlabel(f"Hour ({tz_label})", fontsize=8.0)
+        ax2.fill_between(
+            hrs, p25, p75, color=sp["color"], alpha=0.16, lw=0, edgecolor="none", label="IQR"
+        )
+        ax2.plot(hrs, means, color=sp["color"], lw=1.5, marker="o", ms=2.2, label="Mean")
+        ax2.legend(fontsize=6.8, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.34), ncol=2)
+    ax2.set_title("Diurnal Profile", fontsize=9.2, fontweight="bold", color="#0F2942")
+    ax2.set_xlabel(f"Hour ({tz_label})", fontsize=7.8, labelpad=3)
     ax2.set_xlim(0, 23)
     ax2.set_xticks([0, 6, 12, 18, 23])
-    ax2.tick_params(labelsize=7.5)
+    ax2.tick_params(labelsize=7.2)
 
-    fig.tight_layout(pad=0.8)
-    fig.savefig(str(out_pdf), format="pdf", bbox_inches="tight", pad_inches=0.06)
+    fig.tight_layout(pad=0.6)
+    fig.savefig(str(out_pdf), format="pdf", bbox_inches="tight", pad_inches=0.05)
     plt.close(fig)
 
 
@@ -479,18 +539,13 @@ def write_pdf_report(
             fig_pdf = tmp_dir / f"fig_var_{sp['key']}.pdf"
             plot_variable_figure(sp, times, rows, fig_pdf, tz_label)
             var_fig_tex.append(
-                f"\\begin{{center}}\\includegraphics[width=0.98\\textwidth]{{{fig_pdf.name}}}\\end{{center}}"
+                f"\\noindent\\makebox[\\textwidth][c]{{\\includegraphics[width=0.98\\textwidth]{{{fig_pdf.name}}}}}\\par\\vspace{{4pt}}"
             )
-            if (idx % 3 == 2) and (idx + 1 < len(specs)):
+            if (idx % 4 == 3) and (idx + 1 < len(specs)):
                 var_fig_tex.append("\\clearpage")
 
-        # Build KPI cards from first 4 available variables
-        kpi_defaults = [
-            ("TEMPERATURE", "-", "Mean"),
-            ("SOLAR POA", "-", "Peak"),
-            ("WIND SPEED", "-", "Mean"),
-            ("PRECIPITATION", "-", "Total"),
-        ]
+        # Build KPI cards from up to 4 available variables without duplicating labels
+        kpi_defaults: list[tuple[str, str, str]] = [("NOT EXPORTED", "-", "—") for _ in range(4)]
         for k_i, sp in enumerate(specs[:4]):
             st = compute_stats(col_array(rows, sp["col"]))
             val_str = f"{st['mean']:.1f} {sp['unit']}" if math.isfinite(st["mean"]) else "-"
@@ -520,11 +575,13 @@ def write_pdf_report(
             st = compute_stats(col_array(rows, sp["col"]))
             b_arr = col_array(rows, sp["base"])
             b_mean = float(np.nanmean(b_arr)) if b_arr.size and np.any(np.isfinite(b_arr)) else float("nan")
-            b_str = f"{b_mean:.2f}" if math.isfinite(b_mean) else "-"
+            stn_str, nkm_str, prov_str = compute_provenance(rows, sp)
             stat_rows.append(
-                f"{tex_escape(sp['title'])} ({tex_escape(sp['unit'])}) & "
-                f"{st['min']:.2f} & {st['p10']:.2f} & {st['p50']:.2f} & "
-                f"{st['mean']:.2f} & {st['p90']:.2f} & {st['max']:.2f} & {b_str} \\\\"
+                f"{tex_escape(sp['title'])} ({tex_unit(sp['unit'])}) & "
+                f"{fmt_num(st['min'])} & {fmt_num(st['p10'])} & {fmt_num(st['p50'])} & "
+                f"{fmt_num(st['mean'])} & {fmt_num(st['p90'])} & {fmt_num(st['max'])} & "
+                f"{fmt_num(b_mean)} & {tex_escape(stn_str)} & {tex_escape(nkm_str)} & "
+                f"{tex_escape(prov_str)} \\\\"
             )
 
         lat_hem = "N" if lat_deg >= 0 else "S"
