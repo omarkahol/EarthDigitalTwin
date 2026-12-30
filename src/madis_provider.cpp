@@ -276,11 +276,13 @@ class MadisNetcdfProvider final : public IStationProvider {
             if (!sidOpt || sidOpt->empty()) continue;
 
             double elevM = 0.0;
+            bool hasElev = false;
             if (vElev) {
                 if (const auto eOpt = nc.readRecordDouble(*vElev, i)) {
                     if (isValidScalar(*eOpt, vElev) && *eOpt >= -500.0 &&
                         *eOpt <= 9000.0) {
                         elevM = *eOpt;
+                        hasElev = true;
                     }
                 }
             }
@@ -300,6 +302,7 @@ class MadisNetcdfProvider final : public IStationProvider {
             obs.latDeg = lat;
             obs.lonDeg = lon;
             obs.elevationM = elevM;
+            obs.hasElevation = hasElev;
             obs.timestampSec = obsTs;
             obs.qualityTier = cfg_.qualityTier;
 
@@ -400,6 +403,7 @@ class MadisNetcdfProvider final : public IStationProvider {
                         const double hpa = *val * 0.01;
                         if (hpa >= 850.0 && hpa <= 1090.0) {
                             obs.pressureHpa = hpa;
+                            obs.pressureRef = 1; // PressureRef::Mslp
                             hasAnyObs = true;
                         }
                     }

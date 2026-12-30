@@ -166,7 +166,9 @@ class GenericJsonOrOgcAdapter final : public ConfiguredAdapterBase {
 
             obs.latDeg = lat;
             obs.lonDeg = lon;
-            extractDouble(item, spec_.elevField, obs.elevationM);
+            if (extractDouble(item, spec_.elevField, obs.elevationM)) {
+                obs.hasElevation = true;
+            }
             obs.qualityTier = spec_.qualityTier;
             obs.timestampSec = 0;
             if (!spec_.timeField.empty()) {
@@ -192,8 +194,10 @@ class GenericJsonOrOgcAdapter final : public ConfiguredAdapterBase {
                 }
             }
             if (extractDouble(item, spec_.windField, v)) {
-                const double ms =
-                    (spec_.windUnit == "kt") ? (v * 0.514444) : v;
+                double ms = v;
+                if (spec_.windUnit == "kt") ms = v * 0.514444;
+                else if (spec_.windUnit == "kmh") ms = v / 3.6;
+                else if (spec_.windUnit == "mph") ms = v * 0.44704;
                 if (ms >= 0.0 && ms <= 120.0) {
                     obs.windSpeedMs = ms;
                     obs.windTimestampSec = obs.timestampSec;
@@ -363,7 +367,9 @@ class GenericCsvOrErddapAdapter final : public ConfiguredAdapterBase {
             if (obs.stationId.empty()) continue;
             obs.latDeg = lat;
             obs.lonDeg = lon;
-            getD(iElev, obs.elevationM);
+            if (getD(iElev, obs.elevationM)) {
+                obs.hasElevation = true;
+            }
             obs.qualityTier = spec_.qualityTier;
             obs.timestampSec = 0;
             if (iTime >= 0 && static_cast<size_t>(iTime) < cols.size()) {
@@ -414,6 +420,8 @@ VarMask parseVarMask(const mini_json::JsonValue *arr) {
         else if (s == "wind") m = m | VarMask::Wind;
         else if (s == "humidity") m = m | VarMask::Humidity;
         else if (s == "pressure") m = m | VarMask::Pressure;
+        else if (s == "precip") m = m | VarMask::Precip;
+        else if (s == "snow") m = m | VarMask::Snow;
     }
     return m;
 }
@@ -585,7 +593,9 @@ class SensorCommunityBboxProvider final : public IStationProvider {
             obs.stationId = std::move(sid);
             obs.latDeg = lat;
             obs.lonDeg = lon;
-            extractDouble(item, "location.altitude", obs.elevationM);
+            if (extractDouble(item, "location.altitude", obs.elevationM)) {
+                obs.hasElevation = true;
+            }
             obs.qualityTier = QualityTier::CitizenIoT;
             obs.timestampSec = nowUtc;
             if (const auto *tsNode = item.field("timestamp");
@@ -612,11 +622,13 @@ class SensorCommunityBboxProvider final : public IStationProvider {
                     } else if (type == "pressure" && val >= 50000.0 &&
                                val <= 110000.0) {
                         obs.pressureHpa = val / 100.0;
+                        obs.pressureRef = 2; // PressureRef::Station
                     }
                 }
             }
 
-            if (obs.tempC.has_value()) {
+            if (obs.tempC.has_value() || obs.humidityPct.has_value() ||
+                obs.pressureHpa.has_value()) {
                 out.push_back(std::move(obs));
             }
         }
@@ -684,7 +696,9 @@ class SmhiProvider final : public IStationProvider {
                     obs.stationId = sid;
                     obs.latDeg = lat;
                     obs.lonDeg = lon;
-                    extractDouble(st, "height", obs.elevationM);
+                    if (extractDouble(st, "height", obs.elevationM)) {
+                        obs.hasElevation = true;
+                    }
                     obs.timestampSec = static_cast<int64_t>(std::time(nullptr));
                     if (const auto *dNode = latest.field("date");
                         dNode && dNode->isNumber()) {
@@ -716,7 +730,8 @@ class IpmaProvider final : public IStationProvider {
     std::string name() const override { return "IPMA"; }
     GeoBounds bounds() const override { return {32.0, 42.5, -32.0, -6.0}; }
     VarMask supportedVars() const override {
-        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind;
+        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind |
+               VarMask::Humidity | VarMask::Pressure | VarMask::Precip;
     }
 
     bool fetchLatest(const std::string &cacheDir,
@@ -792,8 +807,20 @@ class IpmaProvider final : public IStationProvider {
                     obs.solarTimestampSec = midTs;
                 }
             }
+            if (extractDouble(kv.second, "humidade", v) && v >= 0.0 &&
+                v <= 100.0)
+                obs.humidityPct = v;
+            if (extractDouble(kv.second, "pressao", v) && v >= 850.0 &&
+                v <= 1100.0) {
+                obs.pressureHpa = v;
+                obs.pressureRef = 1; // PressureRef::Mslp
+            }
+            if (extractDouble(kv.second, "precAcumulada", v) && v >= 0.0 &&
+                v <= 500.0)
+                obs.precipMmH = v;
             if (obs.tempC.has_value() || obs.solarWm2.has_value() ||
-                obs.windSpeedMs.has_value()) {
+                obs.windSpeedMs.has_value() || obs.humidityPct.has_value() ||
+                obs.pressureHpa.has_value() || obs.precipMmH.has_value()) {
                 out.push_back(std::move(obs));
             }
         }

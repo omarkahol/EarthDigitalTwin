@@ -334,6 +334,7 @@ class NoaaGmlRadiationProvider final : public IStationProvider {
             cand.latDeg = lat;
             cand.lonDeg = lon;
             cand.elevationM = elev;
+            cand.hasElevation = true;
             cand.timestampSec = ts;
             cand.qualityTier = QualityTier::ReferencePyranometer;
 
@@ -362,11 +363,13 @@ class NoaaGmlRadiationProvider final : public IStationProvider {
                 }
                 if (cols[47] == 0.0 && cols[46] >= 500.0 && cols[46] <= 1100.0) {
                     cand.pressureHpa = cols[46];
+                    cand.pressureRef = 2; // PressureRef::Station
                 }
             }
 
             if (cand.solarWm2.has_value() || cand.tempC.has_value() ||
-                cand.windSpeedMs.has_value()) {
+                cand.windSpeedMs.has_value() || cand.humidityPct.has_value() ||
+                cand.pressureHpa.has_value()) {
                 obs = std::move(cand);
                 return true;
             }
@@ -436,7 +439,10 @@ class IemNetworkClusterProvider final : public IStationProvider {
 
                 if (const auto *elevV = row.field("elev"); elevV && !elevV->isNull()) {
                     const double e = elevV->asDouble(NAN);
-                    if (std::isfinite(e) && e > -500.0 && e < 9000.0) obs.elevationM = e;
+                    if (std::isfinite(e) && e > -500.0 && e < 9000.0) {
+                        obs.elevationM = e;
+                        obs.hasElevation = true;
+                    }
                 }
                 if (const auto *tsV = row.field("utc_valid"); tsV && tsV->isString()) {
                     obs.timestampSec = parseIso8601Utc(tsV->asString(), 0);
@@ -472,6 +478,7 @@ class IemNetworkClusterProvider final : public IStationProvider {
                     const double p = mslpV->asDouble(NAN);
                     if (std::isfinite(p) && p >= 800.0 && p <= 1100.0) {
                         obs.pressureHpa = p;
+                        obs.pressureRef = 1; // PressureRef::Mslp
                     }
                 }
                 if (const auto *sradV = row.field("srad"); sradV && !sradV->isNull()) {
@@ -486,7 +493,8 @@ class IemNetworkClusterProvider final : public IStationProvider {
                 }
 
                 if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
-                    obs.solarWm2.has_value()) {
+                    obs.solarWm2.has_value() || obs.humidityPct.has_value() ||
+                    obs.pressureHpa.has_value()) {
                     dst.push_back(std::move(obs));
                 }
             }
@@ -563,11 +571,11 @@ class TexMesonetProvider final : public IStationProvider {
             obs.lonDeg = lon;
             obs.qualityTier = QualityTier::OfficialNMHS;
 
-            // Elevation in TexMesonet CurrentData is in Feet
             if (const auto *elV = row.field("elevation"); elV && !elV->isNull()) {
                 const double ft = elV->asDouble(NAN);
                 if (std::isfinite(ft) && ft > -500.0 && ft < 15000.0) {
                     obs.elevationM = ft * kFeetToMeters;
+                    obs.hasElevation = true;
                 }
             }
             if (const auto *tsV = row.field("recordedTime"); tsV && tsV->isString()) {
@@ -603,11 +611,15 @@ class TexMesonetProvider final : public IStationProvider {
             }
             if (const auto *pV = row.field("airPressure"); pV && !pV->isNull()) {
                 const double p = pV->asDouble(NAN);
-                if (std::isfinite(p) && p >= 800.0 && p <= 1100.0) obs.pressureHpa = p;
+                if (std::isfinite(p) && p >= 600.0 && p <= 1100.0) {
+                    obs.pressureHpa = p;
+                    obs.pressureRef = 2; // PressureRef::Station
+                }
             }
 
             if (obs.tempC.has_value() || obs.solarWm2.has_value() ||
-                obs.windSpeedMs.has_value()) {
+                obs.windSpeedMs.has_value() || obs.humidityPct.has_value() ||
+                obs.pressureHpa.has_value()) {
                 out.push_back(std::move(obs));
                 ++added;
             }
@@ -706,6 +718,7 @@ class JmaAmedasProvider final : public IStationProvider {
             obs.lonDeg = lon;
             if (const auto *altV = meta.field("alt"); altV && !altV->isNull()) {
                 obs.elevationM = altV->asDouble(0.0);
+                obs.hasElevation = true;
             }
             obs.timestampSec = (obsTs > 0) ? obsTs : nowUtcSec();
             obs.qualityTier = QualityTier::OfficialNMHS;
@@ -742,11 +755,14 @@ class JmaAmedasProvider final : public IStationProvider {
             }
             if (readQcVal("normalPressure", val) && val >= 850.0 && val <= 1080.0) {
                 obs.pressureHpa = val;
-            } else if (readQcVal("pressure", val) && val >= 850.0 && val <= 1080.0) {
+                obs.pressureRef = 1; // PressureRef::Mslp
+            } else if (readQcVal("pressure", val) && val >= 600.0 && val <= 1080.0) {
                 obs.pressureHpa = val;
+                obs.pressureRef = 2; // PressureRef::Station
             }
 
-            if (obs.tempC.has_value() || obs.windSpeedMs.has_value()) {
+            if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
+                obs.humidityPct.has_value() || obs.pressureHpa.has_value()) {
                 out.push_back(std::move(obs));
                 ++added;
             }
@@ -927,6 +943,7 @@ class AustraliaBomProvider final : public IStationProvider {
             double elev = 0.0;
             if (parseDoubleStrict(extractAttr(stnTag, "stn-height"), elev)) {
                 obs.elevationM = elev;
+                obs.hasElevation = true;
             }
 
             // Use the first <period ...> block (index="0", most recent observation)
@@ -975,13 +992,19 @@ class AustraliaBomProvider final : public IStationProvider {
                     obs.windDirDeg = v;
                 } else if (eType == "rel-humidity" && v >= 0.0 && v <= 100.0) {
                     obs.humidityPct = v;
-                } else if ((eType == "msl_pres" || eType == "pres") &&
+                } else if (eType == "msl_pres" &&
                            !obs.pressureHpa.has_value() && v >= 850.0 && v <= 1080.0) {
                     obs.pressureHpa = v;
+                    obs.pressureRef = 1; // PressureRef::Mslp
+                } else if (eType == "pres" &&
+                           !obs.pressureHpa.has_value() && v >= 600.0 && v <= 1080.0) {
+                    obs.pressureHpa = v;
+                    obs.pressureRef = 2; // PressureRef::Station
                 }
             }
 
-            if (obs.tempC.has_value() || obs.windSpeedMs.has_value()) {
+            if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
+                obs.humidityPct.has_value() || obs.pressureHpa.has_value()) {
                 dst.push_back(std::move(obs));
             }
         }
@@ -1099,6 +1122,7 @@ class HongKongHkoProvider final : public IStationProvider {
                 obs.latDeg = cit->second.lat;
                 obs.lonDeg = cit->second.lon;
                 obs.elevationM = cit->second.elevM;
+                obs.hasElevation = true;
                 obs.timestampSec = ts;
                 obs.qualityTier = QualityTier::OfficialNMHS;
             }

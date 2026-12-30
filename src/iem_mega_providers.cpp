@@ -183,6 +183,7 @@ class IemMegaClusterProvider final : public IStationProvider {
                     const double e = elevV->asDouble(NAN);
                     if (std::isfinite(e) && e > -500.0 && e < 9000.0) {
                         obs.elevationM = e;
+                        obs.hasElevation = true;
                     }
                 }
                 if (const auto *tsV = row.field("utc_valid");
@@ -225,6 +226,7 @@ class IemMegaClusterProvider final : public IStationProvider {
                     const double p = mslpV->asDouble(NAN);
                     if (std::isfinite(p) && p >= 800.0 && p <= 1100.0) {
                         obs.pressureHpa = p;
+                        obs.pressureRef = 1; // PressureRef::Mslp
                     }
                 }
                 if (const auto *sradV = row.field("srad");
@@ -240,7 +242,8 @@ class IemMegaClusterProvider final : public IStationProvider {
                 }
 
                 if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
-                    obs.solarWm2.has_value()) {
+                    obs.solarWm2.has_value() || obs.humidityPct.has_value() ||
+                    obs.pressureHpa.has_value()) {
                     dst.push_back(std::move(obs));
                 }
             }
@@ -415,6 +418,7 @@ class EcccCanadaSwobProvider final : public IStationProvider {
                         if (std::isfinite(elev) && elev > -500.0 &&
                             elev < 9000.0) {
                             obs.elevationM = elev;
+                            obs.hasElevation = true;
                         }
                     }
                     obs.qualityTier = QualityTier::OfficialNMHS;
@@ -461,12 +465,18 @@ class EcccCanadaSwobProvider final : public IStationProvider {
                     v >= 0.0 && v <= 100.0) {
                     obs.humidityPct = v;
                 }
-                if (readFirstDouble({"mslp", "stn_pres"}, v) &&
+                if (readFirstDouble({"mslp"}, v) &&
                     v >= 800.0 && v <= 1090.0) {
                     obs.pressureHpa = v;
+                    obs.pressureRef = 1; // PressureRef::Mslp
+                } else if (readFirstDouble({"stn_pres"}, v) &&
+                           v >= 600.0 && v <= 1090.0) {
+                    obs.pressureHpa = v;
+                    obs.pressureRef = 2; // PressureRef::Station
                 }
 
-                if (obs.tempC.has_value() || obs.windSpeedMs.has_value()) {
+                if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
+                    obs.humidityPct.has_value() || obs.pressureHpa.has_value()) {
                     byStation[sid] = std::move(obs);
                 }
             }

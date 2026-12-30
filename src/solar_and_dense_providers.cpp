@@ -513,6 +513,7 @@ class NlrMidcSolarProvider final : public IStationProvider {
                 obs.latDeg = s.lat;
                 obs.lonDeg = s.lon;
                 obs.elevationM = s.elevM;
+                obs.hasElevation = true;
                 obs.timestampSec = obsUtc;
                 obs.qualityTier = QualityTier::ReferencePyranometer;
 
@@ -546,10 +547,12 @@ class NlrMidcSolarProvider final : public IStationProvider {
                 if (presCol >= 0 && parseDoubleStrict(vals[presCol], v) &&
                     v >= 500.0 && v <= 1100.0) {
                     obs.pressureHpa = v;
+                    obs.pressureRef = 2; // PressureRef::Station
                 }
 
                 if (obs.solarWm2.has_value() || obs.tempC.has_value() ||
-                    obs.windSpeedMs.has_value()) {
+                    obs.windSpeedMs.has_value() ||
+                    obs.humidityPct.has_value() || obs.pressureHpa.has_value()) {
                     std::lock_guard<std::mutex> lk(outMtx);
                     out.push_back(std::move(obs));
                 }
@@ -748,6 +751,7 @@ class NoaaGmlErddapProvider final : public IStationProvider {
                     obs.latDeg = lat;
                     obs.lonDeg = lon;
                     obs.elevationM = elev;
+                    obs.hasElevation = true;
                     obs.timestampSec = bestTs;
                     obs.qualityTier = QualityTier::ReferencePyranometer;
                 }
@@ -760,7 +764,10 @@ class NoaaGmlErddapProvider final : public IStationProvider {
                 if (wind.has_value()) obs.windSpeedMs = wind;
                 if (wdir.has_value()) obs.windDirDeg = wdir;
                 if (rh.has_value()) obs.humidityPct = rh;
-                if (pres.has_value()) obs.pressureHpa = pres;
+                if (pres.has_value()) {
+                    obs.pressureHpa = pres;
+                    obs.pressureRef = 2; // PressureRef::Station
+                }
             }
         };
 
@@ -772,7 +779,8 @@ class NoaaGmlErddapProvider final : public IStationProvider {
         out.reserve(bySite.size());
         for (auto &[k, v] : bySite) {
             if (v.solarWm2.has_value() || v.tempC.has_value() ||
-                v.windSpeedMs.has_value()) {
+                v.windSpeedMs.has_value() || v.humidityPct.has_value() ||
+                v.pressureHpa.has_value()) {
                 out.push_back(std::move(v));
             }
         }
@@ -938,6 +946,7 @@ class DwdSolar10MinProvider final : public IStationProvider {
                                     obs.latDeg = m.lat;
                                     obs.lonDeg = m.lon;
                                     obs.elevationM = m.elevM;
+                                    obs.hasElevation = true;
                                     obs.timestampSec = midUtc;
                                     obs.solarTimestampSec = midUtc;
                                     obs.solarWm2 = wm2;
@@ -1048,6 +1057,7 @@ class DwdAirTemp10MinProvider final : public IStationProvider {
                                 obs.latDeg = m.lat;
                                 obs.lonDeg = m.lon;
                                 obs.elevationM = m.elevM;
+                                obs.hasElevation = true;
                                 obs.timestampSec =
                                     parseDwdTimestamp(cols[1], nowUtc);
                                 obs.tempC = tt;
@@ -1057,6 +1067,7 @@ class DwdAirTemp10MinProvider final : public IStationProvider {
                                 if (parseDoubleStrict(cols[3], pp) &&
                                     pp >= 500.0 && pp <= 1100.0) {
                                     obs.pressureHpa = pp;
+                                    obs.pressureRef = 2; // PressureRef::Station
                                 }
                                 double rf = 0.0;
                                 if (parseDoubleStrict(cols[6], rf) &&
@@ -1318,6 +1329,7 @@ class CaliforniaCdecProvider final : public IStationProvider {
                     obs.latDeg = it->second.lat;
                     obs.lonDeg = it->second.lon;
                     obs.elevationM = it->second.elevM;
+                    obs.hasElevation = true;
                     obs.timestampSec = (lv.ts > 0) ? lv.ts : nowUtc;
                     obs.qualityTier = QualityTier::OfficialNMHS;
                     if (lv.tempC.has_value()) obs.tempC = lv.tempC;
@@ -1420,6 +1432,7 @@ class OmirlLiguriaProvider final : public IStationProvider {
                     obs.lonDeg = lon;
                     if (const auto *altNode = item.field("alt")) {
                         obs.elevationM = altNode->asDouble(0.0);
+                        obs.hasElevation = true;
                     }
                     obs.timestampSec = nowUtc;
                     obs.qualityTier = QualityTier::OfficialNMHS;
@@ -1468,7 +1481,8 @@ class OmirlLiguriaProvider final : public IStationProvider {
         out.reserve(byCode.size());
         for (auto &[_, obs] : byCode) {
             if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
-                obs.humidityPct.has_value() || obs.pressureHpa.has_value()) {
+                obs.humidityPct.has_value() || obs.pressureHpa.has_value() ||
+                obs.precipMmH.has_value() || obs.snowCm.has_value()) {
                 out.push_back(std::move(obs));
             }
         }
@@ -1710,12 +1724,16 @@ class SensorCommunityGlobalBulkProvider final : public IStationProvider {
             if (ts > obs.timestampSec) obs.timestampSec = ts;
             if (tempC.has_value()) obs.tempC = tempC;
             if (humPct.has_value()) obs.humidityPct = humPct;
-            if (presHpa.has_value()) obs.pressureHpa = presHpa;
+            if (presHpa.has_value()) {
+                obs.pressureHpa = presHpa;
+                obs.pressureRef = 2; // PressureRef::Station
+            }
         }
 
         out.reserve(byLoc.size());
         for (auto &[_, obs] : byLoc) {
-            if (obs.tempC.has_value()) {
+            if (obs.tempC.has_value() || obs.humidityPct.has_value() ||
+                obs.pressureHpa.has_value()) {
                 out.push_back(std::move(obs));
             }
         }

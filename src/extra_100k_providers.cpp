@@ -334,7 +334,10 @@ class ItaliaMeteoHubProvider final : public IStationProvider {
                     const double hpa = bestVal * 0.01;
                     if (hpa >= 450.0 && hpa <= 1090.0) {
                         obs.pressureHpa = hpa;
-                        obs.pressureRef = 2; // PressureRef::Station
+                        // MeteoHub /api/observations stat lacks station altitude;
+                        // leave pressureRef = 0 (Unknown) unless elevation is known
+                        // so getVarValue does not reject sea-level/unknown-elev stations.
+                        obs.pressureRef = obs.hasKnownElevation() ? 2 : 0;
                     }
                 }
             }
@@ -343,7 +346,8 @@ class ItaliaMeteoHubProvider final : public IStationProvider {
         out.reserve(byKey.size());
         for (auto &[_, obs] : byKey) {
             if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
-                obs.solarWm2.has_value()) {
+                obs.solarWm2.has_value() || obs.humidityPct.has_value() ||
+                obs.pressureHpa.has_value()) {
                 out.push_back(std::move(obs));
             }
         }
@@ -506,13 +510,16 @@ class ExtraMadisProvider final : public IStationProvider {
         const Nc3Var *vRhDD = nc.findVariable("relHumidityDD");
         const Nc3Var *vPress = nc.findVariable("seaLevelPressure");
         const Nc3Var *vPressDD = nc.findVariable("seaLevelPressureDD");
+        uint8_t pressRef = 1; // PressureRef::Mslp
         if (!vPress) {
             vPress = nc.findVariable("stationPressure");
             vPressDD = nc.findVariable("stationPressureDD");
+            pressRef = 2; // PressureRef::Station
         }
         if (!vPress) {
             vPress = nc.findVariable("altimeter");
             vPressDD = nc.findVariable("altimeterDD");
+            pressRef = 3; // PressureRef::AltimeterQnh
         }
 
         const int64_t fallbackNow = nowUtcSec();
@@ -533,11 +540,13 @@ class ExtraMadisProvider final : public IStationProvider {
             if (!sidOpt || sidOpt->empty()) continue;
 
             double elevM = 0.0;
+            bool hasElev = false;
             if (vElev) {
                 if (const auto eOpt = nc.readRecordDouble(*vElev, i)) {
                     if (isValidNc3Scalar(*eOpt, vElev) && *eOpt >= -500.0 &&
                         *eOpt <= 9000.0) {
                         elevM = *eOpt;
+                        hasElev = true;
                     }
                 }
             }
@@ -557,6 +566,7 @@ class ExtraMadisProvider final : public IStationProvider {
             obs.latDeg = *latOpt;
             obs.lonDeg = *lonOpt;
             obs.elevationM = elevM;
+            obs.hasElevation = hasElev;
             obs.timestampSec = obsTs;
             obs.qualityTier = cfg_.qualityTier;
 
@@ -594,6 +604,7 @@ class ExtraMadisProvider final : public IStationProvider {
                     if (isValidNc3Scalar(*v, vRh) && *v >= 0.0 &&
                         *v <= 100.0) {
                         obs.humidityPct = *v;
+                        hasAny = true;
                     }
                 }
             }
@@ -601,8 +612,10 @@ class ExtraMadisProvider final : public IStationProvider {
                 if (const auto v = nc.readRecordDouble(*vPress, i)) {
                     if (isValidNc3Scalar(*v, vPress)) {
                         const double hpa = *v * 0.01;
-                        if (hpa >= 800.0 && hpa <= 1090.0) {
+                        if (hpa >= 600.0 && hpa <= 1090.0) {
                             obs.pressureHpa = hpa;
+                            obs.pressureRef = pressRef;
+                            hasAny = true;
                         }
                     }
                 }
@@ -750,9 +763,13 @@ class DwdSynopticGeojsonProvider final : public IStationProvider {
             if (!validLatLon(lat, lon)) continue;
 
             double elevM = 0.0;
+            bool hasElev = false;
             if (coords.size() >= 3 && !coords[2].isNull()) {
                 const double e = coords[2].asDouble(NAN);
-                if (std::isfinite(e) && e > -500.0 && e < 5000.0) elevM = e;
+                if (std::isfinite(e) && e > -500.0 && e < 5000.0) {
+                    elevM = e;
+                    hasElev = true;
+                }
             }
 
             std::string sid;
@@ -861,7 +878,8 @@ class DwdSynopticGeojsonProvider final : public IStationProvider {
 
             if (sid.empty()) continue;
             if (!tempC.has_value() && !windMs.has_value() &&
-                !solarWm2.has_value()) {
+                !solarWm2.has_value() && !rhPct.has_value() &&
+                !pressHpa.has_value()) {
                 continue;
             }
 
@@ -883,12 +901,14 @@ class DwdSynopticGeojsonProvider final : public IStationProvider {
                 obs.latDeg = lat;
                 obs.lonDeg = lon;
                 obs.elevationM = elevM;
+                obs.hasElevation = hasElev;
                 obs.timestampSec = obsTs;
                 obs.tempC = tempC;
                 obs.windSpeedMs = windMs;
                 obs.windDirDeg = windDir;
                 obs.humidityPct = rhPct;
                 obs.pressureHpa = pressHpa;
+                if (pressHpa.has_value()) obs.pressureRef = 1; // Mslp
                 obs.solarWm2 = solarWm2;
                 if (solarWm2.has_value() && solarMidTs > 0) {
                     obs.solarTimestampSec = solarMidTs;
@@ -1011,6 +1031,7 @@ class IemExtraClusterProvider final : public IStationProvider {
                     const double e = elevV->asDouble(NAN);
                     if (std::isfinite(e) && e > -500.0 && e < 9000.0) {
                         obs.elevationM = e;
+                        obs.hasElevation = true;
                     }
                 }
                 if (const auto *tsV = row.field("utc_valid");
@@ -1053,10 +1074,12 @@ class IemExtraClusterProvider final : public IStationProvider {
                     const double p = mslpV->asDouble(NAN);
                     if (std::isfinite(p) && p >= 800.0 && p <= 1100.0) {
                         obs.pressureHpa = p;
+                        obs.pressureRef = 1; // PressureRef::Mslp
                     }
                 }
 
-                if (obs.tempC.has_value() || obs.windSpeedMs.has_value()) {
+                if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
+                    obs.humidityPct.has_value() || obs.pressureHpa.has_value()) {
                     dst.push_back(std::move(obs));
                 }
             }

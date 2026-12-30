@@ -360,6 +360,7 @@ class ImgwPolandProvider final : public IStationProvider {
             double elev = 0.0;
             if (parseJsonDouble(item.field("wysokosc_npm"), elev)) {
                 obs.elevationM = elev;
+                obs.hasElevation = true;
             }
 
             double val = 0.0;
@@ -396,7 +397,8 @@ class ImgwPolandProvider final : public IStationProvider {
                 obs.precipMmH = val * 6.0;
             }
 
-            if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value()) {
+            if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value() &&
+                !obs.humidityPct.has_value() && !obs.precipMmH.has_value()) {
                 continue;
             }
             obs.timestampSec = (ts > 0) ? ts : nowUtcSec();
@@ -510,7 +512,10 @@ class HungaroMetProvider final : public IStationProvider {
                     : nowUtcSec();
 
             double v = 0.0;
-            if (fieldVal(iElev, v)) obs.elevationM = v;
+            if (fieldVal(iElev, v)) {
+                obs.elevationM = v;
+                obs.hasElevation = true;
+            }
             if (fieldVal(iT, v) && v >= -60.0 && v <= 60.0) obs.tempC = v;
             if (fieldVal(iSr, v)) {
                 double wm2 = 0.0;
@@ -530,15 +535,17 @@ class HungaroMetProvider final : public IStationProvider {
             if (fieldVal(iU, v) && v >= 0.0 && v <= 100.0) {
                 obs.humidityPct = v;
             }
-            if (fieldVal(iP, v) && v >= 850.0 && v <= 1100.0) {
+            if (fieldVal(iP, v) && v >= 600.0 && v <= 1100.0) {
                 obs.pressureHpa = v;
+                obs.pressureRef = 2; // PressureRef::Station
             }
             if (fieldVal(iR, v) && v >= 0.0 && v <= 200.0) {
                 obs.precipMmH = v * 6.0;
             }
 
             if (obs.tempC.has_value() || obs.solarWm2.has_value() ||
-                obs.windSpeedMs.has_value()) {
+                obs.windSpeedMs.has_value() || obs.humidityPct.has_value() ||
+                obs.pressureHpa.has_value() || obs.precipMmH.has_value()) {
                 out.push_back(std::move(obs));
             }
         }
@@ -555,7 +562,7 @@ class RomaniaAnmProvider final : public IStationProvider {
     GeoBounds bounds() const override { return {43.5, 48.4, 20.1, 29.8}; }
     VarMask supportedVars() const override {
         return VarMask::Temp | VarMask::Wind | VarMask::Humidity |
-               VarMask::Pressure | VarMask::Precip;
+               VarMask::Pressure;
     }
     ProviderTier providerTier() const override {
         return ProviderTier::RegionalLazy;
@@ -657,7 +664,8 @@ class RomaniaAnmProvider final : public IStationProvider {
                 }
             }
 
-            if (obs.tempC.has_value() || obs.windSpeedMs.has_value()) {
+            if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
+                obs.humidityPct.has_value() || obs.pressureHpa.has_value()) {
                 out.push_back(std::move(obs));
             }
         }
@@ -746,6 +754,7 @@ class MeteoGaliciaProvider final : public IStationProvider {
             obs.latDeg = it->second.lat;
             obs.lonDeg = it->second.lon;
             obs.elevationM = it->second.elev;
+            obs.hasElevation = true;
             obs.qualityTier = QualityTier::OfficialNMHS;
             if (const auto *tsV = st.field("instanteLecturaUTC");
                 tsV && tsV->isString()) {
@@ -784,9 +793,10 @@ class MeteoGaliciaProvider final : public IStationProvider {
                 } else if (code == "HR_AVG_1.5m" && val >= 0.0 &&
                            val <= 100.0) {
                     obs.humidityPct = val;
-                } else if (code == "PR_AVG_1.5m" && val >= 850.0 &&
+                } else if (code == "PR_AVG_1.5m" && val >= 600.0 &&
                            val <= 1100.0) {
                     obs.pressureHpa = val;
+                    obs.pressureRef = 2; // PressureRef::Station
                 } else if (code == "PP_SUM_1.5m" && val >= 0.0 &&
                            val <= 200.0) {
                     obs.precipMmH = val * 6.0;
@@ -794,7 +804,8 @@ class MeteoGaliciaProvider final : public IStationProvider {
             }
 
             if (obs.tempC.has_value() || obs.solarWm2.has_value() ||
-                obs.windSpeedMs.has_value()) {
+                obs.windSpeedMs.has_value() || obs.humidityPct.has_value() ||
+                obs.pressureHpa.has_value() || obs.precipMmH.has_value()) {
                 out.push_back(std::move(obs));
             }
         }
@@ -811,7 +822,7 @@ class CroatiaDhmzProvider final : public IStationProvider {
     GeoBounds bounds() const override { return {42.3, 46.6, 13.4, 19.5}; }
     VarMask supportedVars() const override {
         return VarMask::Temp | VarMask::Wind | VarMask::Humidity |
-               VarMask::Pressure | VarMask::Precip;
+               VarMask::Pressure;
     }
     ProviderTier providerTier() const override {
         return ProviderTier::RegionalLazy;
@@ -912,9 +923,11 @@ class CroatiaDhmzProvider final : public IStationProvider {
                 if (parseDoubleStrict(sTlak, val) && val >= 850.0 &&
                     val <= 1100.0) {
                     obs.pressureHpa = val;
+                    obs.pressureRef = 1; // PressureRef::Mslp
                 }
 
-                if (obs.tempC.has_value() || obs.windSpeedMs.has_value()) {
+                if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
+                    obs.humidityPct.has_value() || obs.pressureHpa.has_value()) {
                     out.push_back(std::move(obs));
                 }
             }
@@ -1026,10 +1039,12 @@ class IcelandImoProvider final : public IStationProvider {
                 if (parseJsonDouble(cov.atPath("ranges.p.values.0"), val) &&
                     val >= 850.0 && val <= 1100.0) {
                     obs.pressureHpa = val;
+                    obs.pressureRef = 1; // PressureRef::Mslp
                 }
 
                 if (obs.tempC.has_value() || obs.solarWm2.has_value() ||
-                    obs.windSpeedMs.has_value()) {
+                    obs.windSpeedMs.has_value() ||
+                    obs.humidityPct.has_value() || obs.pressureHpa.has_value()) {
                     dedup[obs.stationId] = std::move(obs);
                 }
             }
@@ -1150,6 +1165,7 @@ class IrelandMetEireannProvider final : public IStationProvider {
             } else if (pName == "air_pressure" && val >= 850.0 &&
                        val <= 1100.0) {
                 acc.obs.pressureHpa = val;
+                acc.obs.pressureRef = 1; // PressureRef::Mslp
             } else if (pName == "precipitation_amount" && val >= 0.0 &&
                        val <= 200.0) {
                 acc.obs.precipMmH = val;
@@ -1160,7 +1176,8 @@ class IrelandMetEireannProvider final : public IStationProvider {
         for (auto &kv : byStation) {
             auto &o = kv.second.obs;
             if (o.tempC.has_value() || o.solarWm2.has_value() ||
-                o.windSpeedMs.has_value()) {
+                o.windSpeedMs.has_value() || o.humidityPct.has_value() ||
+                o.pressureHpa.has_value() || o.precipMmH.has_value()) {
                 out.push_back(std::move(o));
             }
         }
@@ -1257,6 +1274,7 @@ class FinlandFmiProvider final : public IStationProvider {
                     }
                     if (parseDoubleStrict(sP, v) && v >= 850.0 && v <= 1100.0) {
                         obs.pressureHpa = v;
+                        obs.pressureRef = 1; // PressureRef::Mslp
                     }
                     if (any && ep > obs.timestampSec) obs.timestampSec = ep;
                 } else {
@@ -1307,7 +1325,8 @@ class FinlandFmiProvider final : public IStationProvider {
         for (auto &kv : byCoord) {
             auto &o = kv.second;
             if (o.tempC.has_value() || o.solarWm2.has_value() ||
-                o.windSpeedMs.has_value()) {
+                o.windSpeedMs.has_value() || o.humidityPct.has_value() ||
+                o.pressureHpa.has_value()) {
                 out.push_back(std::move(o));
             }
         }
@@ -1425,6 +1444,7 @@ class BelgiumRmiProvider final : public IStationProvider {
             if (parseJsonDouble(props->field("pressure"), val) &&
                 val >= 850.0 && val <= 1100.0) {
                 obs.pressureHpa = val;
+                obs.pressureRef = 1; // PressureRef::Mslp
             }
             if (parseJsonDouble(props->field("precip_quantity"), val) &&
                 val >= 0.0 && val <= 200.0) {
@@ -1432,7 +1452,8 @@ class BelgiumRmiProvider final : public IStationProvider {
             }
 
             if (obs.tempC.has_value() || obs.solarWm2.has_value() ||
-                obs.windSpeedMs.has_value()) {
+                obs.windSpeedMs.has_value() || obs.humidityPct.has_value() ||
+                obs.pressureHpa.has_value() || obs.precipMmH.has_value()) {
                 latestByCode[key] = std::move(obs);
             }
         }
@@ -1498,10 +1519,19 @@ class AltoAdigeSiagProvider final : public IStationProvider {
             double val = 0.0;
             if (parseJsonDouble(r.field("altitude"), val, true)) {
                 obs.elevationM = val;
+                obs.hasElevation = true;
             }
             if (const auto *tsV = r.field("lastUpdated");
                 tsV && tsV->isString()) {
-                obs.timestampSec = parseTimestampUtc(tsV->asString(), 3600);
+                const std::string &tsStr = tsV->asString();
+                const size_t tPos = tsStr.find('T');
+                const bool hasTz =
+                    tsStr.find('Z') != std::string::npos ||
+                    (tPos != std::string::npos &&
+                     (tsStr.find('+', tPos) != std::string::npos ||
+                      tsStr.find('-', tPos) != std::string::npos));
+                obs.timestampSec = hasTz ? parseTimestampUtc(tsStr, 0)
+                                         : parseLocalEuTimestamp(tsStr);
             } else {
                 obs.timestampSec = nowUtcSec();
             }
@@ -1536,6 +1566,7 @@ class AltoAdigeSiagProvider final : public IStationProvider {
             if (parseJsonDouble(r.field("p"), val, true) && val >= 850.0 &&
                 val <= 1100.0) {
                 obs.pressureHpa = val;
+                obs.pressureRef = 1; // PressureRef::Mslp
             }
             if (parseJsonDouble(r.field("hs"), val, true) && val >= 0.0 &&
                 val <= 1000.0) {
@@ -1543,7 +1574,8 @@ class AltoAdigeSiagProvider final : public IStationProvider {
             }
 
             if (obs.tempC.has_value() || obs.solarWm2.has_value() ||
-                obs.windSpeedMs.has_value()) {
+                obs.windSpeedMs.has_value() || obs.humidityPct.has_value() ||
+                obs.pressureHpa.has_value() || obs.snowCm.has_value()) {
                 out.push_back(std::move(obs));
             }
         }
@@ -1709,6 +1741,7 @@ class LombardiaArpaProvider final : public IStationProvider {
                 obs.latDeg = meta.lat;
                 obs.lonDeg = meta.lon;
                 obs.elevationM = meta.elev;
+                obs.hasElevation = true;
                 obs.qualityTier = QualityTier::OfficialNMHS;
             }
             if (ts > obs.timestampSec) obs.timestampSec = ts;
@@ -1757,7 +1790,8 @@ class LombardiaArpaProvider final : public IStationProvider {
         for (auto &kv : byStation) {
             auto &o = kv.second;
             if (o.tempC.has_value() || o.solarWm2.has_value() ||
-                o.windSpeedMs.has_value()) {
+                o.windSpeedMs.has_value() || o.humidityPct.has_value() ||
+                o.precipMmH.has_value() || o.snowCm.has_value()) {
                 out.push_back(std::move(o));
             }
         }
@@ -1817,10 +1851,19 @@ class TrentinoMeteoProvider final : public IStationProvider {
             double elev = 0.0;
             if (parseJsonDouble(item.field("quota"), elev, true)) {
                 obs.elevationM = elev;
+                obs.hasElevation = true;
             }
             if (const auto *tsV = item.field("datetime");
                 tsV && tsV->isString()) {
-                obs.timestampSec = parseTimestampUtc(tsV->asString(), 3600);
+                const std::string &tsStr = tsV->asString();
+                const size_t tPos = tsStr.find('T');
+                const bool hasTz =
+                    tsStr.find('Z') != std::string::npos ||
+                    (tPos != std::string::npos &&
+                     (tsStr.find('+', tPos) != std::string::npos ||
+                      tsStr.find('-', tPos) != std::string::npos));
+                obs.timestampSec = hasTz ? parseTimestampUtc(tsStr, 0)
+                                         : parseLocalEuTimestamp(tsStr);
             } else {
                 obs.timestampSec = nowUtcSec();
             }
@@ -1846,7 +1889,7 @@ class MeteoFranceSynopProvider final : public IStationProvider {
     }
     VarMask supportedVars() const override {
         return VarMask::Temp | VarMask::Wind | VarMask::Humidity |
-               VarMask::Pressure | VarMask::Precip;
+               VarMask::Pressure;
     }
 
     bool fetchLatest(const std::string &cacheDir,
@@ -1914,7 +1957,7 @@ class AemetSpainProvider final : public IStationProvider {
     }
     VarMask supportedVars() const override {
         return VarMask::Temp | VarMask::Wind | VarMask::Humidity |
-               VarMask::Pressure | VarMask::Precip;
+               VarMask::Pressure;
     }
 
     bool fetchLatest(const std::string &cacheDir,
@@ -2107,12 +2150,17 @@ bool parseMeteoFranceOdsSynopJson(const std::string &jsonBody,
         if (parseJsonDouble(rec.field("pmer"), v) && v > 80000.0 &&
             v < 110000.0) {
             obs.pressureHpa = v / 100.0;
+            obs.pressureRef = 1; // PressureRef::Mslp
         } else if (parseJsonDouble(rec.field("pres"), v) && v > 50000.0 &&
                    v < 110000.0) {
             obs.pressureHpa = v / 100.0;
+            obs.pressureRef = 2; // PressureRef::Station
         }
 
-        if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value()) continue;
+        if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value() &&
+            !obs.humidityPct.has_value() && !obs.pressureHpa.has_value()) {
+            continue;
+        }
 
         auto it = byStation.find(obs.stationId);
         if (it == byStation.end() || ts > it->second.timestampSec) {
@@ -2205,8 +2253,12 @@ bool parseMeteoFrancePortailJson(const std::string &jsonBody,
         if (parseJsonDouble(obj.field("pmer"), v) && v > 80000.0 &&
             v < 110000.0) {
             obs.pressureHpa = v / 100.0;
+            obs.pressureRef = 1; // PressureRef::Mslp
         }
-        if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value()) continue;
+        if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value() &&
+            !obs.humidityPct.has_value() && !obs.pressureHpa.has_value()) {
+            continue;
+        }
 
         auto it = byStation.find(obs.stationId);
         if (it == byStation.end() || ts > it->second.timestampSec) {
@@ -2437,6 +2489,7 @@ bool parseCatalunyaXemaJson(const std::string &metaJson,
         } else if (vc == "34" && val >= 600.0 && val <= 1100.0 &&
                    ts >= acc.pTs) {
             acc.obs.pressureHpa = val;
+            acc.obs.pressureRef = 2; // PressureRef::Station
             acc.pTs = ts;
         } else if (vc == "36" && val >= 0.0 && val <= 1600.0 && ts >= acc.sTs) {
             acc.obs.solarWm2 = val;
@@ -2448,7 +2501,8 @@ bool parseCatalunyaXemaJson(const std::string &metaJson,
     out.reserve(accum.size());
     for (auto &[_, acc] : accum) {
         if (acc.obs.tempC.has_value() || acc.obs.windSpeedMs.has_value() ||
-            acc.obs.solarWm2.has_value()) {
+            acc.obs.solarWm2.has_value() || acc.obs.humidityPct.has_value() ||
+            acc.obs.pressureHpa.has_value()) {
             out.push_back(std::move(acc.obs));
         }
     }

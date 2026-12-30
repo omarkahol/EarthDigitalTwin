@@ -191,6 +191,7 @@ class NoaaOsmcOceanProvider final : public IStationProvider {
             obs.latDeg = lat;
             obs.lonDeg = lon;
             obs.elevationM = 0.0;
+            obs.hasElevation = true;
             obs.timestampSec = ts;
             obs.qualityTier = QualityTier::OfficialNMHS;
 
@@ -210,13 +211,17 @@ class NoaaOsmcOceanProvider final : public IStationProvider {
             if (parseDoubleStrict(cols[7], val) && val >= 850.0 &&
                 val <= 1085.0) {
                 obs.pressureHpa = val;
+                obs.pressureRef = 1; // PressureRef::Mslp
             }
             if (parseDoubleStrict(cols[8], val) && val >= 0.0 &&
                 val <= 100.0) {
                 obs.humidityPct = val;
             }
 
-            if (!obs.tempC && !obs.windSpeedMs) continue;
+            if (!obs.tempC && !obs.windSpeedMs && !obs.pressureHpa &&
+                !obs.humidityPct) {
+                continue;
+            }
 
             auto it = latestByPlatform.find(plat);
             if (it == latestByPlatform.end()) {
@@ -340,6 +345,7 @@ class IrishMarineBuoyProvider final : public IStationProvider {
             obs.latDeg = lat;
             obs.lonDeg = lon;
             obs.elevationM = 0.0;
+            obs.hasElevation = true;
             obs.timestampSec = ts;
             obs.qualityTier = QualityTier::OfficialNMHS;
 
@@ -359,13 +365,17 @@ class IrishMarineBuoyProvider final : public IStationProvider {
             if (parseDoubleStrict(cols[7], val) && val >= 850.0 &&
                 val <= 1085.0) {
                 obs.pressureHpa = val;
+                obs.pressureRef = 1; // PressureRef::Mslp
             }
             if (parseDoubleStrict(cols[8], val) && val >= 0.0 &&
                 val <= 100.0) {
                 obs.humidityPct = val;
             }
 
-            if (!obs.tempC && !obs.windSpeedMs) continue;
+            if (!obs.tempC && !obs.windSpeedMs && !obs.pressureHpa &&
+                !obs.humidityPct) {
+                continue;
+            }
 
             auto it = latestByStation.find(stId);
             if (it == latestByStation.end() ||
@@ -592,6 +602,7 @@ bool parseAprsWeatherLine(std::string_view line, int64_t nowUtc,
                 const double hpa = static_cast<double>(baroTenths) * 0.1;
                 if (hpa >= 850.0 && hpa <= 1085.0) {
                     obs.pressureHpa = hpa;
+                    obs.pressureRef = 1; // PressureRef::Mslp
                 }
             }
             i += 6;
@@ -615,7 +626,10 @@ bool parseAprsWeatherLine(std::string_view line, int64_t nowUtc,
         }
     }
 
-    if (!obs.tempC && !obs.windSpeedMs && !obs.solarWm2) return false;
+    if (!obs.tempC && !obs.windSpeedMs && !obs.solarWm2 && !obs.humidityPct &&
+        !obs.pressureHpa && !obs.precipMmH) {
+        return false;
+    }
     out = std::move(obs);
     return true;
 }
@@ -700,7 +714,8 @@ class CwopAprsIsProvider final : public IStationProvider {
             double lat = 0.0, lon = 0.0;
             int64_t ts = 0;
             double tC = -999.0, wMs = -999.0, sol = -999.0;
-            if (std::getline(ls, sid, '\t') && (ls >> lat >> lon >> ts >> tC >> wMs >> sol)) {
+            if (std::getline(ls, sid, '\t') &&
+                (ls >> lat >> lon >> ts >> tC >> wMs >> sol)) {
                 if (nowUtc - ts > 1800) continue;
                 StationObs obs;
                 obs.stationId = std::move(sid);
@@ -711,6 +726,16 @@ class CwopAprsIsProvider final : public IStationProvider {
                 if (tC > -90.0) obs.tempC = tC;
                 if (wMs >= 0.0) obs.windSpeedMs = wMs;
                 if (sol >= 0.0) obs.solarWm2 = sol;
+                double wDir = -999.0, rh = -999.0, pres = -999.0, prec = -999.0;
+                if (ls >> wDir >> rh >> pres >> prec) {
+                    if (wDir >= 0.0 && wDir <= 360.0) obs.windDirDeg = wDir;
+                    if (rh >= 0.0 && rh <= 100.0) obs.humidityPct = rh;
+                    if (pres >= 850.0 && pres <= 1085.0) {
+                        obs.pressureHpa = pres;
+                        obs.pressureRef = 1; // PressureRef::Mslp
+                    }
+                    if (prec >= 0.0) obs.precipMmH = prec;
+                }
                 rolling_[obs.stationId] = std::move(obs);
             }
         }
@@ -730,7 +755,11 @@ class CwopAprsIsProvider final : public IStationProvider {
                     << kv.second.lonDeg << '\t' << kv.second.timestampSec
                     << '\t' << kv.second.tempC.value_or(-999.0) << '\t'
                     << kv.second.windSpeedMs.value_or(-999.0) << '\t'
-                    << kv.second.solarWm2.value_or(-999.0) << '\n';
+                    << kv.second.solarWm2.value_or(-999.0) << '\t'
+                    << kv.second.windDirDeg.value_or(-999.0) << '\t'
+                    << kv.second.humidityPct.value_or(-999.0) << '\t'
+                    << kv.second.pressureHpa.value_or(-999.0) << '\t'
+                    << kv.second.precipMmH.value_or(-999.0) << '\n';
             }
         }
         std::error_code ec;
