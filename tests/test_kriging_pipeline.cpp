@@ -548,6 +548,21 @@ void testConformalCalibrationHeteroscedasticAndL1Hook() {
         std::cout << "[PASS] Dynamical L1 hook (l1Rho=" << stmWithL1.l1Rho
                   << ", rmse " << stmNoL1.loocv.rmse << " -> "
                   << stmWithL1.loocv.rmse << ")\n";
+
+        // Harmful/noisy L1 prior must be gated out by LOOCV RMSE
+        L1OffsetCallback badL1Cb = [](double lat, double lon, int64_t,
+                                      double &outL1) {
+            const int hash = static_cast<int>(std::llround(lat * 1000.0 + lon * 777.0));
+            outL1 = 2.0 * std::sin(lat * 3.0 + lon * 2.0) + ((hash & 1) ? 3.5 : -3.5);
+            return true;
+        };
+        const SpatioTemporalModel stmBadL1 = fitSpatioTemporalVar(
+            pts, WeatherVar::Temperature, BaselineMode::None, refs, ts,
+            nullptr, nullptr, std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::quiet_NaN(), badL1Cb);
+        check(stmBadL1.l1Rho == 0.0,
+              "Harmful L1 prior must be rejected by LOOCV gate (l1Rho == 0)");
+        std::cout << "[PASS] LOOCV gate rejected harmful L1 prior\n";
     }
 }
 

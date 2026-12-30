@@ -880,49 +880,65 @@ SpatioTemporalModel fitSpatioTemporalVar(
         return stm;
     }
 
-    if (!histPts.empty() && !isCancelled()) {
-        stm.samples = buildDetrendedSamples(histPts, mode, refs,
-                                            fallbackTimestamp, false,
-                                            fineBounds, &stm.cloudRho,
-                                            l1Offset, &stm.l1Rho);
-        applySpatialMadQc(stm.samples, mode, &stm.qcRejections, varLabel);
-        std::sort(stm.samples.begin(), stm.samples.end(),
-                  [](const KrigingSample &a, const KrigingSample &b) {
-                      return a.timestampSec < b.timestampSec;
-                  });
-    }
-
-    const auto priors = hyperparamPriorsForMode(mode);
-    if (!stm.samples.empty()) {
-        stm.vp.timeRangeHours = priors.timeRangeMeanHours;
-        std::vector<KrigingSample> seed;
-        const size_t stride = std::max<size_t>(1, stm.samples.size() / 512);
-        for (size_t i = 0; i < stm.samples.size(); i += stride) {
-            seed.push_back(stm.samples[i]);
+    auto fitSingleVarBranch = [&](const L1OffsetCallback &curL1) {
+        SpatioTemporalModel cur{};
+        cur.mode = mode;
+        if (!histPts.empty() && !isCancelled()) {
+            cur.samples = buildDetrendedSamples(
+                histPts, mode, refs, fallbackTimestamp, false, fineBounds,
+                &cur.cloudRho, curL1, &cur.l1Rho);
+            applySpatialMadQc(cur.samples, mode, &cur.qcRejections, varLabel);
+            std::sort(cur.samples.begin(), cur.samples.end(),
+                      [](const KrigingSample &a, const KrigingSample &b) {
+                          return a.timestampSec < b.timestampSec;
+                      });
         }
-        stm.model.build(seed, stm.vp, ep);
-        if (stm.samples.size() >= 16 && !isCancelled()) {
-            stm.vp = stm.model.fitSpatioTemporalLOOCV(stm.samples, priors);
-            stm.model.setVariogramParams(stm.vp);
+
+        const auto priors = hyperparamPriorsForMode(mode);
+        if (!cur.samples.empty()) {
+            cur.vp.timeRangeHours = priors.timeRangeMeanHours;
+            std::vector<KrigingSample> seed;
+            const size_t stride =
+                std::max<size_t>(1, cur.samples.size() / 512);
+            for (size_t i = 0; i < cur.samples.size(); i += stride) {
+                seed.push_back(cur.samples[i]);
+            }
+            cur.model.build(seed, cur.vp, ep);
+            if (cur.samples.size() >= 16 && !isCancelled()) {
+                cur.vp = cur.model.fitSpatioTemporalLOOCV(cur.samples, priors);
+                cur.model.setVariogramParams(cur.vp);
+            }
+        } else {
+            cur.vp.sill = 0.08;
+            cur.vp.nugget = 0.015;
+            cur.vp.rangeKm = 120.0;
+            cur.vp.timeRangeHours = 4.0;
+            cur.model.setVariogramParams(cur.vp);
+            cur.model.setElevationPrior(ep);
         }
-    } else {
-        stm.vp.sill = 0.08;
-        stm.vp.nugget = 0.015;
-        stm.vp.rangeKm = 120.0;
-        stm.vp.timeRangeHours = 4.0;
-        stm.model.setVariogramParams(stm.vp);
-        stm.model.setElevationPrior(ep);
-    }
 
-    if (mode == BaselineMode::SolarClearSky) {
-        stm.vp.sill = std::max(stm.vp.sill, 1e-4);
-        stm.model.setVariogramParams(stm.vp);
-    }
+        if (mode == BaselineMode::SolarClearSky) {
+            cur.vp.sill = std::max(cur.vp.sill, 1e-4);
+            cur.model.setVariogramParams(cur.vp);
+        }
 
-    if (!stm.samples.empty() && !isCancelled()) {
-        stm.loocv = stm.model.evaluateSpatioTemporalLOOCV(stm.samples);
+        if (!cur.samples.empty() && !isCancelled()) {
+            cur.loocv = cur.model.evaluateSpatioTemporalLOOCV(cur.samples);
+        }
+        populateStationAudit(histPts, cur.samples, cur.qcRejections, varLabel,
+                             queryLatDeg, queryLonDeg, cur.stationAudit);
+        return cur;
+    };
+
+    stm = fitSingleVarBranch(l1Offset);
+    // Gate dynamical L1 by LOOCV RMSE: only retain L1 if it strictly improves
+    // cross-validated RMSE by >= 2% over the L0-only fit (prevents distant
+    // cross-Alpine NWP/station priors from degrading local Kriging).
+    if (l1Offset && stm.l1Rho > 0.05 && stm.loocv.valid && !isCancelled()) {
+        SpatioTemporalModel stmL0 = fitSingleVarBranch(L1OffsetCallback{});
+        if (stmL0.loocv.valid && stm.loocv.rmse >= stmL0.loocv.rmse * 0.98) {
+            return stmL0;
+        }
     }
-    populateStationAudit(histPts, stm.samples, stm.qcRejections, varLabel,
-                         queryLatDeg, queryLonDeg, stm.stationAudit);
     return stm;
 }
