@@ -225,8 +225,9 @@ void DataOverlay::reconstructPixel(const OverlayBaselineConfig &baseline,
                        : baseline.humidity->sampleDewPointCAtTimestamp(
                              latDeg, lonDeg, baseline.timestampSec, elevM))
                 : HumidityBaseline::fallbackDewPointC(latDeg, elevM);
-        const HumidityReconstruction rec = HumidityBaseline::reconstruct(
-            tempC, tempStdC, baseTd + rawRes.mean, rawRes.stdDev);
+        const HumidityReconstruction rec = HumidityBaseline::reconstructCorrelated(
+            tempC, tempStdC, baseTd + rawRes.mean, rawRes.stdDev,
+            baseline.tempTdCorr);
         outMean = static_cast<float>(rec.rhPct);
         outStd = static_cast<float>(rec.rhStdPct);
         return;

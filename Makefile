@@ -115,7 +115,8 @@ UNIT_TEST_SRCS  := $(wildcard \
                      $(TEST_DIR)/test_station_pool.cpp \
                      $(TEST_DIR)/test_europe_providers.cpp \
                      $(TEST_DIR)/test_global_providers.cpp \
-                     $(TEST_DIR)/test_forensic_physics.cpp)
+                     $(TEST_DIR)/test_forensic_physics.cpp \
+                     $(TEST_DIR)/test_dynamical_baseline.cpp)
 AUDIT_SRC       := $(TEST_DIR)/baseline_audit.cpp
 AUDIT_BIN       := $(OUT_DIR)/baseline_audit
 

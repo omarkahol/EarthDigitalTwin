@@ -2,6 +2,7 @@
 
 #include "chelsa_baseline.hpp"
 #include "cloud_baseline.hpp"
+#include "dynamical_baseline.hpp"
 #include "elevation.hpp"
 #include "humidity_baseline.hpp"
 #include "kriging_pipeline.hpp"
@@ -57,6 +58,7 @@ struct SiteExportServices {
     std::shared_ptr<HumidityBaseline> humidity;
     std::shared_ptr<PrecipBaseline> precip;
     std::shared_ptr<CloudBaseline> cloud;
+    std::shared_ptr<DynamicalBaseline> dynamical;
 };
 
 struct SiteExportProgress {

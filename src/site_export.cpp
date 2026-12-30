@@ -182,8 +182,80 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         }
     }
 
+    std::vector<DynamicalSample> dynHistSeries;
+    if ((req.includeTemp || req.includeWind || req.includePressure ||
+         req.includeHumidity) &&
+        services.dynamical && req.startUtc <= req.endUtc &&
+        !isCancelled(progress)) {
+        services.dynamical->fetchHistoricalSeries(
+            req.latDeg, req.lonDeg, req.startUtc, req.endUtc, dynHistSeries);
+    }
+
+    auto makeDynL1Callback = [&](BaselineMode bMode) -> L1OffsetCallback {
+        if (dynHistSeries.empty()) return {};
+        if (bMode != BaselineMode::ChelsaTemp &&
+            bMode != BaselineMode::HumidityRh &&
+            bMode != BaselineMode::PressureMslp &&
+            bMode != BaselineMode::WindLogRatio) {
+            return {};
+        }
+        return [&dynHistSeries, &services, bMode, fallbackElev = req.elevM](
+                   double lat, double lon, int64_t ts,
+                   double &outL1) -> bool {
+            const DynamicalSample ds =
+                DynamicalBaseline::interpolateSeries(dynHistSeries, ts);
+            if (!ds.valid) return false;
+            const double elev =
+                services.elevation
+                    ? services.elevation->sampleGlobal(lat, lon)
+                    : fallbackElev;
+            switch (bMode) {
+            case BaselineMode::ChelsaTemp: {
+                if (!ds.hasTemp) return false;
+                const double baseT =
+                    services.chelsa
+                        ? services.chelsa->sampleAtTimestamp(lat, lon, ts, elev)
+                        : ChelsaBaseline::fallbackTempC(lat, elev);
+                outL1 = ds.tempC - baseT;
+                return std::isfinite(outL1);
+            }
+            case BaselineMode::HumidityRh: {
+                if (!ds.hasDewPoint) return false;
+                const double baseTd =
+                    services.humidity
+                        ? services.humidity->sampleDewPointCAtTimestamp(
+                              lat, lon, ts, elev)
+                        : HumidityBaseline::fallbackDewPointC(lat, elev);
+                outL1 = ds.dewPointC - baseTd;
+                return std::isfinite(outL1);
+            }
+            case BaselineMode::PressureMslp: {
+                if (!ds.hasPressure) return false;
+                const double baseP =
+                    PressureBaseline::baselineMslpHpa(lat, lon, ts);
+                outL1 = ds.pressureMslpHpa - baseP;
+                return std::isfinite(outL1);
+            }
+            case BaselineMode::WindLogRatio: {
+                if (!ds.hasWind) return false;
+                const double base10m =
+                    services.wind
+                        ? services.wind->sample10mAtTimestamp(lat, lon, ts,
+                                                               elev)
+                        : WindBaseline::fallbackWind10m(elev);
+                outL1 = std::log((ds.windMs + WindBaseline::kLogRatioEpsMs) /
+                                 (base10m + WindBaseline::kLogRatioEpsMs));
+                return std::isfinite(outL1);
+            }
+            default:
+                return false;
+            }
+        };
+    };
+
     auto prepareVar = [&](WeatherVar var, BaselineMode bMode,
                           SpatioTemporalModel &outStm) {
+        const L1OffsetCallback l1Cb = makeDynL1Callback(bMode);
         if (!req.useGroundSensors || !services.stationPool) {
             outStm = fitSpatioTemporalVar(
                 {}, var, bMode,
@@ -192,7 +264,7 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
                              services.precip, services.elevation, false},
                 req.startUtc, &siteVp,
                 progress ? progress->cancelRequested : nullptr, req.latDeg,
-                req.lonDeg);
+                req.lonDeg, l1Cb);
             return;
         }
         std::vector<DataPoint> varPts;
@@ -232,7 +304,7 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         outStm = fitSpatioTemporalVar(
             histPts, var, bMode, refs, req.startUtc, &siteVp,
             progress ? progress->cancelRequested : nullptr, req.latDeg,
-            req.lonDeg);
+            req.lonDeg, l1Cb);
     };
 
     SpatioTemporalModel solarStm, tempStm, windStm, pressStm, humStm,
@@ -262,6 +334,12 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         prepareVar(WeatherVar::Precip, BaselineMode::Precipitation,
                    precipStm);
     }
+
+    const double tempTdCorr =
+        (req.includeHumidity)
+            ? HumidityBaseline::estimateTempTdCorrelation(tempStm.samples,
+                                                          humStm.samples)
+            : 0.65;
 
     const auto &solarModel = solarStm.model;
     const auto &solarVp = solarStm.vp;
@@ -506,15 +584,24 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
             return res;
         };
 
+        const DynamicalSample dynAtT =
+            !dynHistSeries.empty()
+                ? DynamicalBaseline::interpolateSeries(dynHistSeries, t)
+                : DynamicalSample{};
+
         double curTempC = baseT;
         double curTempStdC = 0.0;
         if (req.includeTemp || req.includeHumidity || req.includePressure) {
             const KrigingResult rawT = queryWindow(
                 tempSamples, tempModel, tempVp, tempWinSec, hasTempSensors, 0.0);
-            curTempC = rawT.mean + baseT;
+            const double l1TempShift =
+                (tempStm.l1Rho > 0.0 && dynAtT.valid && dynAtT.hasTemp)
+                    ? tempStm.l1Rho * (dynAtT.tempC - baseT)
+                    : 0.0;
+            curTempC = rawT.mean + baseT + l1TempShift;
             curTempStdC = hasTempSensors ? rawT.stdDev : 0.0;
             if (req.includeTemp) {
-                ur.tempBaselineC = baseT;
+                ur.tempBaselineC = baseT + l1TempShift;
                 ur.tempC = curTempC;
                 ur.tempStdC = curTempStdC;
                 ur.tempCi95Low = ur.tempC - 1.96 * ur.tempStdC;
@@ -535,8 +622,14 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
                 static_cast<int64_t>(
                     std::max(2.5 * windVp.timeRangeHours * 3600.0, 6.0 * 3600.0)),
                 hasWindSensors, 0.0);
+            const double l1WindShift =
+                (windStm.l1Rho > 0.0 && dynAtT.valid && dynAtT.hasWind)
+                    ? windStm.l1Rho *
+                          std::log((dynAtT.windMs + WindBaseline::kLogRatioEpsMs) /
+                                   (base10m + WindBaseline::kLogRatioEpsMs))
+                    : 0.0;
             const WindReconstruction wRec = WindBaseline::fromLogRatio(
-                rawW.mean, rawW.stdDev, base10m, base10m, false);
+                rawW.mean + l1WindShift, rawW.stdDev, base10m, base10m, false);
             ur.windBaselineMs = base10m;
             ur.windMs = wRec.mean;
             ur.windStdMs = hasWindSensors ? wRec.stdDev : 0.0;
@@ -552,11 +645,16 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
                 static_cast<int64_t>(std::max(
                     2.5 * pressVp.timeRangeHours * 3600.0, 12.0 * 3600.0)),
                 hasPressSensors, 0.0);
-            const PressureReconstruction pRec = PressureBaseline::reconstruct(
-                rawP.mean, rawP.stdDev, req.latDeg, req.lonDeg, exportElevM, t,
-                curTempC, 50.0);
-            ur.pressureBaselineHpa =
+            const double baseP =
                 PressureBaseline::baselineMslpHpa(req.latDeg, req.lonDeg, t);
+            const double l1PressShift =
+                (pressStm.l1Rho > 0.0 && dynAtT.valid && dynAtT.hasPressure)
+                    ? pressStm.l1Rho * (dynAtT.pressureMslpHpa - baseP)
+                    : 0.0;
+            const PressureReconstruction pRec = PressureBaseline::reconstruct(
+                rawP.mean + l1PressShift, rawP.stdDev, req.latDeg, req.lonDeg,
+                exportElevM, t, curTempC, 50.0);
+            ur.pressureBaselineHpa = baseP + l1PressShift;
             ur.pressureMslpHpa = pRec.mslpHpa;
             ur.pressureStationHpa = pRec.stationHpa;
             ur.pressureStdHpa = hasPressSensors ? pRec.mslpStdHpa : 0.0;
@@ -586,8 +684,14 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
                 static_cast<int64_t>(
                     std::max(2.5 * humVp.timeRangeHours * 3600.0, 8.0 * 3600.0)),
                 hasHumSensors, 0.0);
-            const HumidityReconstruction hRec = HumidityBaseline::reconstruct(
-                curTempC, curTempStdC, baseTd + rawH.mean, rawH.stdDev);
+            const double l1TdShift =
+                (humStm.l1Rho > 0.0 && dynAtT.valid && dynAtT.hasDewPoint)
+                    ? humStm.l1Rho * (dynAtT.dewPointC - baseTd)
+                    : 0.0;
+            const HumidityReconstruction hRec =
+                HumidityBaseline::reconstructCorrelated(
+                    curTempC, curTempStdC, baseTd + l1TdShift + rawH.mean,
+                    rawH.stdDev, tempTdCorr);
             ur.humidityBaselineRh = baseRh;
             ur.rhPct = hRec.rhPct;
             ur.rhStdPct = hasHumSensors ? hRec.rhStdPct : 0.0;

@@ -3,6 +3,7 @@
 #include "cloud_baseline.hpp"
 #include "data_overlay.hpp"
 #include "dataset.hpp"
+#include "dynamical_baseline.hpp"
 #include "elevation.hpp"
 #include "europe_providers.hpp"
 #include "http_utils.hpp"
@@ -152,7 +153,7 @@ KrigingResult reconstructKrigingResult(
     KrigingResult out = rawRes;
     switch (baseline.mode) {
     case BaselineMode::ChelsaTemp: {
-        const double baseT =
+        double baseT =
             baseline.chelsa
                 ? (useCoarse
                        ? baseline.chelsa->sampleCoarseAtTimestamp(
@@ -160,6 +161,13 @@ KrigingResult reconstructKrigingResult(
                        : baseline.chelsa->sampleAtTimestamp(
                              latDeg, lonDeg, timestampSec, elevM))
                 : ChelsaBaseline::fallbackTempC(latDeg, elevM);
+        if (baseline.dynamical && baseline.l1Rho > 0.0) {
+            const DynamicalSample ds =
+                baseline.dynamical->sampleLive(latDeg, lonDeg, timestampSec);
+            if (ds.valid && ds.hasTemp) {
+                baseT += baseline.l1Rho * (ds.tempC - baseT);
+            }
+        }
         out.mean += baseT;
         out.ci95Low += baseT;
         out.ci95High += baseT;
@@ -240,8 +248,19 @@ KrigingResult reconstructKrigingResult(
                                     latDeg, lonDeg, timestampSec, elevM))
                        : WindBaseline::shear10mTo100m(base10m, elevM))
                 : base10m;
+        double l1WindShift = 0.0;
+        if (baseline.dynamical && baseline.l1Rho > 0.0) {
+            const DynamicalSample ds =
+                baseline.dynamical->sampleLive(latDeg, lonDeg, timestampSec);
+            if (ds.valid && ds.hasWind) {
+                l1WindShift =
+                    baseline.l1Rho *
+                    std::log((ds.windMs + WindBaseline::kLogRatioEpsMs) /
+                             (base10m + WindBaseline::kLogRatioEpsMs));
+            }
+        }
         const WindReconstruction rec = WindBaseline::fromLogRatio(
-            rawRes.mean, rawRes.stdDev, base10m, base100m,
+            rawRes.mean + l1WindShift, rawRes.stdDev, base10m, base100m,
             baseline.windHubHeight100m);
         out.mean = rec.mean;
         out.stdDev = rec.stdDev;
@@ -258,9 +277,19 @@ KrigingResult reconstructKrigingResult(
                        : baseline.chelsa->sampleAtTimestamp(
                              latDeg, lonDeg, timestampSec, elevM))
                 : ChelsaBaseline::fallbackTempC(latDeg, elevM);
+        double l1PressShift = 0.0;
+        if (baseline.dynamical && baseline.l1Rho > 0.0) {
+            const DynamicalSample ds =
+                baseline.dynamical->sampleLive(latDeg, lonDeg, timestampSec);
+            if (ds.valid && ds.hasPressure) {
+                const double baseP =
+                    PressureBaseline::baselineMslpHpa(latDeg, lonDeg, timestampSec);
+                l1PressShift = baseline.l1Rho * (ds.pressureMslpHpa - baseP);
+            }
+        }
         const PressureReconstruction rec = PressureBaseline::reconstruct(
-            rawRes.mean, rawRes.stdDev, latDeg, lonDeg, elevM, timestampSec,
-            tempC, 50.0);
+            rawRes.mean + l1PressShift, rawRes.stdDev, latDeg, lonDeg, elevM,
+            timestampSec, tempC, 50.0);
         out.mean = rec.mslpHpa;
         out.stdDev = rec.mslpStdHpa;
         out.ci95Low = rec.mslpCi95Low;
@@ -297,8 +326,18 @@ KrigingResult reconstructKrigingResult(
                        : baseline.humidity->sampleDewPointCAtTimestamp(
                              latDeg, lonDeg, timestampSec, elevM))
                 : HumidityBaseline::fallbackDewPointC(latDeg, elevM);
-        const HumidityReconstruction rec = HumidityBaseline::reconstruct(
-            tempC, tempStdC, baseTd + rawRes.mean, rawRes.stdDev);
+        double l1TdShift = 0.0;
+        if (baseline.dynamical && baseline.l1Rho > 0.0) {
+            const DynamicalSample ds =
+                baseline.dynamical->sampleLive(latDeg, lonDeg, timestampSec);
+            if (ds.valid && ds.hasDewPoint) {
+                l1TdShift = baseline.l1Rho * (ds.dewPointC - baseTd);
+            }
+        }
+        const HumidityReconstruction rec =
+            HumidityBaseline::reconstructCorrelated(
+                tempC, tempStdC, baseTd + l1TdShift + rawRes.mean, rawRes.stdDev,
+                baseline.tempTdCorr);
         out.mean = rec.rhPct;
         out.stdDev = rec.rhStdPct;
         out.ci95Low = rec.ci95RhLow;
@@ -878,6 +917,8 @@ int main(int argc, char *argv[]) {
     auto pressureBaseline = std::make_shared<PressureBaseline>();
     auto humidityBaseline = std::make_shared<HumidityBaseline>(
         ".cache/baselines/cog", chelsaBaseline);
+    auto dynamicalBaseline =
+        std::make_shared<DynamicalBaseline>(".cache/data/dynamical");
     auto windVectorBaseline = std::make_shared<WindVectorBaseline>();
     auto precipBaseline =
         std::make_shared<PrecipBaseline>(".cache/baselines/cog");
@@ -1143,6 +1184,7 @@ int main(int argc, char *argv[]) {
         std::shared_ptr<const LocalKriging> model;
         std::shared_ptr<const PrecipHurdleKriging> precipHurdle;
         std::shared_ptr<const std::vector<DataPoint>> rawPoints;
+        std::shared_ptr<const std::vector<KrigingSample>> samples;
         VariogramParams fittedParams{};
         DatasetDisplayConfig cfg{};
         std::string breakdown;
@@ -1150,6 +1192,8 @@ int main(int argc, char *argv[]) {
         int64_t snapshotTimeSec{0};
         uint64_t poolVersion{0};
         double solarCloudRho{1.0};
+        double l1Rho{0.0};
+        double tempTdCorr{0.65};
     };
     std::vector<CachedDatasetModel> datasetCache(datasetRegistry.size());
 
@@ -1165,8 +1209,17 @@ int main(int argc, char *argv[]) {
         cfg.humidity = humidityBaseline;
         cfg.precip = precipBaseline;
         cfg.precipHurdle = activePrecipHurdle;
+        cfg.dynamical = dynamicalBaseline;
         if (!datasetCache.empty() && datasetCache[0].valid) {
             cfg.tempModel = datasetCache[0].model;
+        }
+        for (size_t di = 0; di < datasetRegistry.size(); ++di) {
+            if (datasetRegistry[di].baselineMode == mode &&
+                datasetCache[di].valid) {
+                cfg.l1Rho = datasetCache[di].l1Rho;
+                cfg.tempTdCorr = datasetCache[di].tempTdCorr;
+                break;
+            }
         }
         cfg.timestampSec = tsSec;
         cfg.solarTerrainTilted = controls.solarTerrainTilted;
@@ -1505,6 +1558,8 @@ int main(int argc, char *argv[]) {
                     c.model = activeModel;
                     c.precipHurdle = hurdleModel;
                     c.rawPoints = activeRawPoints;
+                    c.samples =
+                        std::make_shared<std::vector<KrigingSample>>(samples);
                     c.fittedParams = activeModel ? activeModel->variogramParams()
                                                  : VariogramParams{};
                     c.cfg = activeCfg;
@@ -1512,11 +1567,19 @@ int main(int argc, char *argv[]) {
                     c.status = pendingStatus;
                     c.snapshotTimeSec = activeSnapshotTimeSec;
                     c.solarCloudRho = fittedRho;
+                    if (entry.baselineMode == BaselineMode::HumidityRh &&
+                        !datasetCache.empty() && datasetCache[0].valid &&
+                        datasetCache[0].samples) {
+                        c.tempTdCorr =
+                            HumidityBaseline::estimateTempTdCorrelation(
+                                *datasetCache[0].samples, *c.samples);
+                    }
                     c.poolVersion =
                         entry.multiVar
                             ? stationPool->versionFor(
                                   entry.multiVar->variable())
                             : 0;
+                    baseCfg.tempTdCorr = c.tempTdCorr;
                 }
                 loaderDoneGen.store(gen, std::memory_order_release);
             }
@@ -2143,6 +2206,7 @@ int main(int argc, char *argv[]) {
                 const GeoBounds localBounds{localMinLat, localMaxLat,
                                             localMinLon, localMaxLon};
                 double localRho = req.baseCfg.solarCloudRho;
+                double localL1Rho = 0.0;
                 std::vector<KrigingSample> localSamples;
                 if (req.baseCfg.useSensorData &&
                     req.baseCfg.mode != BaselineMode::CloudCover &&
@@ -2164,10 +2228,90 @@ int main(int argc, char *argv[]) {
                                              precipBaseline,
                                              elevationService,
                                              req.baseCfg.solarUseCloudBaseline};
+                    L1OffsetCallback liveL1Cb;
+                    if (dynamicalBaseline &&
+                        (req.baseCfg.mode == BaselineMode::ChelsaTemp ||
+                         req.baseCfg.mode == BaselineMode::HumidityRh ||
+                         req.baseCfg.mode == BaselineMode::PressureMslp ||
+                         req.baseCfg.mode == BaselineMode::WindLogRatio)) {
+                        liveL1Cb = [&](double lat, double lon, int64_t ts,
+                                       double &outL1) -> bool {
+                            const DynamicalSample ds =
+                                dynamicalBaseline->sampleLive(lat, lon, ts);
+                            if (!ds.valid) return false;
+                            const double elev =
+                                elevationService
+                                    ? elevationService->sampleGlobal(lat, lon)
+                                    : detElev;
+                            if (req.baseCfg.mode == BaselineMode::ChelsaTemp &&
+                                ds.hasTemp) {
+                                const double bT =
+                                    chelsaBaseline
+                                        ? chelsaBaseline->sampleAtTimestamp(
+                                              lat, lon, ts, elev)
+                                        : ChelsaBaseline::fallbackTempC(lat,
+                                                                        elev);
+                                outL1 = ds.tempC - bT;
+                                return std::isfinite(outL1);
+                            }
+                            if (req.baseCfg.mode == BaselineMode::HumidityRh &&
+                                ds.hasDewPoint) {
+                                const double bTd =
+                                    humidityBaseline
+                                        ? humidityBaseline
+                                              ->sampleDewPointCAtTimestamp(
+                                                  lat, lon, ts, elev)
+                                        : HumidityBaseline::fallbackDewPointC(
+                                              lat, elev);
+                                outL1 = ds.dewPointC - bTd;
+                                return std::isfinite(outL1);
+                            }
+                            if (req.baseCfg.mode ==
+                                    BaselineMode::PressureMslp &&
+                                ds.hasPressure) {
+                                outL1 = ds.pressureMslpHpa -
+                                        PressureBaseline::baselineMslpHpa(
+                                            lat, lon, ts);
+                                return std::isfinite(outL1);
+                            }
+                            if (req.baseCfg.mode ==
+                                    BaselineMode::WindLogRatio &&
+                                ds.hasWind) {
+                                const double bW =
+                                    windBaseline
+                                        ? windBaseline->sample10mAtTimestamp(
+                                              lat, lon, ts, elev)
+                                        : WindBaseline::fallbackWind10m(elev);
+                                outL1 = std::log(
+                                    (ds.windMs + WindBaseline::kLogRatioEpsMs) /
+                                    (bW + WindBaseline::kLogRatioEpsMs));
+                                return std::isfinite(outL1);
+                            }
+                            return false;
+                        };
+                    }
                     localSamples = buildDetrendedSamples(
                         detrendSrc, req.baseCfg.mode, inspectRefs, req.ts,
-                        false, &localBounds, &localRho);
+                        false, &localBounds, &localRho, liveL1Cb,
+                        &localL1Rho);
                     applySpatialMadQc(localSamples, req.baseCfg.mode);
+                    localBaseCfg.l1Rho = localL1Rho;
+                    if (req.baseCfg.mode == BaselineMode::HumidityRh) {
+                        std::shared_ptr<const std::vector<KrigingSample>>
+                            tempSampsPtr;
+                        {
+                            std::lock_guard<std::mutex> lock(modelMutex);
+                            if (!datasetCache.empty() &&
+                                datasetCache[0].valid) {
+                                tempSampsPtr = datasetCache[0].samples;
+                            }
+                        }
+                        if (tempSampsPtr) {
+                            localBaseCfg.tempTdCorr =
+                                HumidityBaseline::estimateTempTdCorrelation(
+                                    *tempSampsPtr, localSamples);
+                        }
+                    }
                 }
                 if (inspectSeq.load(std::memory_order_acquire) != req.seq) {
                     continue;
@@ -4171,6 +4315,88 @@ int main(int argc, char *argv[]) {
                                                     precipBaseline,
                                                     elevationService,
                                                     false};
+                            std::vector<DynamicalSample> dynHistSeries;
+                            if ((incTemp || incWind || incPressure ||
+                                 incHumidity) &&
+                                dynamicalBaseline && startUtc <= endUtc &&
+                                !exportSync.cancelRequested.load(
+                                    std::memory_order_acquire)) {
+                                dynamicalBaseline->fetchHistoricalSeries(
+                                    latDeg, lonDeg, startUtc, endUtc,
+                                    dynHistSeries);
+                            }
+                            auto makeDynL1Cb =
+                                [&](BaselineMode bMode) -> L1OffsetCallback {
+                                if (dynHistSeries.empty()) return {};
+                                if (bMode != BaselineMode::ChelsaTemp &&
+                                    bMode != BaselineMode::HumidityRh &&
+                                    bMode != BaselineMode::PressureMslp &&
+                                    bMode != BaselineMode::WindLogRatio) {
+                                    return {};
+                                }
+                                return [&](double lat, double lon, int64_t ts,
+                                           double &outL1) -> bool {
+                                    const DynamicalSample ds =
+                                        DynamicalBaseline::interpolateSeries(
+                                            dynHistSeries, ts);
+                                    if (!ds.valid) return false;
+                                    const double elev =
+                                        elevationService
+                                            ? elevationService->sampleGlobal(
+                                                  lat, lon)
+                                            : 0.0;
+                                    if (bMode == BaselineMode::ChelsaTemp &&
+                                        ds.hasTemp) {
+                                        const double bT =
+                                            chelsaBaseline
+                                                ? chelsaBaseline
+                                                      ->sampleAtTimestamp(
+                                                          lat, lon, ts, elev)
+                                                : ChelsaBaseline::fallbackTempC(
+                                                      lat, elev);
+                                        outL1 = ds.tempC - bT;
+                                        return std::isfinite(outL1);
+                                    }
+                                    if (bMode == BaselineMode::HumidityRh &&
+                                        ds.hasDewPoint) {
+                                        const double bTd =
+                                            humidityBaseline
+                                                ? humidityBaseline
+                                                      ->sampleDewPointCAtTimestamp(
+                                                          lat, lon, ts, elev)
+                                                : HumidityBaseline::
+                                                      fallbackDewPointC(lat,
+                                                                        elev);
+                                        outL1 = ds.dewPointC - bTd;
+                                        return std::isfinite(outL1);
+                                    }
+                                    if (bMode == BaselineMode::PressureMslp &&
+                                        ds.hasPressure) {
+                                        outL1 = ds.pressureMslpHpa -
+                                                PressureBaseline::
+                                                    baselineMslpHpa(lat, lon,
+                                                                    ts);
+                                        return std::isfinite(outL1);
+                                    }
+                                    if (bMode == BaselineMode::WindLogRatio &&
+                                        ds.hasWind) {
+                                        const double bW =
+                                            windBaseline
+                                                ? windBaseline
+                                                      ->sample10mAtTimestamp(
+                                                          lat, lon, ts, elev)
+                                                : WindBaseline::fallbackWind10m(
+                                                      elev);
+                                        outL1 = std::log(
+                                            (ds.windMs +
+                                             WindBaseline::kLogRatioEpsMs) /
+                                            (bW +
+                                             WindBaseline::kLogRatioEpsMs));
+                                        return std::isfinite(outL1);
+                                    }
+                                    return false;
+                                };
+                            };
                             auto prepareVar = [&](WeatherVar var,
                                                   BaselineMode bMode,
                                                   SpatioTemporalModel &outStm) {
@@ -4219,7 +4445,7 @@ int main(int argc, char *argv[]) {
                                 outStm = fitSpatioTemporalVar(
                                     histPts, var, bMode, exportRefs, startUtc,
                                     &siteVp, &exportSync.cancelRequested,
-                                    latDeg, lonDeg);
+                                    latDeg, lonDeg, makeDynL1Cb(bMode));
                             };
 
                             SpatioTemporalModel solarStm, tempStm, windStm,
@@ -4574,17 +4800,29 @@ int main(int argc, char *argv[]) {
                                     return res;
                                 };
 
+                                const DynamicalSample dynAtT =
+                                    !dynHistSeries.empty()
+                                        ? DynamicalBaseline::interpolateSeries(
+                                              dynHistSeries, t)
+                                        : DynamicalSample{};
+
                                 double curTempC = baseT;
                                 double curTempStdC = 0.0;
                                 if (incTemp || incHumidity || incPressure) {
                                     const KrigingResult rawT = queryWindow(
                                         tempSamples, tempModel, tempVp,
                                         tempWinSec, hasTempSensors, 0.0);
-                                    curTempC = rawT.mean + baseT;
+                                    const double l1TempShift =
+                                        (tempStm.l1Rho > 0.0 && dynAtT.valid &&
+                                         dynAtT.hasTemp)
+                                            ? tempStm.l1Rho *
+                                                  (dynAtT.tempC - baseT)
+                                            : 0.0;
+                                    curTempC = rawT.mean + baseT + l1TempShift;
                                     curTempStdC =
                                         hasTempSensors ? rawT.stdDev : 0.0;
                                     if (incTemp) {
-                                        ur.tempBaselineC = baseT;
+                                        ur.tempBaselineC = baseT + l1TempShift;
                                         ur.tempC = curTempC;
                                         ur.tempStdC = curTempStdC;
                                         ur.tempCi95Low =
@@ -4687,10 +4925,20 @@ int main(int argc, char *argv[]) {
                                             2.5 * humVp.timeRangeHours * 3600.0,
                                             8.0 * 3600.0)),
                                         hasHumSensors, 0.0);
+                                    const double l1TdShift =
+                                        (humStm.l1Rho > 0.0 && dynAtT.valid &&
+                                         dynAtT.hasDewPoint)
+                                            ? humStm.l1Rho *
+                                                  (dynAtT.dewPointC - baseTd)
+                                            : 0.0;
                                     const HumidityReconstruction hRec =
-                                        HumidityBaseline::reconstruct(
+                                        HumidityBaseline::reconstructCorrelated(
                                             curTempC, curTempStdC,
-                                            baseTd + rawH.mean, rawH.stdDev);
+                                            baseTd + l1TdShift + rawH.mean,
+                                            rawH.stdDev,
+                                            HumidityBaseline::
+                                                estimateTempTdCorrelation(
+                                                    tempSamples, humSamples));
                                     ur.humidityBaselineRh = baseRh;
                                     ur.rhPct = hRec.rhPct;
                                     ur.rhStdPct =

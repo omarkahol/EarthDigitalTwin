@@ -1,5 +1,6 @@
 #include "chelsa_baseline.hpp"
 #include "cloud_baseline.hpp"
+#include "dynamical_baseline.hpp"
 #include "elevation.hpp"
 #include "europe_providers.hpp"
 #include "http_utils.hpp"
@@ -320,6 +321,7 @@ int cmdExport(int argc, char *argv[]) {
     auto pressure = std::make_shared<PressureBaseline>();
     auto humidity = std::make_shared<HumidityBaseline>(".cache/baselines/cog", chelsa);
     auto precip = std::make_shared<PrecipBaseline>(".cache/baselines/cog");
+    auto dynamical = std::make_shared<DynamicalBaseline>(".cache/data/dynamical");
 
     earth::export_site::SiteExportServices services;
     services.stationPool = stationPool.get();
@@ -330,6 +332,7 @@ int cmdExport(int argc, char *argv[]) {
     services.humidity = humidity;
     services.precip = precip;
     services.cloud = cloud;
+    services.dynamical = dynamical;
 
     earth::export_site::SiteExportResult res;
     if (!earth::export_site::runUnifiedSiteExport(req, services, res)) {

@@ -4,6 +4,7 @@
 #include "chelsa_baseline.hpp"
 #include "cloud_baseline.hpp"
 #include "dataset.hpp"
+#include "dynamical_baseline.hpp"
 #include "elevation.hpp"
 #include "hud.hpp"
 #include "humidity_baseline.hpp"
@@ -36,10 +37,13 @@ struct OverlayBaselineConfig {
     std::shared_ptr<const PrecipBaseline> precip;
     std::shared_ptr<const PrecipHurdleKriging> precipHurdle;
     std::shared_ptr<const LocalKriging> tempModel;
+    std::shared_ptr<const DynamicalBaseline> dynamical;
     int64_t timestampSec{0};
     bool solarTerrainTilted{true};
     bool solarUseCloudBaseline{true};
     double solarCloudRho{1.0};
+    double l1Rho{0.0};
+    double tempTdCorr{0.65};
     int cloudLayerMode{0}; // 0=Total, 1=Low, 2=Mid, 3=High
     bool windHubHeight100m{false};
     bool useSensorData{true};
