@@ -274,6 +274,13 @@ class IStationProvider {
     }
 
     // Optional historical station time-series fetch for a requested variable.
+    // Canonical output units for DataPoint::value:
+    //   Temperature: deg C
+    //   SolarGhi:    W/m^2 (interval-integrated feeds normalized at midpoint)
+    //   WindSpeed:   m/s
+    //   Pressure:    hPa MSLP (station-pressure feeds must be reduced to MSLP)
+    //   Humidity:    Td in deg C (RH%-only feeds must convert using co-located T)
+    //   Precip:      mm/h
     virtual bool fetchHistory(
         const std::vector<std::string> &stationIds,
         WeatherVar var,

@@ -1,5 +1,7 @@
 #include "europe_providers.hpp"
+#include "chelsa_baseline.hpp"
 #include "humidity_baseline.hpp"
+#include "pressure_baseline.hpp"
 
 #include "http_utils.hpp"
 
@@ -507,7 +509,7 @@ class MetarProvider : public IStationProvider {
     GeoBounds bounds() const override { return {-90.0, 90.0, -180.0, 180.0}; }
     VarMask supportedVars() const override {
         return VarMask::Temp | VarMask::Wind | VarMask::Pressure |
-               VarMask::Humidity;
+               VarMask::Humidity | VarMask::Precip;
     }
     bool isGlobal() const override { return true; }
 
@@ -530,7 +532,8 @@ class MetarProvider : public IStationProvider {
         if (!gunzipBuffer(rawBytes, csvText)) return false;
 
         int idxStn = -1, idxLat = -1, idxLon = -1, idxElev = -1, idxTemp = -1,
-            idxDewp = -1, idxTime = -1, idxWspd = -1, idxWdir = -1, idxSlp = -1;
+            idxDewp = -1, idxTime = -1, idxWspd = -1, idxWdir = -1, idxSlp = -1,
+            idxAlti = -1, idxPrecip = -1;
         bool headerFound = false;
 
         std::unordered_map<std::string, StationObs> latest;
@@ -565,6 +568,10 @@ class MetarProvider : public IStationProvider {
                         idxWdir = static_cast<int>(i);
                     else if (k == "sea_level_pressure_mb")
                         idxSlp = static_cast<int>(i);
+                    else if (k == "altim_in_hg")
+                        idxAlti = static_cast<int>(i);
+                    else if (k == "precip_in")
+                        idxPrecip = static_cast<int>(i);
                 }
                 if (idxStn >= 0 && idxLat >= 0 && idxLon >= 0) {
                     headerFound = true;
@@ -637,10 +644,28 @@ class MetarProvider : public IStationProvider {
                 if (parseDoubleStrict(cols[idxSlp], p) && p >= 850.0 &&
                     p <= 1100.0) {
                     obs.pressureHpa = p;
+                    obs.pressureRef = 1; // PressureRef::Mslp
+                }
+            }
+            if (!obs.pressureHpa.has_value() && idxAlti >= 0 &&
+                static_cast<int>(cols.size()) > idxAlti) {
+                double alti = 0.0;
+                if (parseDoubleStrict(cols[idxAlti], alti) && alti >= 25.0 &&
+                    alti <= 32.5) {
+                    obs.pressureHpa = alti * 33.8638866667;
+                    obs.pressureRef = 3; // PressureRef::AltimeterQnh
+                }
+            }
+            if (idxPrecip >= 0 && static_cast<int>(cols.size()) > idxPrecip) {
+                double pin = 0.0;
+                if (parseDoubleStrict(cols[idxPrecip], pin) && pin >= 0.0 &&
+                    pin * 25.4 <= 500.0) {
+                    obs.precipMmH = pin * 25.4;
                 }
             }
 
-            if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value()) {
+            if (!obs.tempC.has_value() && !obs.windSpeedMs.has_value() &&
+                !obs.pressureHpa.has_value() && !obs.precipMmH.has_value()) {
                 continue;
             }
 
@@ -687,10 +712,10 @@ class MetarProvider : public IStationProvider {
             maxVal = 100.0;
             break;
         case WeatherVar::Pressure:
-            iemParam = "mslp";
-            iemSubdir = "iem_mslp";
+            iemParam = "mslp,alti";
+            iemSubdir = "iem_pres";
             scale = 1.0;
-            minVal = 870.0;
+            minVal = 850.0;
             maxVal = 1085.0;
             break;
         case WeatherVar::Humidity:
@@ -705,7 +730,7 @@ class MetarProvider : public IStationProvider {
             iemSubdir = "iem_p01m";
             scale = 1.0;
             minVal = 0.0;
-            maxVal = 300.0;
+            maxVal = 500.0;
             break;
         default:
             return false;
@@ -746,7 +771,7 @@ class MetarProvider : public IStationProvider {
                                     ttl, body, 25L)) {
                     size_t pos = 0;
                     int idxValid = -1, idxLat = -1, idxLon = -1, idxElev = -1,
-                        idxVal = -1;
+                        idxVal = -1, idxAltVal = -1;
                     bool hdr = false;
                     std::vector<std::string> cols;
                     while (pos < body.size()) {
@@ -765,23 +790,48 @@ class MetarProvider : public IStationProvider {
                                 else if (k == "lon") idxLon = static_cast<int>(c);
                                 else if (k == "elevation")
                                     idxElev = static_cast<int>(c);
+                                else if (var == WeatherVar::Pressure &&
+                                         k == "mslp")
+                                    idxVal = static_cast<int>(c);
+                                else if (var == WeatherVar::Pressure &&
+                                         k == "alti")
+                                    idxAltVal = static_cast<int>(c);
                                 else if (k == iemParam)
                                     idxVal = static_cast<int>(c);
                             }
-                            if (idxValid >= 0 && idxVal >= 0) hdr = true;
+                            if (idxValid >= 0 &&
+                                (idxVal >= 0 || idxAltVal >= 0)) {
+                                hdr = true;
+                            }
                             continue;
                         }
-                        if (static_cast<int>(cols.size()) <=
-                            std::max(idxValid, idxVal)) {
+                        if (static_cast<int>(cols.size()) <= idxValid) {
                             continue;
                         }
                         int64_t ts = 0;
-                        double rawV = 0.0;
                         if (!parseIsoUtcTimestamp(cols[idxValid], ts)) continue;
                         if (ts < startUtc || ts > endUtc) continue;
-                        if (!parseDoubleStrict(cols[idxVal], rawV)) continue;
-                        const double val = rawV * scale;
-                        if (val < minVal || val > maxVal) continue;
+                        double val = 0.0;
+                        bool hasVal = false;
+                        if (idxVal >= 0 &&
+                            static_cast<int>(cols.size()) > idxVal) {
+                            double rawV = 0.0;
+                            if (parseDoubleStrict(cols[idxVal], rawV)) {
+                                val = rawV * scale;
+                                hasVal = true;
+                            }
+                        }
+                        if (!hasVal && var == WeatherVar::Pressure &&
+                            idxAltVal >= 0 &&
+                            static_cast<int>(cols.size()) > idxAltVal) {
+                            double alti = 0.0;
+                            if (parseDoubleStrict(cols[idxAltVal], alti) &&
+                                alti >= 25.0 && alti <= 32.5) {
+                                val = alti * 33.8638866667;
+                                hasVal = true;
+                            }
+                        }
+                        if (!hasVal || val < minVal || val > maxVal) continue;
                         DataPoint dp;
                         dp.stationId = id;
                         if (idxLat >= 0 &&
@@ -1007,6 +1057,10 @@ class GeoSphereTawesProvider : public IStationProvider {
   public:
     std::string name() const override { return "TAWES"; }
     GeoBounds bounds() const override { return {46.2, 49.2, 9.3, 17.3}; }
+    VarMask supportedVars() const override {
+        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind |
+               VarMask::Humidity | VarMask::Pressure | VarMask::Precip;
+    }
 
     bool fetchLatest(const std::string &cacheDir,
                      std::vector<StationObs> &out) override {
@@ -1035,7 +1089,7 @@ class GeoSphereTawesProvider : public IStationProvider {
 
             const std::string url =
                 "https://dataset.api.hub.geosphere.at/v1/station/current/"
-                "tawes-v1-10min?parameters=TL,FF,DD,GLOW&station_ids=" +
+                "tawes-v1-10min?parameters=TL,FF,DD,GLOW,RF,P,RR&station_ids=" +
                 list;
             std::string body;
             if (!fetchCachedFile(
@@ -1117,6 +1171,7 @@ class GeoSphereTawesProvider : public IStationProvider {
                 obs.latDeg = mit->second.lat;
                 obs.lonDeg = mit->second.lon;
                 obs.elevationM = mit->second.alt;
+                obs.hasElevation = true;
 
                 if (auto tl = extractLatestParam("TL", obs.timestampSec);
                     tl.has_value() && *tl >= -100.0 && *tl <= 70.0) {
@@ -1134,9 +1189,23 @@ class GeoSphereTawesProvider : public IStationProvider {
                     gl.has_value() && *gl >= 0.0 && *gl <= 1600.0) {
                     obs.solarWm2 = *gl;
                 }
+                if (auto rf = extractLatestParam("RF", obs.timestampSec);
+                    rf.has_value() && *rf >= 0.5 && *rf <= 100.5) {
+                    obs.humidityPct = std::clamp(*rf, 0.0, 100.0);
+                }
+                if (auto p = extractLatestParam("P", obs.timestampSec);
+                    p.has_value() && *p >= 500.0 && *p <= 1100.0) {
+                    obs.pressureHpa = *p;
+                    obs.pressureRef = 2; // PressureRef::Station (never PRED)
+                }
+                if (auto rr = extractLatestParam("RR", obs.timestampSec);
+                    rr.has_value() && *rr >= 0.0 && *rr * 6.0 <= 500.0) {
+                    obs.precipMmH = *rr * 6.0; // mm/10min -> mm/h
+                }
 
                 if (obs.tempC.has_value() || obs.windSpeedMs.has_value() ||
-                    obs.solarWm2.has_value()) {
+                    obs.solarWm2.has_value() || obs.humidityPct.has_value() ||
+                    obs.pressureHpa.has_value() || obs.precipMmH.has_value()) {
                     out.push_back(std::move(obs));
                 }
             }
@@ -1146,7 +1215,8 @@ class GeoSphereTawesProvider : public IStationProvider {
 
     bool supportsHistory(WeatherVar var) const override {
         return var == WeatherVar::Temperature || var == WeatherVar::SolarGhi ||
-               var == WeatherVar::WindSpeed;
+               var == WeatherVar::WindSpeed || var == WeatherVar::Pressure ||
+               var == WeatherVar::Humidity || var == WeatherVar::Precip;
     }
 
     bool fetchHistory(const std::vector<std::string> &stationIds,
@@ -1160,12 +1230,33 @@ class GeoSphereTawesProvider : public IStationProvider {
 
         const char *tawesParam = "TL";
         const char *klimaParam = "tl";
+        const char *tawesTag = "TL";
+        const char *klimaTag = "tl";
         if (var == WeatherVar::SolarGhi) {
             tawesParam = "GLOW";
             klimaParam = "cglo";
+            tawesTag = "GLOW";
+            klimaTag = "cglo";
         } else if (var == WeatherVar::WindSpeed) {
             tawesParam = "FF";
             klimaParam = "ff";
+            tawesTag = "FF";
+            klimaTag = "ff";
+        } else if (var == WeatherVar::Precip) {
+            tawesParam = "RR";
+            klimaParam = "rr";
+            tawesTag = "RR";
+            klimaTag = "rr";
+        } else if (var == WeatherVar::Humidity) {
+            tawesParam = "TL,RF";
+            klimaParam = "tl,rf";
+            tawesTag = "TL_RF";
+            klimaTag = "tl_rf";
+        } else if (var == WeatherVar::Pressure) {
+            tawesParam = "P,TL,RF";
+            klimaParam = "p,tl,rf";
+            tawesTag = "P_TL_RF";
+            klimaTag = "p_tl_rf";
         }
 
         const fs::path baseDir =
@@ -1193,8 +1284,28 @@ class GeoSphereTawesProvider : public IStationProvider {
         const std::string endStr = formatUtcIsoMinute(endUtc);
         const int ttl = (endUtc < nowSec - 86400) ? (7 * 86400) : (15 * 60);
 
+        auto extractParamArrays = [](const std::string &body,
+                                     const char *paramKey,
+                                     std::vector<double> &vals,
+                                     std::vector<bool> &ok) {
+            vals.clear();
+            ok.clear();
+            const std::string pPat = std::string("\"") + paramKey + "\"";
+            if (const size_t pk = body.find(pPat); pk != std::string::npos) {
+                const size_t dk = body.find("\"data\"", pk);
+                const size_t a0 = (dk != std::string::npos) ? body.find('[', dk)
+                                                            : std::string::npos;
+                const size_t a1 = (a0 != std::string::npos)
+                                      ? findMatchingBracket(body, a0, '[', ']')
+                                      : std::string::npos;
+                if (a0 != std::string::npos && a1 != std::string::npos) {
+                    parseNullableDoubleArray(body, a0, a1, vals, ok);
+                }
+            }
+        };
+
         auto parseGeoJsonSeries = [&](const std::string &body,
-                                      const char *paramKey,
+                                      bool isKlimaHourly,
                                       const std::string &outSid,
                                       const Meta &m) -> size_t {
             std::vector<std::string> tsStrs;
@@ -1208,34 +1319,89 @@ class GeoSphereTawesProvider : public IStationProvider {
                     parseStringArray(body, a0, a1, tsStrs);
                 }
             }
-            std::vector<double> vals;
-            std::vector<bool> ok;
-            const std::string pPat = std::string("\"") + paramKey + "\"";
-            if (const size_t pk = body.find(pPat); pk != std::string::npos) {
-                const size_t dk = body.find("\"data\"", pk);
-                const size_t a0 = (dk != std::string::npos) ? body.find('[', dk)
-                                                            : std::string::npos;
-                const size_t a1 = (a0 != std::string::npos)
-                                      ? findMatchingBracket(body, a0, '[', ']')
-                                      : std::string::npos;
-                if (a0 != std::string::npos && a1 != std::string::npos) {
-                    parseNullableDoubleArray(body, a0, a1, vals, ok);
-                }
+
+            std::vector<double> vMain, vAuxT, vAuxRh;
+            std::vector<bool> okMain, okAuxT, okAuxRh;
+            if (var == WeatherVar::Humidity) {
+                extractParamArrays(body, isKlimaHourly ? "tl" : "TL", vAuxT,
+                                   okAuxT);
+                extractParamArrays(body, isKlimaHourly ? "rf" : "RF", vMain,
+                                   okMain);
+            } else if (var == WeatherVar::Pressure) {
+                extractParamArrays(body, isKlimaHourly ? "p" : "P", vMain,
+                                   okMain);
+                extractParamArrays(body, isKlimaHourly ? "tl" : "TL", vAuxT,
+                                   okAuxT);
+                extractParamArrays(body, isKlimaHourly ? "rf" : "RF", vAuxRh,
+                                   okAuxRh);
+            } else {
+                const char *pk = isKlimaHourly ? klimaParam : tawesParam;
+                extractParamArrays(body, pk, vMain, okMain);
             }
+
             size_t added = 0;
-            const size_t cnt = std::min(tsStrs.size(), vals.size());
+            const size_t cnt = std::min(tsStrs.size(), vMain.size());
             for (size_t k = 0; k < cnt; ++k) {
-                if (!ok[k]) continue;
+                if (!okMain[k]) continue;
                 int64_t ts = 0;
                 if (!parseIsoUtcTimestamp(tsStrs[k], ts)) continue;
                 if (ts < startUtc || ts > endUtc) continue;
+
+                double outVal = vMain[k];
+                int64_t outTs = ts;
+                if (var == WeatherVar::SolarGhi) {
+                    double wm2 = 0.0;
+                    int64_t midTs = ts;
+                    if (isKlimaHourly) {
+                        if (!normalizeSolarWm2(outVal, SolarUnit::Wm2, 3600, ts,
+                                               wm2, midTs)) {
+                            continue;
+                        }
+                    } else {
+                        if (!normalizeSolarWm2(outVal, SolarUnit::Wm2, 600, ts,
+                                               wm2, midTs)) {
+                            continue;
+                        }
+                    }
+                    outVal = wm2;
+                    outTs = midTs;
+                } else if (var == WeatherVar::Precip) {
+                    outVal = isKlimaHourly ? outVal : (outVal * 6.0);
+                    if (outVal < 0.0 || outVal > 500.0) continue;
+                } else if (var == WeatherVar::Humidity) {
+                    if (k >= vAuxT.size() || !okAuxT[k]) continue;
+                    const double tC = vAuxT[k];
+                    const double rh = vMain[k];
+                    if (tC < -60.0 || tC > 55.0 || rh < 0.5 || rh > 100.5) {
+                        continue;
+                    }
+                    outVal = HumidityBaseline::dewPointFromTempRh(
+                        tC, std::min(rh, 100.0));
+                } else if (var == WeatherVar::Pressure) {
+                    if (outVal < 500.0 || outVal > 1100.0) continue;
+                    const double tC = (k < vAuxT.size() && okAuxT[k])
+                                          ? vAuxT[k]
+                                          : ChelsaBaseline::fallbackTempC(
+                                                m.lat, m.alt);
+                    const double rh = (k < vAuxRh.size() && okAuxRh[k])
+                                          ? std::clamp(vAuxRh[k], 0.0, 100.0)
+                                          : 50.0;
+                    double mslp = 0.0;
+                    if (!PressureBaseline::normalizeToMslp(
+                            outVal, PressureRef::Station, m.alt, tC, m.lat,
+                            mslp, rh, true)) {
+                        continue;
+                    }
+                    outVal = mslp;
+                }
+
                 DataPoint dp;
                 dp.stationId = outSid;
                 dp.latDeg = m.lat;
                 dp.lonDeg = m.lon;
                 dp.elevationM = m.alt;
-                dp.value = vals[k];
-                dp.timestampSec = ts;
+                dp.value = outVal;
+                dp.timestampSec = outTs;
                 out.push_back(std::move(dp));
                 ++added;
             }
@@ -1277,12 +1443,12 @@ class GeoSphereTawesProvider : public IStationProvider {
                             if (fetchCachedFile(
                                     histDir /
                                         ("klima_" + std::to_string(bestKlimaId) +
-                                         "_" + klimaParam + "_" +
+                                         "_" + klimaTag + "_" +
                                          std::to_string(startUtc) + "_" +
                                          std::to_string(endUtc) + ".json"),
                                     url, ttl, body, 30L)) {
-                                added = parseGeoJsonSeries(body, klimaParam,
-                                                           sid, mit->second);
+                                added = parseGeoJsonSeries(body, true, sid,
+                                                           mit->second);
                             }
                         }
                     }
@@ -1295,13 +1461,12 @@ class GeoSphereTawesProvider : public IStationProvider {
                             "&end=" + endStr + "&station_ids=" + rawId;
                         std::string body;
                         if (fetchCachedFile(
-                                histDir / ("tawes_" + rawId + "_" + tawesParam +
+                                histDir / ("tawes_" + rawId + "_" + tawesTag +
                                            "_" + std::to_string(startUtc) +
                                            "_" + std::to_string(endUtc) +
                                            ".json"),
                                 url, ttl, body, 25L)) {
-                            parseGeoJsonSeries(body, tawesParam, sid,
-                                               mit->second);
+                            parseGeoJsonSeries(body, false, sid, mit->second);
                         }
                     }
                 }
@@ -1418,7 +1583,8 @@ class MeteoSwissProvider : public IStationProvider {
     std::string name() const override { return "SwissMetNet"; }
     GeoBounds bounds() const override { return {45.7, 47.9, 5.8, 10.6}; }
     VarMask supportedVars() const override {
-        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind;
+        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind |
+               VarMask::Humidity | VarMask::Pressure | VarMask::Precip;
     }
 
     bool fetchLatest(const std::string &cacheDir,
@@ -1578,7 +1744,8 @@ class FvgProtezioneCivileProvider : public IStationProvider {
     std::string name() const override { return "FVG-PC"; }
     GeoBounds bounds() const override { return {45.5, 46.7, 12.2, 14.0}; }
     VarMask supportedVars() const override {
-        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind;
+        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind |
+               VarMask::Humidity | VarMask::Pressure | VarMask::Precip;
     }
 
     bool fetchLatest(const std::string &cacheDir,
@@ -1656,6 +1823,7 @@ class FvgProtezioneCivileProvider : public IStationProvider {
                         obs.latDeg = mit->second.lat;
                         obs.lonDeg = mit->second.lon;
                         obs.elevationM = mit->second.alt;
+                        obs.hasElevation = true;
                     } else if (const auto cit = coords.find(sid);
                                cit != coords.end()) {
                         obs.latDeg = cit->second.first;
@@ -1672,11 +1840,29 @@ class FvgProtezioneCivileProvider : public IStationProvider {
         ingestSensor(2, "measures_temp.json", [](StationObs &o, double v) {
             if (v >= -50.0 && v <= 55.0) o.tempC = v;
         });
-        ingestSensor(10, "measures_wind.json", [](StationObs &o, double v) {
+        ingestSensor(6, "measures_wind.json", [](StationObs &o, double v) {
             if (v >= 0.0 && v <= 80.0) o.windSpeedMs = v;
+        });
+        ingestSensor(5, "measures_wind_dir.json", [](StationObs &o, double v) {
+            if (v >= 0.0 && v <= 360.0) o.windDirDeg = v;
         });
         ingestSensor(18, "measures_solar.json", [](StationObs &o, double v) {
             if (v >= 0.0 && v <= 1600.0) o.solarWm2 = v;
+        });
+        ingestSensor(3, "measures_rh.json", [](StationObs &o, double v) {
+            if (v >= 0.5 && v <= 100.5) {
+                o.humidityPct = std::clamp(v, 0.0, 100.0);
+            }
+        });
+        ingestSensor(17, "measures_pressure.json", [](StationObs &o, double v) {
+            if (v >= 500.0 && v <= 1100.0) {
+                o.pressureHpa = v;
+                o.pressureRef = 2; // PressureRef::Station
+            }
+        });
+        ingestSensor(1, "measures_precip.json", [](StationObs &o, double v) {
+            const double mmh = v * 4.0; // RR is mm/15min -> mm/h
+            if (mmh >= 0.0 && mmh <= 500.0) o.precipMmH = mmh;
         });
 
         out.reserve(byId.size());
@@ -1684,7 +1870,8 @@ class FvgProtezioneCivileProvider : public IStationProvider {
             const auto &o = kv.second;
             if ((o.latDeg != 0.0 || o.lonDeg != 0.0) &&
                 (o.tempC.has_value() || o.windSpeedMs.has_value() ||
-                 o.solarWm2.has_value())) {
+                 o.solarWm2.has_value() || o.humidityPct.has_value() ||
+                 o.pressureHpa.has_value() || o.precipMmH.has_value())) {
                 out.push_back(std::move(kv.second));
             }
         }
@@ -1693,7 +1880,8 @@ class FvgProtezioneCivileProvider : public IStationProvider {
 
     bool supportsHistory(WeatherVar var) const override {
         return var == WeatherVar::Temperature || var == WeatherVar::SolarGhi ||
-               var == WeatherVar::WindSpeed;
+               var == WeatherVar::WindSpeed || var == WeatherVar::Humidity ||
+               var == WeatherVar::Pressure || var == WeatherVar::Precip;
     }
 
     bool fetchHistory(const std::vector<std::string> &stationIds,
@@ -1706,7 +1894,10 @@ class FvgProtezioneCivileProvider : public IStationProvider {
         }
         const int sensorId = (var == WeatherVar::Temperature) ? 2
                              : (var == WeatherVar::SolarGhi)  ? 18
-                                                              : 10;
+                             : (var == WeatherVar::WindSpeed) ? 6
+                             : (var == WeatherVar::Humidity)  ? 3
+                             : (var == WeatherVar::Pressure)  ? 17
+                                                              : 1; // Precip RR
         const fs::path baseDir =
             cacheDir.empty() ? fs::path(".cache/data") : fs::path(cacheDir);
         const fs::path dir = baseDir / "europe" / "fvg";
@@ -1768,6 +1959,55 @@ class FvgProtezioneCivileProvider : public IStationProvider {
         }
         if (tasks.empty()) return false;
 
+        auto fetchFvgSeries = [&](int sid, int sId, const MonthChunk &chunk,
+                                  int ttl,
+                                  std::vector<std::pair<int64_t, double>> &rows) {
+            rows.clear();
+            char ymBuf[16];
+            std::snprintf(ymBuf, sizeof(ymBuf), "%04d%02d", chunk.y, chunk.m);
+            const fs::path cachePath =
+                histDir / ("fvg_" + std::to_string(sid) + "_s" +
+                           std::to_string(sId) + "_" + ymBuf + ".json");
+            const std::string url =
+                "https://monitor.protezionecivile.fvg.it/api/measures?"
+                "sensor_id=" +
+                std::to_string(sId) + "&station_id=" + std::to_string(sid) +
+                "&from=" + formatUtcIsoSec(chunk.startSec) +
+                "&to=" + formatUtcIsoSec(chunk.endSec);
+
+            std::string body;
+            if (!fetchCachedFile(cachePath, url, ttl, body, 25L)) return;
+            const size_t mk = body.find("\"measures\"");
+            const size_t a0 = (mk != std::string::npos) ? body.find('[', mk)
+                                                        : std::string::npos;
+            const size_t a1 = (a0 != std::string::npos)
+                                  ? findMatchingBracket(body, a0, '[', ']')
+                                  : std::string::npos;
+            if (a0 == std::string::npos || a1 == std::string::npos) return;
+
+            rows.reserve(3000);
+            size_t pos = a0 + 1;
+            while (pos < a1) {
+                const size_t o0 = body.find('{', pos);
+                if (o0 == std::string::npos || o0 >= a1) break;
+                const size_t o1 = findMatchingBracket(body, o0, '{', '}');
+                if (o1 == std::string::npos || o1 > a1) break;
+                const std::string obj = body.substr(o0, o1 - o0 + 1);
+                pos = o1 + 1;
+
+                double val = 0.0;
+                std::string dtStr;
+                int64_t ts = 0;
+                if (!extractJsonNumber(obj, "value", val) ||
+                    !extractJsonString(obj, "dt", dtStr) ||
+                    !parseIsoUtcTimestamp(dtStr, ts)) {
+                    continue;
+                }
+                if (ts < startUtc || ts > endUtc) continue;
+                rows.emplace_back(ts, val);
+            }
+        };
+
         std::atomic<size_t> nextIdx{0};
         std::atomic<size_t> doneCount{0};
         std::mutex outMutex;
@@ -1777,102 +2017,93 @@ class FvgProtezioneCivileProvider : public IStationProvider {
 
         for (size_t t = 0; t < nThreads; ++t) {
             workers.emplace_back([&]() {
+                std::vector<std::pair<int64_t, double>> mainRows, tempRows;
+                std::unordered_map<int64_t, double> tempByTs;
                 while (true) {
                     const size_t ti =
                         nextIdx.fetch_add(1, std::memory_order_relaxed);
                     if (ti >= tasks.size()) break;
 
                     const Task &tk = tasks[ti];
-                    char ymBuf[16];
-                    std::snprintf(ymBuf, sizeof(ymBuf), "%04d%02d", tk.chunk.y,
-                                  tk.chunk.m);
-                    const fs::path cachePath =
-                        histDir / ("fvg_" + std::to_string(tk.sid) + "_s" +
-                                   std::to_string(sensorId) + "_" + ymBuf +
-                                   ".json");
                     const int ttl = (tk.chunk.endSec < nowSec - 86400)
                                         ? (30 * 86400)
                                         : (15 * 60);
-                    const std::string url =
-                        "https://monitor.protezionecivile.fvg.it/api/measures?"
-                        "sensor_id=" +
-                        std::to_string(sensorId) +
-                        "&station_id=" + std::to_string(tk.sid) +
-                        "&from=" + formatUtcIsoSec(tk.chunk.startSec) +
-                        "&to=" + formatUtcIsoSec(tk.chunk.endSec);
 
-                    std::string body;
-                    if (fetchCachedFile(cachePath, url, ttl, body, 25L)) {
-                        const size_t mk = body.find("\"measures\"");
-                        const size_t a0 = (mk != std::string::npos)
-                                              ? body.find('[', mk)
-                                              : std::string::npos;
-                        const size_t a1 =
-                            (a0 != std::string::npos)
-                                ? findMatchingBracket(body, a0, '[', ']')
-                                : std::string::npos;
-                        if (a0 != std::string::npos &&
-                            a1 != std::string::npos) {
-                            std::vector<DataPoint> localPts;
-                            localPts.reserve(3000);
-                            double lat = 0.0, lon = 0.0, alt = 0.0;
-                            if (const auto mit = meta.find(tk.sid);
-                                mit != meta.end()) {
-                                lat = mit->second.lat;
-                                lon = mit->second.lon;
-                                alt = mit->second.alt;
+                    const auto mit = meta.find(tk.sid);
+                    const bool hasMeta = (mit != meta.end());
+                    const double lat = hasMeta ? mit->second.lat : 0.0;
+                    const double lon = hasMeta ? mit->second.lon : 0.0;
+                    const double alt = hasMeta ? mit->second.alt : 0.0;
+
+                    if (var != WeatherVar::Pressure || hasMeta) {
+                        fetchFvgSeries(tk.sid, sensorId, tk.chunk, ttl,
+                                       mainRows);
+                        if (!mainRows.empty() &&
+                            (var == WeatherVar::Humidity ||
+                             var == WeatherVar::Pressure)) {
+                            fetchFvgSeries(tk.sid, 2, tk.chunk, ttl, tempRows);
+                            tempByTs.clear();
+                            tempByTs.reserve(tempRows.size());
+                            for (const auto &tr : tempRows) {
+                                if (tr.second >= -50.0 && tr.second <= 55.0) {
+                                    tempByTs[tr.first] = tr.second;
+                                }
+                            }
+                        }
+
+                        std::vector<DataPoint> localPts;
+                        localPts.reserve(mainRows.size());
+                        for (const auto &mr : mainRows) {
+                            const int64_t ts = mr.first;
+                            double val = mr.second;
+                            if (var == WeatherVar::Temperature) {
+                                if (val < -50.0 || val > 55.0) continue;
+                            } else if (var == WeatherVar::SolarGhi) {
+                                if (val < 0.0 || val > 1600.0) continue;
+                            } else if (var == WeatherVar::WindSpeed) {
+                                if (val < 0.0 || val > 80.0) continue;
+                            } else if (var == WeatherVar::Precip) {
+                                val *= 4.0; // RR is mm/15min -> mm/h
+                                if (val < 0.0 || val > 500.0) continue;
+                            } else if (var == WeatherVar::Humidity) {
+                                if (val < 0.5 || val > 100.5) continue;
+                                const auto tit = tempByTs.find(ts);
+                                if (tit == tempByTs.end()) continue;
+                                val = HumidityBaseline::dewPointFromTempRh(
+                                    tit->second, std::min(val, 100.0));
+                            } else if (var == WeatherVar::Pressure) {
+                                if (val < 500.0 || val > 1100.0) continue;
+                                const auto tit = tempByTs.find(ts);
+                                const double tC =
+                                    (tit != tempByTs.end())
+                                        ? tit->second
+                                        : ChelsaBaseline::fallbackTempC(lat,
+                                                                        alt);
+                                double mslp = 0.0;
+                                if (!PressureBaseline::normalizeToMslp(
+                                        val, PressureRef::Station, alt, tC, lat,
+                                        mslp, 50.0, true)) {
+                                    continue;
+                                }
+                                val = mslp;
                             }
 
-                            size_t pos = a0 + 1;
-                            while (pos < a1) {
-                                const size_t o0 = body.find('{', pos);
-                                if (o0 == std::string::npos || o0 >= a1) break;
-                                const size_t o1 =
-                                    findMatchingBracket(body, o0, '{', '}');
-                                if (o1 == std::string::npos || o1 > a1) break;
-                                const std::string obj =
-                                    body.substr(o0, o1 - o0 + 1);
-                                pos = o1 + 1;
+                            DataPoint dp;
+                            dp.stationId = tk.sidStr;
+                            dp.latDeg = lat;
+                            dp.lonDeg = lon;
+                            dp.elevationM = alt;
+                            dp.value = val;
+                            dp.timestampSec = ts;
+                            localPts.push_back(std::move(dp));
+                        }
 
-                                double val = 0.0;
-                                std::string dtStr;
-                                int64_t ts = 0;
-                                if (!extractJsonNumber(obj, "value", val) ||
-                                    !extractJsonString(obj, "dt", dtStr) ||
-                                    !parseIsoUtcTimestamp(dtStr, ts)) {
-                                    continue;
-                                }
-                                if (ts < startUtc || ts > endUtc) continue;
-                                if (var == WeatherVar::Temperature &&
-                                    (val < -50.0 || val > 55.0)) {
-                                    continue;
-                                }
-                                if (var == WeatherVar::SolarGhi &&
-                                    (val < 0.0 || val > 1600.0)) {
-                                    continue;
-                                }
-                                if (var == WeatherVar::WindSpeed &&
-                                    (val < 0.0 || val > 80.0)) {
-                                    continue;
-                                }
-
-                                DataPoint dp;
-                                dp.stationId = tk.sidStr;
-                                dp.latDeg = lat;
-                                dp.lonDeg = lon;
-                                dp.elevationM = alt;
-                                dp.value = val;
-                                dp.timestampSec = ts;
-                                localPts.push_back(std::move(dp));
-                            }
-
-                            if (!localPts.empty()) {
-                                std::lock_guard<std::mutex> lk(outMutex);
-                                out.insert(
-                                    out.end(),
-                                    std::make_move_iterator(localPts.begin()),
-                                    std::make_move_iterator(localPts.end()));
-                            }
+                        if (!localPts.empty()) {
+                            std::lock_guard<std::mutex> lk(outMutex);
+                            out.insert(
+                                out.end(),
+                                std::make_move_iterator(localPts.begin()),
+                                std::make_move_iterator(localPts.end()));
                         }
                     }
 
@@ -1944,7 +2175,8 @@ class ArsoSloveniaProvider : public IStationProvider {
     std::string name() const override { return "ARSO-SI"; }
     GeoBounds bounds() const override { return {45.3, 46.9, 13.3, 16.7}; }
     VarMask supportedVars() const override {
-        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind;
+        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind |
+               VarMask::Humidity | VarMask::Pressure | VarMask::Precip;
     }
 
     bool fetchLatest(const std::string &cacheDir,
@@ -2043,7 +2275,8 @@ class ItaliaMeteoNetworkProvider : public IStationProvider {
     std::string name() const override { return "ITMN"; }
     GeoBounds bounds() const override { return {36.5, 47.2, 6.5, 18.6}; }
     VarMask supportedVars() const override {
-        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind;
+        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind |
+               VarMask::Humidity | VarMask::Pressure | VarMask::Precip;
     }
 
     bool fetchLatest(const std::string &cacheDir,
@@ -2137,7 +2370,8 @@ class BrightSkyDwdProvider : public IStationProvider {
     std::string name() const override { return "DWD-BrightSky"; }
     GeoBounds bounds() const override { return {47.2, 55.1, 5.8, 15.1}; }
     VarMask supportedVars() const override {
-        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind;
+        return VarMask::Temp | VarMask::SolarGhi | VarMask::Wind |
+               VarMask::Humidity | VarMask::Pressure | VarMask::Precip;
     }
     FetchMode fetchMode() const override { return FetchMode::StationCatalog; }
 

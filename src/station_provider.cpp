@@ -201,7 +201,7 @@ std::optional<double> StationProviderPool::getVarValue(const StationObs &obs,
     }
     case WeatherVar::Precip: {
         if (obs.precipMmH.has_value() && std::isfinite(*obs.precipMmH) &&
-            *obs.precipMmH >= 0.0 && *obs.precipMmH <= 300.0) {
+            *obs.precipMmH >= 0.0 && *obs.precipMmH <= 500.0) {
             return obs.precipMmH;
         }
         return std::nullopt;
@@ -1625,6 +1625,15 @@ bool StationProviderPool::fetchHistory(
             if (!entry.windStationId.empty()) {
                 varOwner.emplace(entry.windStationId, own);
             }
+            if (!entry.pressureStationId.empty()) {
+                varOwner.emplace(entry.pressureStationId, own);
+            }
+            if (!entry.humidityStationId.empty()) {
+                varOwner.emplace(entry.humidityStationId, own);
+            }
+            if (!entry.precipStationId.empty()) {
+                varOwner.emplace(entry.precipStationId, own);
+            }
         }
 
         for (const auto &sid : stationIds) {
@@ -1666,6 +1675,16 @@ bool StationProviderPool::fetchHistory(
                     progressCb(std::clamp(overall, 0.0f, 1.0f));
                 }
             });
+        const uint8_t qTier =
+            static_cast<uint8_t>(providersCopy[pi]->qualityTier());
+        const double defStd = providersCopy[pi]->defaultNoiseStd(var);
+        const double defNoiseVar = defStd * defStd;
+        for (auto &dp : sub) {
+            dp.qualityTier = qTier;
+            if (dp.noiseVar <= 0.0) {
+                dp.noiseVar = defNoiseVar;
+            }
+        }
         outHistory.insert(outHistory.end(), std::make_move_iterator(sub.begin()),
                           std::make_move_iterator(sub.end()));
         completed += groupSz;

@@ -1,9 +1,12 @@
 #include "chelsa_baseline.hpp"
 #include "config_providers.hpp"
 #include "eu_extra_providers.hpp"
+#include "europe_providers.hpp"
 #include "http_utils.hpp"
+#include "humidity_baseline.hpp"
 #include "kriging.hpp"
 #include "multifidelity.hpp"
+#include "pressure_baseline.hpp"
 #include "solar_and_dense_providers.hpp"
 #include "solar_baseline.hpp"
 #include "station_catalog.hpp"
@@ -1461,6 +1464,385 @@ void testHistoryCapableStationSelectionRegression() {
     std::cout << "[PASS] History-capable station selection regression (snapshot-only cannot starve history)\n";
 }
 
+void writeFixtureFile(const fs::path &p, const std::string &content) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    CHECK(static_cast<bool>(out));
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+    CHECK(static_cast<bool>(out));
+}
+
+void testPoolVarOwnerRoutingNoiseStampAndExtremePrecip() {
+    const int64_t nowTs = static_cast<int64_t>(std::time(nullptr)) - 300;
+
+    class PrimaryTempProv final : public IStationProvider {
+      public:
+        explicit PrimaryTempProv(int64_t ts) : ts_(ts) {}
+        std::string name() const override { return "PrimaryT"; }
+        GeoBounds bounds() const override { return {-90, 90, -180, 180}; }
+        bool isGlobal() const override { return true; }
+        QualityTier qualityTier() const override {
+            return QualityTier::OfficialAviation;
+        }
+        VarMask supportedVars() const override { return VarMask::Temp; }
+        bool fetchLatest(const std::string &,
+                         std::vector<StationObs> &out) override {
+            StationObs o;
+            o.stationId = "PRIM_1";
+            o.latDeg = 46.0;
+            o.lonDeg = 13.0;
+            o.elevationM = 100.0;
+            o.hasElevation = true;
+            o.timestampSec = ts_;
+            o.tempC = 15.0;
+            out = {o};
+            return true;
+        }
+
+      private:
+        int64_t ts_;
+    };
+
+    class SecondaryPhpProv final : public IStationProvider {
+      public:
+        explicit SecondaryPhpProv(int64_t ts) : ts_(ts) {}
+        std::string name() const override { return "SecPHP"; }
+        GeoBounds bounds() const override { return {-90, 90, -180, 180}; }
+        bool isGlobal() const override { return true; }
+        QualityTier qualityTier() const override {
+            return QualityTier::OfficialNMHS;
+        }
+        VarMask supportedVars() const override {
+            return VarMask::Pressure | VarMask::Humidity | VarMask::Precip;
+        }
+        bool supportsHistory(WeatherVar v) const override {
+            return v == WeatherVar::Pressure || v == WeatherVar::Humidity ||
+                   v == WeatherVar::Precip;
+        }
+        bool fetchLatest(const std::string &,
+                         std::vector<StationObs> &out) override {
+            StationObs o;
+            o.stationId = "SEC_PHP_1";
+            o.latDeg = 46.0005; // < 2 km from PRIM_1 -> merges into PRIM_1
+            o.lonDeg = 13.0005;
+            o.elevationM = 100.0;
+            o.hasElevation = true;
+            o.timestampSec = ts_;
+            o.pressureHpa = 1015.0;
+            o.pressureRef = 1;
+            o.humidityPct = 75.0;
+            o.precipMmH = 420.0; // > 300.0 extreme event, <= 500.0 ceiling
+            out = {o};
+            return true;
+        }
+        bool fetchHistory(const std::vector<std::string> &stationIds,
+                          WeatherVar v, int64_t, int64_t, const std::string &,
+                          std::vector<DataPoint> &out,
+                          std::function<void(float)>) override {
+            out.clear();
+            for (const auto &sid : stationIds) {
+                DataPoint dp;
+                dp.stationId = sid;
+                dp.timestampSec = ts_;
+                dp.value = (v == WeatherVar::Pressure)   ? 1015.0
+                           : (v == WeatherVar::Humidity) ? 10.5
+                                                         : 420.0;
+                // Intentionally leave noiseVar == 0.0 and wrong qualityTier
+                dp.noiseVar = 0.0;
+                dp.qualityTier = 0;
+                out.push_back(dp);
+            }
+            return !out.empty();
+        }
+
+      private:
+        int64_t ts_;
+    };
+
+    StationProviderPool pool(2.0);
+    auto secProv = std::make_shared<SecondaryPhpProv>(nowTs);
+    pool.addProvider(std::make_shared<PrimaryTempProv>(nowTs));
+    pool.addProvider(secProv);
+    CHECK(pool.fetchAllLatest("", true));
+
+    // Extreme precip (420 mm/h) must pass getVarValue (ceiling 500 mm/h)
+    std::vector<DataPoint> pPts, hPts, rPts;
+    pool.extractHistoryCapableVariable(WeatherVar::Pressure, pPts);
+    pool.extractHistoryCapableVariable(WeatherVar::Humidity, hPts);
+    pool.extractHistoryCapableVariable(WeatherVar::Precip, rPts);
+    CHECK(pPts.size() == 1 && pPts[0].stationId == "SEC_PHP_1");
+    CHECK(hPts.size() == 1 && hPts[0].stationId == "SEC_PHP_1");
+    CHECK(rPts.size() == 1 && rPts[0].stationId == "SEC_PHP_1");
+    CHECK(std::abs(rPts[0].value - 420.0) < 1e-6);
+
+    // fetchHistory must route SEC_PHP_1 via varOwner for all 3 vars and stamp
+    // qualityTier + defaultNoiseStd^2 when noiseVar <= 0.
+    for (WeatherVar v :
+         {WeatherVar::Pressure, WeatherVar::Humidity, WeatherVar::Precip}) {
+        std::vector<DataPoint> hist;
+        CHECK(pool.fetchHistory({"SEC_PHP_1"}, v, nowTs - 3600, nowTs + 3600,
+                                "", hist));
+        CHECK(hist.size() == 1);
+        CHECK(hist[0].qualityTier ==
+              static_cast<uint8_t>(QualityTier::OfficialNMHS));
+        const double expVar =
+            secProv->defaultNoiseStd(v) * secProv->defaultNoiseStd(v);
+        CHECK(std::abs(hist[0].noiseVar - expVar) < 1e-9);
+    }
+
+    std::cout << "[PASS] Pool varOwner routing (P/H/R), noiseVar/tier stamping, and 500 mm/h ceiling\n";
+}
+
+void testEuropeProvidersFixtureUnitsAndHistory() {
+    const fs::path tmpRoot =
+        fs::temp_directory_path() / "earth_test_europe_providers";
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
+
+    const int64_t nowTs = static_cast<int64_t>(std::time(nullptr));
+    // Format a recent UTC timestamp (within 30 min) for live fixtures
+    auto fmtIsoUtc = [](int64_t sec) {
+        std::time_t tt = static_cast<std::time_t>(sec);
+        std::tm tm{};
+        gmtime_r(&tt, &tm);
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                      tm.tm_hour, tm.tm_min, tm.tm_sec);
+        return std::string(buf);
+    };
+    const int64_t obsTs = (nowTs / 900) * 900 - 900; // aligned 15-min ago
+    const std::string obsIso = fmtIsoUtc(obsTs);
+
+    // 1) METAR fixture: EU station with altim_in_hg + precip_in (no sea_level_pressure_mb)
+    {
+        const std::string metarCsv =
+            "raw_text,station_id,observation_time,latitude,longitude,temp_c,"
+            "dewpoint_c,wind_dir_degrees,wind_speed_kt,altim_in_hg,"
+            "sea_level_pressure_mb,precip_in,elevation_m\n"
+            "LIPQ ...,LIPQ," +
+            obsIso + ",45.8275,13.4722,10.0,6.0,90,10,30.00,,0.25,12.0\n"
+            "LIRQ ...,LIRQ," +
+            obsIso + ",43.8100,11.2051,,,,29.92,,,43.0\n";
+        writeFixtureFile(tmpRoot / "metar" / "metars.cache.csv.gz", metarCsv);
+
+        auto metar = makeMetarProvider();
+        CHECK(hasVar(metar->supportedVars(), WeatherVar::Precip));
+        CHECK(hasVar(metar->supportedVars(), WeatherVar::Pressure));
+
+        std::vector<StationObs> out;
+        CHECK(metar->fetchLatest(tmpRoot.string(), out));
+        CHECK(out.size() == 2); // keeps pressure-only LIRQ too!
+        const StationObs *lipq = nullptr;
+        for (const auto &o : out) {
+            if (o.stationId == "LIPQ") lipq = &o;
+        }
+        CHECK(lipq != nullptr);
+        CHECK(lipq->pressureRef == 3); // PressureRef::AltimeterQnh
+        CHECK(lipq->pressureHpa.has_value() &&
+              std::abs(*lipq->pressureHpa - 30.00 * 33.8638866667) < 1e-4);
+        CHECK(lipq->precipMmH.has_value() &&
+              std::abs(*lipq->precipMmH - 0.25 * 25.4) < 1e-6);
+
+        // METAR fetchHistory(Pressure) with mslp,alti fallback
+        int y1 = 0, m1 = 0, d1 = 0, y2 = 0, m2 = 0, d2 = 0;
+        const int64_t hStart = obsTs - 3600;
+        const int64_t hEnd = obsTs + 60;
+        auto unixToYmd = [](int64_t sec, int &y, int &m, int &d) {
+            std::time_t tt = static_cast<std::time_t>(sec);
+            std::tm tm{};
+            gmtime_r(&tt, &tm);
+            y = tm.tm_year + 1900;
+            m = tm.tm_mon + 1;
+            d = tm.tm_mday;
+        };
+        unixToYmd(hStart, y1, m1, d1);
+        unixToYmd(hEnd + 86400, y2, m2, d2);
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "%04d%02d%02d_%04d%02d%02d", y1, m1, d1,
+                      y2, m2, d2);
+        const std::string iemCsv =
+            "station,valid,lon,lat,elevation,mslp,alti\n"
+            "LIPQ," +
+            obsIso + ",13.4722,45.8275,12.0,,30.09\n";
+        writeFixtureFile(tmpRoot / "iem_pres" / (std::string("LIPQ_") + tag + ".csv"),
+                         iemCsv);
+        std::vector<DataPoint> histP;
+        CHECK(metar->fetchHistory({"LIPQ"}, WeatherVar::Pressure, hStart, hEnd,
+                                  tmpRoot.string(), histP));
+        CHECK(histP.size() == 1);
+        CHECK(std::abs(histP[0].value - 30.09 * 33.8638866667) < 1e-3);
+    }
+
+    // 2) GeoSphere TAWES fixture: RF, P (station hPa, ignoring PRED=850), RR*6
+    {
+        const fs::path tawesDir = tmpRoot / "europe" / "tawes";
+        const std::string metaJson =
+            R"({"stations":[{"id":"11125","lat":47.39,"lon":11.94,"altitude":929.0,"is_active":true}]})";
+        writeFixtureFile(tawesDir / "tawes_metadata.json", metaJson);
+
+        const std::string liveJson =
+            std::string("{\"timestamps\":[\"") + obsIso +
+            "\"],\"features\":[{\"properties\":{\"station\":\"11125\","
+            "\"parameters\":{"
+            "\"TL\":{\"data\":[2.0]},"
+            "\"FF\":{\"data\":[3.5]},"
+            "\"DD\":{\"data\":[180.0]},"
+            "\"GLOW\":{\"data\":[120.0]},"
+            "\"RF\":{\"data\":[80.0]},"
+            "\"P\":{\"data\":[914.4]},"
+            "\"PRED\":{\"data\":[850.5]},"
+            "\"RR\":{\"data\":[1.5]}"
+            "}}}]}";
+        writeFixtureFile(tawesDir / "tawes_multi_0.json", liveJson);
+
+        auto tawes = makeGeoSphereTawesProvider();
+        CHECK(hasVar(tawes->supportedVars(), WeatherVar::SolarGhi));
+        CHECK(hasVar(tawes->supportedVars(), WeatherVar::Humidity));
+        CHECK(hasVar(tawes->supportedVars(), WeatherVar::Pressure));
+        CHECK(hasVar(tawes->supportedVars(), WeatherVar::Precip));
+        CHECK(tawes->supportsHistory(WeatherVar::Humidity));
+        CHECK(tawes->supportsHistory(WeatherVar::Pressure));
+        CHECK(tawes->supportsHistory(WeatherVar::Precip));
+
+        std::vector<StationObs> out;
+        CHECK(tawes->fetchLatest(tmpRoot.string(), out));
+        CHECK(out.size() == 1);
+        CHECK(out[0].hasElevation);
+        CHECK(out[0].pressureRef == 2); // Station P=914.4, NOT PRED=850.5
+        CHECK(out[0].pressureHpa.has_value() &&
+              std::abs(*out[0].pressureHpa - 914.4) < 1e-6);
+        CHECK(out[0].humidityPct.has_value() &&
+              std::abs(*out[0].humidityPct - 80.0) < 1e-6);
+        CHECK(out[0].precipMmH.has_value() &&
+              std::abs(*out[0].precipMmH - 9.0) < 1e-6); // 1.5 * 6
+
+        // History fixtures for Humidity (canonical Td degC), Pressure (MSLP), Precip
+        const int64_t hStart = obsTs - 3600;
+        const int64_t hEnd = obsTs + 60;
+        const fs::path histDir = tmpRoot / "europe" / "tawes_hist";
+        const std::string suffix =
+            "_" + std::to_string(hStart) + "_" + std::to_string(hEnd) + ".json";
+        writeFixtureFile(
+            histDir / ("tawes_11125_TL_RF" + suffix),
+            std::string("{\"timestamps\":[\"") + obsIso +
+                "\"],\"features\":[{\"properties\":{\"parameters\":{"
+                "\"TL\":{\"data\":[10.0]},\"RF\":{\"data\":[50.0]}}}}]}");
+        writeFixtureFile(
+            histDir / ("tawes_11125_P_TL_RF" + suffix),
+            std::string("{\"timestamps\":[\"") + obsIso +
+                "\"],\"features\":[{\"properties\":{\"parameters\":{"
+                "\"P\":{\"data\":[914.4]},\"TL\":{\"data\":[2.0]},\"RF\":{\"data\":[80.0]}}}}]}");
+        writeFixtureFile(
+            histDir / ("tawes_11125_RR" + suffix),
+            std::string("{\"timestamps\":[\"") + obsIso +
+                "\"],\"features\":[{\"properties\":{\"parameters\":{"
+                "\"RR\":{\"data\":[2.0]}}}}]}");
+
+        std::vector<DataPoint> hHum, hPres, hPrec;
+        CHECK(tawes->fetchHistory({"TAWES_11125"}, WeatherVar::Humidity, hStart,
+                                  hEnd, tmpRoot.string(), hHum));
+        CHECK(hHum.size() == 1);
+        const double expTd = HumidityBaseline::dewPointFromTempRh(10.0, 50.0);
+        CHECK(std::abs(hHum[0].value - expTd) < 1e-4);
+
+        CHECK(tawes->fetchHistory({"TAWES_11125"}, WeatherVar::Pressure, hStart,
+                                  hEnd, tmpRoot.string(), hPres));
+        CHECK(hPres.size() == 1);
+        CHECK(hPres[0].value > 1000.0 && hPres[0].value < 1050.0); // reduced to MSLP
+
+        CHECK(tawes->fetchHistory({"TAWES_11125"}, WeatherVar::Precip, hStart,
+                                  hEnd, tmpRoot.string(), hPrec));
+        CHECK(hPrec.size() == 1);
+        CHECK(std::abs(hPrec[0].value - 12.0) < 1e-6); // 2.0 * 6
+    }
+
+    // 3) FVG OSMER fixture: Vv(6), Dv(5), U(3), B(17, Station), RR(1, *4)
+    {
+        const fs::path fvgDir = tmpRoot / "europe" / "fvg";
+        writeFixtureFile(
+            fvgDir / "stations.json",
+            R"({"result":"OK","stations":[{"id":69,"lat":45.68,"lon":13.39,"alt":0.0}]})");
+        auto mkFvg = [&](int sid, double val) {
+            return std::string("{\"result\":\"OK\",\"measures\":[{\"station_id\":69,\"sensor_id\":") +
+                   std::to_string(sid) + ",\"lat\":45.68,\"lon\":13.39,\"dt\":\"" +
+                   obsIso + "\",\"value\":" + std::to_string(val) + "}]}";
+        };
+        writeFixtureFile(fvgDir / "measures_temp.json", mkFvg(2, 12.0));
+        writeFixtureFile(fvgDir / "measures_wind.json", mkFvg(6, 4.2));
+        writeFixtureFile(fvgDir / "measures_wind_dir.json", mkFvg(5, 135.0));
+        writeFixtureFile(fvgDir / "measures_solar.json", mkFvg(18, 250.0));
+        writeFixtureFile(fvgDir / "measures_rh.json", mkFvg(3, 60.0));
+        writeFixtureFile(fvgDir / "measures_pressure.json", mkFvg(17, 1018.5));
+        writeFixtureFile(fvgDir / "measures_precip.json", mkFvg(1, 0.8));
+
+        auto fvg = makeFvgProtezioneCivileProvider();
+        CHECK(hasVar(fvg->supportedVars(), WeatherVar::Humidity));
+        CHECK(hasVar(fvg->supportedVars(), WeatherVar::Pressure));
+        CHECK(hasVar(fvg->supportedVars(), WeatherVar::Precip));
+        CHECK(fvg->supportsHistory(WeatherVar::Humidity));
+        CHECK(fvg->supportsHistory(WeatherVar::Pressure));
+        CHECK(fvg->supportsHistory(WeatherVar::Precip));
+
+        std::vector<StationObs> out;
+        CHECK(fvg->fetchLatest(tmpRoot.string(), out));
+        CHECK(out.size() == 1);
+        CHECK(out[0].hasElevation); // true even at alt == 0.0!
+        CHECK(out[0].windSpeedMs.has_value() &&
+              std::abs(*out[0].windSpeedMs - 4.2) < 1e-6);
+        CHECK(out[0].windDirDeg.has_value() &&
+              std::abs(*out[0].windDirDeg - 135.0) < 1e-6);
+        CHECK(out[0].humidityPct.has_value() &&
+              std::abs(*out[0].humidityPct - 60.0) < 1e-6);
+        CHECK(out[0].pressureRef == 2); // Station
+        CHECK(out[0].pressureHpa.has_value() &&
+              std::abs(*out[0].pressureHpa - 1018.5) < 1e-6);
+        CHECK(out[0].precipMmH.has_value() &&
+              std::abs(*out[0].precipMmH - 3.2) < 1e-6); // 0.8 * 4
+
+        // History fixtures for FVG Humidity (Td degC), Pressure (MSLP), Precip (*4)
+        std::time_t tt = static_cast<std::time_t>(obsTs);
+        std::tm tm{};
+        gmtime_r(&tt, &tm);
+        char ym[16];
+        std::snprintf(ym, sizeof(ym), "%04d%02d", tm.tm_year + 1900,
+                      tm.tm_mon + 1);
+        const fs::path fvgHist = tmpRoot / "fvg_hist";
+        writeFixtureFile(fvgHist / ("fvg_69_s2_" + std::string(ym) + ".json"),
+                         mkFvg(2, 12.0));
+        writeFixtureFile(fvgHist / ("fvg_69_s3_" + std::string(ym) + ".json"),
+                         mkFvg(3, 60.0));
+        writeFixtureFile(fvgHist / ("fvg_69_s17_" + std::string(ym) + ".json"),
+                         mkFvg(17, 1018.5));
+        writeFixtureFile(fvgHist / ("fvg_69_s1_" + std::string(ym) + ".json"),
+                         mkFvg(1, 0.8));
+
+        const int64_t hStart = obsTs - 60;
+        const int64_t hEnd = obsTs + 60;
+        std::vector<DataPoint> fHum, fPres, fPrec;
+        CHECK(fvg->fetchHistory({"FVG_69"}, WeatherVar::Humidity, hStart, hEnd,
+                                tmpRoot.string(), fHum));
+        CHECK(fHum.size() == 1);
+        CHECK(std::abs(fHum[0].value -
+                       HumidityBaseline::dewPointFromTempRh(12.0, 60.0)) < 1e-4);
+
+        CHECK(fvg->fetchHistory({"FVG_69"}, WeatherVar::Pressure, hStart, hEnd,
+                                tmpRoot.string(), fPres));
+        CHECK(fPres.size() == 1);
+        CHECK(std::abs(fPres[0].value - 1018.5) < 0.5);
+
+        CHECK(fvg->fetchHistory({"FVG_69"}, WeatherVar::Precip, hStart, hEnd,
+                                tmpRoot.string(), fPrec));
+        CHECK(fPrec.size() == 1);
+        CHECK(std::abs(fPrec[0].value - 3.2) < 1e-6);
+    }
+
+    fs::remove_all(tmpRoot, ec);
+    std::cout << "[PASS] Europe providers (METAR/TAWES/FVG) fixture units & history\n";
+}
+
 int main() {
     http_utils::HttpRuntime httpRuntime;
     testMultiFidelityPrecisionAndFailSafe();
@@ -1477,6 +1859,8 @@ int main() {
     testCoverageAndIngestionFixes();
     testPoolH3S1Stn5Regressions();
     testHistoryCapableStationSelectionRegression();
+    testPoolVarOwnerRoutingNoiseStampAndExtremePrecip();
+    testEuropeProvidersFixtureUnitsAndHistory();
     std::cout << "\nALL MULTI-FIDELITY & PROVIDER TESTS PASSED!\n";
     return 0;
 }
