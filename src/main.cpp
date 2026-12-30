@@ -18,6 +18,7 @@
 #include "precip_baseline.hpp"
 #include "pressure_baseline.hpp"
 #include "process_runner.hpp"
+#include "site_export.hpp"
 #include "solar_baseline.hpp"
 #include "solar_mcp.hpp"
 #include "solar_pv_analysis.hpp"
@@ -4217,7 +4218,8 @@ int main(int argc, char *argv[]) {
                                 }
                                 outStm = fitSpatioTemporalVar(
                                     histPts, var, bMode, exportRefs, startUtc,
-                                    &siteVp, &exportSync.cancelRequested);
+                                    &siteVp, &exportSync.cancelRequested,
+                                    latDeg, lonDeg);
                             };
 
                             SpatioTemporalModel solarStm, tempStm, windStm,
@@ -4841,6 +4843,42 @@ int main(int argc, char *argv[]) {
                                 extra.precipSill = precipVp.sill;
                             }
 
+                            extra.solarLoocv = solarStm.loocv;
+                            extra.tempLoocv = tempStm.loocv;
+                            extra.windLoocv = windStm.loocv;
+                            extra.pressureLoocv = pressStm.loocv;
+                            extra.humidityLoocv = humStm.loocv;
+                            extra.precipLoocv = precipStm.loocv;
+                            extra.precipOccLoocv = precipStm.precipOccLoocv;
+
+                            std::vector<StationProvenanceRecord> allStations;
+                            std::vector<QcRejectionRecord> allRejections;
+                            auto appendAudit =
+                                [&](const SpatioTemporalModel &stm) {
+                                    allStations.insert(allStations.end(),
+                                                       stm.stationAudit.begin(),
+                                                       stm.stationAudit.end());
+                                    allRejections.insert(
+                                        allRejections.end(),
+                                        stm.qcRejections.begin(),
+                                        stm.qcRejections.end());
+                                };
+                            if (incSolar) appendAudit(solarStm);
+                            if (incTemp || incHumidity || incPressure) {
+                                appendAudit(tempStm);
+                            }
+                            if (incWind) appendAudit(windStm);
+                            if (incPressure) appendAudit(pressStm);
+                            if (incHumidity) appendAudit(humStm);
+                            if (incPrecip) appendAudit(precipStm);
+
+                            extra.auditStationsTotal = allStations.size();
+                            extra.auditQcRejectedTotal = allRejections.size();
+
+                            const std::filesystem::path auditOutPath =
+                                std::filesystem::path(exportDirStr) /
+                                (std::string(baseStem) + "_audit.csv");
+
                             const bool wrote = exportUnifiedSiteCsv(
                                 csvOutPath.string(), latDeg, lonDeg,
                                 exportElevM, exportHp.svf, horizonDeg36,
@@ -4862,6 +4900,11 @@ int main(int argc, char *argv[]) {
                                 hasTempSensors ? tempVp.sill : 0.0, uRows,
                                 usedCloudBaseline ? "cloud_nwp" : "clear_sky",
                                 &extra);
+
+                            if (wrote) {
+                                earth::export_site::exportSiteAuditCsv(
+                                    auditOutPath, allStations, allRejections);
+                            }
 
                             bool pyOk = true;
                             std::string pyErr;

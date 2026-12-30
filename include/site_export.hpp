@@ -4,6 +4,7 @@
 #include "cloud_baseline.hpp"
 #include "elevation.hpp"
 #include "humidity_baseline.hpp"
+#include "kriging_pipeline.hpp"
 #include "precip_baseline.hpp"
 #include "pressure_baseline.hpp"
 #include "station_provider.hpp"
@@ -11,6 +12,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -78,6 +80,10 @@ struct SiteExportResult {
 };
 
 bool parseUtcDateYmd(const char *str, bool endOfDay, int64_t &outUtcSec);
+
+bool exportSiteAuditCsv(const std::filesystem::path &path,
+                        const std::vector<StationProvenanceRecord> &stations,
+                        const std::vector<QcRejectionRecord> &rejections);
 
 bool runUnifiedSiteExport(const SiteExportRequest &req,
                           const SiteExportServices &services,

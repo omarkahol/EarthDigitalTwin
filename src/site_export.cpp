@@ -11,23 +11,14 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <limits>
 #include <unordered_map>
 
 namespace earth::export_site {
 
 namespace {
-
-enum class ExportMode {
-    None,
-    ChelsaTemp,
-    SolarClearSky,
-    WindLogRatio,
-    CloudCover,
-    PressureMslp,
-    HumidityRh,
-    Precipitation,
-};
 
 const char *kernelNameStr(KernelType k) {
     switch (k) {
@@ -41,244 +32,29 @@ const char *kernelNameStr(KernelType k) {
     return "Matern32";
 }
 
-ElevationPrior elevationPriorFor(ExportMode mode,
-                                 const DatasetDisplayConfig &cfg,
-                                 bool useCoarseGlobal = false) {
-    ElevationPrior ep{};
-    switch (mode) {
-    case ExportMode::ChelsaTemp:
-        if (useCoarseGlobal) {
-            ep.enabled = true;
-            ep.priorSlopePerKm = cfg.priorLapsePerKm;
-            ep.priorStdPerKm = cfg.priorLapseStdPerKm;
-        }
-        break;
-    case ExportMode::HumidityRh:
-        ep = HumidityBaseline::elevationPrior(useCoarseGlobal);
-        break;
-    case ExportMode::SolarClearSky:
-    case ExportMode::WindLogRatio:
-    case ExportMode::CloudCover:
-    case ExportMode::PressureMslp:
-    case ExportMode::Precipitation:
-        break;
-    case ExportMode::None:
-    default:
-        ep.enabled = cfg.useElevationPrior;
-        ep.priorSlopePerKm = cfg.priorLapsePerKm;
-        ep.priorStdPerKm = cfg.priorLapseStdPerKm;
-        ep.useLatitudeBaseline = cfg.useLatitudeBaseline;
-        break;
+std::string csvEscapeAudit(const std::string &s) {
+    if (s.find_first_of(",\"\n\r") == std::string::npos) {
+        return s;
     }
-    return ep;
-}
-
-LocalKriging::HyperparamPriors hyperparamPriorsFor(ExportMode mode) {
-    switch (mode) {
-    case ExportMode::SolarClearSky:
-        return LocalKriging::HyperparamPriors::forSolarKt();
-    case ExportMode::WindLogRatio:
-        return LocalKriging::HyperparamPriors::forWind();
-    case ExportMode::PressureMslp:
-        return PressureBaseline::krigingPriors();
-    case ExportMode::HumidityRh:
-        return HumidityBaseline::forHumidityTd();
-    case ExportMode::Precipitation:
-        return PrecipBaseline::forPrecipLogRate();
-    default:
-        return LocalKriging::HyperparamPriors::forTemperature();
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\"\"";
+        else out += c;
     }
-}
-
-size_t applySpatialMadQc(std::vector<KrigingSample> &samples,
-                         ExportMode mode) {
-    if (mode == ExportMode::ChelsaTemp) {
-        return filterOutliersSpatialMAD(samples, 1.2);
-    }
-    if (mode == ExportMode::SolarClearSky) {
-        return filterOutliersSpatialMAD(samples, 0.15);
-    }
-    if (mode == ExportMode::WindLogRatio) {
-        return filterOutliersSpatialMAD(samples, 0.35);
-    }
-    if (mode == ExportMode::PressureMslp) {
-        return 0;
-    }
-    if (mode == ExportMode::HumidityRh) {
-        return HumidityBaseline::filterHumidityOutliers(samples);
-    }
-    if (mode == ExportMode::Precipitation) {
-        return filterOutliersSpatialMAD(samples, 0.6, 4.0, 2.8, 150.0);
-    }
-    return 0;
-}
-
-std::vector<KrigingSample> detrendSamples(
-    const std::vector<DataPoint> &pts, ExportMode mode,
-    const SiteExportServices &services, int64_t fallbackTimestamp,
-    const GeoBounds *fineBounds, bool solarUseCloud) {
-    std::vector<KrigingSample> out;
-    if (pts.empty()) return out;
-
-    if (mode == ExportMode::SolarClearSky) {
-        constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
-        std::unordered_map<std::string, HorizonProfile> stationHorizons;
-        std::unordered_map<std::string, double> stationElevs;
-        out.reserve(pts.size());
-        for (const auto &p : pts) {
-            const int64_t ts =
-                (p.timestampSec > 0) ? p.timestampSec : fallbackTimestamp;
-            const SolarAngles sun = computeSolarAngles(p.latDeg, p.lonDeg, ts);
-            if (sun.elevRad < 5.0 * kDegToRad) continue;
-            double stElev = p.elevationM;
-            if (services.elevation && std::abs(stElev) < 0.5) {
-                if (!p.stationId.empty()) {
-                    auto [it, ins] = stationElevs.emplace(p.stationId, 0.0);
-                    if (ins) {
-                        it->second = std::max(
-                            0.0, services.elevation->sampleGlobal(p.latDeg,
-                                                                  p.lonDeg));
-                    }
-                    stElev = it->second;
-                } else {
-                    stElev = std::max(
-                        0.0,
-                        services.elevation->sampleGlobal(p.latDeg, p.lonDeg));
-                }
-            }
-            HorizonProfile stHp{};
-            if (services.elevation && fineBounds &&
-                p.latDeg >= fineBounds->minLat &&
-                p.latDeg <= fineBounds->maxLat &&
-                p.lonDeg >= fineBounds->minLon &&
-                p.lonDeg <= fineBounds->maxLon) {
-                if (!p.stationId.empty()) {
-                    auto it = stationHorizons.find(p.stationId);
-                    if (it == stationHorizons.end()) {
-                        stHp = computeHorizonProfile(p.latDeg, p.lonDeg,
-                                                     *services.elevation);
-                        stationHorizons.emplace(p.stationId, stHp);
-                    } else {
-                        stHp = it->second;
-                    }
-                } else {
-                    stHp = computeHorizonProfile(p.latDeg, p.lonDeg,
-                                                 *services.elevation);
-                }
-            }
-            const double baseT =
-                services.chelsa
-                    ? services.chelsa->sampleAtTimestamp(p.latDeg, p.lonDeg, ts,
-                                                         stElev)
-                    : ChelsaBaseline::fallbackTempC(p.latDeg, stElev);
-            const ClearSkyResult cs = evaluateClearSky(
-                p.latDeg, p.lonDeg, stElev, ts, stHp, false);
-            if (cs.inShadow && cs.ghi < 30.0) continue;
-            if (cs.ghi < 25.0) continue;
-            const double ktObs = toClearnessIndex(p.value, cs.ghi);
-            if (!std::isfinite(ktObs)) continue;
-            double ktCloud = 1.0;
-            if (solarUseCloud && services.cloud &&
-                services.cloud->hasGlobalData()) {
-                const CloudSample csCloud =
-                    services.cloud->sample(p.latDeg, p.lonDeg, ts);
-                if (csCloud.valid) {
-                    const double alb = estimateSurfaceAlbedo(
-                        p.latDeg, stElev,
-                        ChelsaBaseline::dayOfYearFromTimestamp(ts), baseT);
-                    ktCloud = evaluateCloudTransmission(
-                                  csCloud.low, csCloud.mid, csCloud.high,
-                                  std::sin(sun.elevRad), alb)
-                                  .ktCloud;
-                }
-            }
-            const double val = ktObs - (solarUseCloud ? (ktCloud - 1.0) : 0.0);
-            const double ktNoiseVar =
-                std::clamp(p.noiseVar / (cs.ghi * cs.ghi), 0.001, 0.05);
-            out.push_back({p.latDeg, p.lonDeg, stElev, val, ts, p.stationId,
-                           ktNoiseVar});
-        }
-        return out;
-    }
-
-    if (mode == ExportMode::PressureMslp) {
-        std::vector<PressureObsInput> pInputs;
-        pInputs.reserve(pts.size());
-        for (const auto &p : pts) {
-            PressureObsInput pi{};
-            pi.latDeg = p.latDeg;
-            pi.lonDeg = p.lonDeg;
-            pi.elevationM = p.elevationM;
-            pi.rawPressureHpa = p.value;
-            pi.ref = PressureRef::Mslp;
-            pi.tempC =
-                services.chelsa
-                    ? services.chelsa->sampleCoarseAtTimestamp(
-                          p.latDeg, p.lonDeg,
-                          (p.timestampSec > 0) ? p.timestampSec
-                                               : fallbackTimestamp,
-                          p.elevationM)
-                    : ChelsaBaseline::fallbackTempC(p.latDeg, p.elevationM);
-            pi.timestampSec = p.timestampSec;
-            pi.stationId = p.stationId;
-            pi.qualityTier = p.qualityTier;
-            pInputs.push_back(std::move(pi));
-        }
-        return PressureBaseline::prepareKrigingSamples(pInputs,
-                                                       fallbackTimestamp);
-    }
-
-    out.reserve(pts.size());
-    for (const auto &p : pts) {
-        const int64_t ts =
-            (p.timestampSec > 0) ? p.timestampSec : fallbackTimestamp;
-        double transformed = p.value;
-        double sampleNoiseVar = p.noiseVar;
-        if (mode == ExportMode::ChelsaTemp) {
-            const double baseT =
-                services.chelsa
-                    ? services.chelsa->sampleAtTimestamp(p.latDeg, p.lonDeg, ts,
-                                                         p.elevationM)
-                    : ChelsaBaseline::fallbackTempC(p.latDeg, p.elevationM);
-            transformed = p.value - baseT;
-            sampleNoiseVar = std::max(0.05, p.noiseVar);
-        } else if (mode == ExportMode::WindLogRatio) {
-            const double base10 =
-                services.wind
-                    ? services.wind->sample10mAtTimestamp(p.latDeg, p.lonDeg,
-                                                          ts, p.elevationM)
-                    : WindBaseline::fallbackWind10m(p.elevationM);
-            transformed = WindBaseline::toLogRatio(p.value, base10);
-            sampleNoiseVar = std::max(
-                0.02,
-                WindVectorBaseline::speedLogRatioNoiseVar(p.value, p.noiseVar));
-        } else if (mode == ExportMode::HumidityRh) {
-            const double baseTd =
-                services.humidity
-                    ? services.humidity->sampleDewPointCAtTimestamp(
-                          p.latDeg, p.lonDeg, ts, p.elevationM)
-                    : HumidityBaseline::fallbackDewPointC(p.latDeg,
-                                                          p.elevationM);
-            transformed = p.value - baseTd;
-            sampleNoiseVar = std::pow(
-                HumidityBaseline::defaultTdNoiseStd(
-                    static_cast<QualityTier>(p.qualityTier)),
-                2);
-        } else if (mode == ExportMode::Precipitation) {
-            const double clim =
-                services.precip
-                    ? services.precip->sampleClimatologyAtTimestamp(
-                          p.latDeg, p.lonDeg, ts)
-                    : PrecipBaseline::fallbackClimatologyMmH(p.latDeg);
-            const double wetBase =
-                PrecipBaseline::climatologicalWetRateMmH(clim);
-            transformed = PrecipBaseline::toLogRatio(p.value, wetBase);
-            sampleNoiseVar = std::max(0.05, p.noiseVar);
-        }
-        out.push_back({p.latDeg, p.lonDeg, p.elevationM, transformed, ts,
-                       p.stationId, sampleNoiseVar});
-    }
+    out += "\"";
     return out;
+}
+
+std::string formatAuditUtcIso(int64_t tsSec) {
+    if (tsSec <= 0) return "";
+    const std::time_t t = static_cast<std::time_t>(tsSec);
+    std::tm tmG{};
+    gmtime_r(&t, &tmG);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                  tmG.tm_year + 1900, tmG.tm_mon + 1, tmG.tm_mday,
+                  tmG.tm_hour, tmG.tm_min, tmG.tm_sec);
+    return std::string(buf);
 }
 
 bool isCancelled(const SiteExportProgress *progress) {
@@ -316,6 +92,45 @@ bool parseUtcDateYmd(const char *str, bool endOfDay, int64_t &outUtcSec) {
     }
     outUtcSec = static_cast<int64_t>(t);
     return true;
+}
+
+bool exportSiteAuditCsv(const std::filesystem::path &path,
+                        const std::vector<StationProvenanceRecord> &stations,
+                        const std::vector<QcRejectionRecord> &rejections) {
+    if (path.empty()) return false;
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream out(path, std::ios::out | std::ios::trunc);
+    if (!out) return false;
+
+    out << std::fixed << std::setprecision(4);
+    out << "record_type,variable,station_id,timestamp_utc,lat_deg,lon_deg,"
+           "elev_m,distance_km,quality_tier,raw_count,kept_count,"
+           "qc_rejected_count,residual_value,reason\n";
+
+    for (const auto &s : stations) {
+        out << "station," << csvEscapeAudit(s.variable) << ','
+            << csvEscapeAudit(s.stationId) << ",," << s.latDeg << ','
+            << s.lonDeg << ',' << s.elevationM << ',';
+        if (s.distanceKm >= 0.0) {
+            out << s.distanceKm;
+        }
+        out << ',' << s.qualityTier << ',' << s.rawCount << ',' << s.keptCount
+            << ',' << s.qcRejectedCount << ",,\n";
+    }
+
+    for (const auto &r : rejections) {
+        out << "qc_rejection," << csvEscapeAudit(r.variable) << ','
+            << csvEscapeAudit(r.stationId) << ','
+            << formatAuditUtcIso(r.timestampSec) << ',' << r.latDeg << ','
+            << r.lonDeg << ',' << r.elevationM << ",,,,," << r.residualValue
+            << ',' << csvEscapeAudit(r.reason) << '\n';
+    }
+
+    out.flush();
+    return static_cast<bool>(out);
 }
 
 bool runUnifiedSiteExport(const SiteExportRequest &req,
@@ -367,15 +182,17 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         }
     }
 
-    auto prepareVar = [&](WeatherVar var, ExportMode bMode,
-                          LocalKriging &outModel, VariogramParams &outVp,
-                          std::vector<KrigingSample> &outSamples) {
+    auto prepareVar = [&](WeatherVar var, BaselineMode bMode,
+                          SpatioTemporalModel &outStm) {
         if (!req.useGroundSensors || !services.stationPool) {
-            outVp.sill = 0.08;
-            outVp.nugget = 0.015;
-            outVp.rangeKm = 120.0;
-            outVp.timeRangeHours = 4.0;
-            outModel.setVariogramParams(outVp);
+            outStm = fitSpatioTemporalVar(
+                {}, var, bMode,
+                BaselineRefs{services.chelsa, services.wind, services.cloud,
+                             services.pressure, services.humidity,
+                             services.precip, services.elevation, false},
+                req.startUtc, &siteVp,
+                progress ? progress->cancelRequested : nullptr, req.latDeg,
+                req.lonDeg);
             return;
         }
         std::vector<DataPoint> varPts;
@@ -408,131 +225,65 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
                 stnIds, var, req.startUtc, req.endUtc, cacheDir, histPts,
                 nullptr, progress ? progress->cancelRequested : nullptr);
         }
-        if (!histPts.empty()) {
-            outSamples = detrendSamples(histPts, bMode, services, req.startUtc,
-                                        &siteVp, false);
-            applySpatialMadQc(outSamples, bMode);
-            std::sort(outSamples.begin(), outSamples.end(),
-                      [](const KrigingSample &a, const KrigingSample &b) {
-                          return a.timestampSec < b.timestampSec;
-                      });
-        }
-        DatasetDisplayConfig dCfg = MultiVarDataset::configForVariable(var);
-        ElevationPrior ep = elevationPriorFor(bMode, dCfg);
-        if (!outSamples.empty()) {
-            std::vector<KrigingSample> seed;
-            const size_t stride =
-                std::max<size_t>(1, outSamples.size() / 512);
-            for (size_t i = 0; i < outSamples.size(); i += stride) {
-                seed.push_back(outSamples[i]);
-            }
-            outModel.build(seed, outVp, ep);
-            if (outSamples.size() >= 16 && !isCancelled(progress)) {
-                outVp = outModel.fitSpatioTemporalLOOCV(
-                    outSamples, hyperparamPriorsFor(bMode));
-            }
-        } else {
-            outVp.sill = 0.08;
-            outVp.nugget = 0.015;
-            outVp.rangeKm = 120.0;
-            outVp.timeRangeHours = 4.0;
-            outModel.setVariogramParams(outVp);
-            outModel.setElevationPrior(ep);
-        }
-        if (bMode == ExportMode::SolarClearSky) {
-            outVp.sill = std::max(outVp.sill, 1e-4);
-            outModel.setVariogramParams(outVp);
-        }
+        BaselineRefs refs{services.chelsa,   services.wind,
+                          services.cloud,    services.pressure,
+                          services.humidity, services.precip,
+                          services.elevation, false};
+        outStm = fitSpatioTemporalVar(
+            histPts, var, bMode, refs, req.startUtc, &siteVp,
+            progress ? progress->cancelRequested : nullptr, req.latDeg,
+            req.lonDeg);
     };
 
-    LocalKriging solarModel, tempModel, windModel, pressModel, humModel,
-        precipOccModel, precipRateModel;
-    VariogramParams solarVp{}, tempVp{}, windVp{}, pressVp{}, humVp{},
-        precipVp{}, occVp{};
-    std::vector<KrigingSample> solarSamples, tempSamples, windSamples,
-        pressSamples, humSamples, precipAllSamples, precipWetSamples,
-        occSamples;
+    SpatioTemporalModel solarStm, tempStm, windStm, pressStm, humStm,
+        precipStm;
 
     if (req.includeSolar && !isCancelled(progress)) {
-        prepareVar(WeatherVar::SolarGhi, ExportMode::SolarClearSky,
-                   solarModel, solarVp, solarSamples);
+        prepareVar(WeatherVar::SolarGhi, BaselineMode::SolarClearSky,
+                   solarStm);
     }
     if ((req.includeTemp || req.includeHumidity || req.includePressure) &&
         !isCancelled(progress)) {
-        prepareVar(WeatherVar::Temperature, ExportMode::ChelsaTemp,
-                   tempModel, tempVp, tempSamples);
+        prepareVar(WeatherVar::Temperature, BaselineMode::ChelsaTemp,
+                   tempStm);
     }
     if (req.includeWind && !isCancelled(progress)) {
-        prepareVar(WeatherVar::WindSpeed, ExportMode::WindLogRatio,
-                   windModel, windVp, windSamples);
+        prepareVar(WeatherVar::WindSpeed, BaselineMode::WindLogRatio,
+                   windStm);
     }
     if (req.includePressure && !isCancelled(progress)) {
-        prepareVar(WeatherVar::Pressure, ExportMode::PressureMslp,
-                   pressModel, pressVp, pressSamples);
+        prepareVar(WeatherVar::Pressure, BaselineMode::PressureMslp,
+                   pressStm);
     }
     if (req.includeHumidity && !isCancelled(progress)) {
-        prepareVar(WeatherVar::Humidity, ExportMode::HumidityRh, humModel,
-                   humVp, humSamples);
+        prepareVar(WeatherVar::Humidity, BaselineMode::HumidityRh, humStm);
     }
     if (req.includePrecip && !isCancelled(progress)) {
-        prepareVar(WeatherVar::Precip, ExportMode::Precipitation,
-                   precipRateModel, precipVp, precipAllSamples);
-        if (!precipAllSamples.empty()) {
-            occSamples.reserve(precipAllSamples.size());
-            precipWetSamples.reserve(precipAllSamples.size() / 4 + 1);
-            for (const auto &s : precipAllSamples) {
-                const double clim =
-                    services.precip
-                        ? services.precip->sampleClimatologyAtTimestamp(
-                              s.latDeg, s.lonDeg, s.timestampSec)
-                        : PrecipBaseline::fallbackClimatologyMmH(s.latDeg);
-                const double wetBase =
-                    PrecipBaseline::climatologicalWetRateMmH(clim);
-                const double pClim = PrecipBaseline::climatologicalPop(clim);
-                const double rateMmH = std::max(
-                    0.0,
-                    (wetBase + PrecipBaseline::kLogRatioEpsMmH) *
-                            std::exp(s.value) -
-                        PrecipBaseline::kLogRatioEpsMmH);
-                const bool isWet =
-                    (rateMmH > PrecipBaseline::kWetThresholdMmH);
-                occSamples.push_back({s.latDeg, s.lonDeg, s.elevationM,
-                                      (isWet ? 1.0 : 0.0) - pClim,
-                                      s.timestampSec, s.stationId, 0.05});
-                if (isWet) {
-                    precipWetSamples.push_back(s);
-                }
-            }
-            if (!occSamples.empty()) {
-                std::vector<KrigingSample> occSeed;
-                const size_t stride =
-                    std::max<size_t>(1, occSamples.size() / 512);
-                for (size_t i = 0; i < occSamples.size(); i += stride) {
-                    occSeed.push_back(occSamples[i]);
-                }
-                precipOccModel.build(occSeed, occVp,
-                                     ElevationPrior{false, 0.0, 0.0, false});
-                if (occSamples.size() >= 16 && !isCancelled(progress)) {
-                    occVp = precipOccModel.fitSpatioTemporalLOOCV(
-                        occSamples, PrecipBaseline::forPrecipOccurrence());
-                }
-            }
-            if (!precipWetSamples.empty()) {
-                std::vector<KrigingSample> wetSeed;
-                const size_t stride =
-                    std::max<size_t>(1, precipWetSamples.size() / 512);
-                for (size_t i = 0; i < precipWetSamples.size(); i += stride) {
-                    wetSeed.push_back(precipWetSamples[i]);
-                }
-                precipRateModel.build(wetSeed, precipVp,
-                                      ElevationPrior{false, 0.0, 0.0, false});
-                if (precipWetSamples.size() >= 16 && !isCancelled(progress)) {
-                    precipVp = precipRateModel.fitSpatioTemporalLOOCV(
-                        precipWetSamples, PrecipBaseline::forPrecipLogRate());
-                }
-            }
-        }
+        prepareVar(WeatherVar::Precip, BaselineMode::Precipitation,
+                   precipStm);
     }
+
+    const auto &solarModel = solarStm.model;
+    const auto &solarVp = solarStm.vp;
+    const auto &solarSamples = solarStm.samples;
+    const auto &tempModel = tempStm.model;
+    const auto &tempVp = tempStm.vp;
+    const auto &tempSamples = tempStm.samples;
+    const auto &windModel = windStm.model;
+    const auto &windVp = windStm.vp;
+    const auto &windSamples = windStm.samples;
+    const auto &pressModel = pressStm.model;
+    const auto &pressVp = pressStm.vp;
+    const auto &pressSamples = pressStm.samples;
+    const auto &humModel = humStm.model;
+    const auto &humVp = humStm.vp;
+    const auto &humSamples = humStm.samples;
+    const auto &precipOccModel = precipStm.precipOccModel;
+    const auto &occVp = precipStm.precipOccVp;
+    const auto &occSamples = precipStm.precipOccSamples;
+    const auto &precipRateModel = precipStm.model;
+    const auto &precipVp = precipStm.vp;
+    const auto &precipWetSamples = precipStm.samples;
 
     if (isCancelled(progress)) {
         outResult.cancelled = true;
@@ -574,8 +325,7 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
     const bool hasWindSensors = !windSamples.empty() && windModel.isBuilt();
     const bool hasPressSensors = !pressSamples.empty() && pressModel.isBuilt();
     const bool hasHumSensors = !humSamples.empty() && humModel.isBuilt();
-    const bool hasPrecipSensors =
-        !precipAllSamples.empty() && precipOccModel.isBuilt();
+    const bool hasPrecipSensors = precipStm.hasSensors();
     const bool hasWetPrecipSensors =
         !precipWetSamples.empty() && precipRateModel.isBuilt();
 
@@ -977,6 +727,37 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         extra.precipSill = precipVp.sill;
     }
 
+    extra.solarLoocv = solarStm.loocv;
+    extra.tempLoocv = tempStm.loocv;
+    extra.windLoocv = windStm.loocv;
+    extra.pressureLoocv = pressStm.loocv;
+    extra.humidityLoocv = humStm.loocv;
+    extra.precipLoocv = precipStm.loocv;
+    extra.precipOccLoocv = precipStm.precipOccLoocv;
+
+    std::vector<StationProvenanceRecord> allStations;
+    std::vector<QcRejectionRecord> allRejections;
+    auto appendAudit = [&](const SpatioTemporalModel &stm) {
+        allStations.insert(allStations.end(), stm.stationAudit.begin(),
+                           stm.stationAudit.end());
+        allRejections.insert(allRejections.end(), stm.qcRejections.begin(),
+                             stm.qcRejections.end());
+    };
+    if (req.includeSolar) appendAudit(solarStm);
+    if (req.includeTemp || req.includeHumidity || req.includePressure) {
+        appendAudit(tempStm);
+    }
+    if (req.includeWind) appendAudit(windStm);
+    if (req.includePressure) appendAudit(pressStm);
+    if (req.includeHumidity) appendAudit(humStm);
+    if (req.includePrecip) appendAudit(precipStm);
+
+    extra.auditStationsTotal = allStations.size();
+    extra.auditQcRejectedTotal = allRejections.size();
+
+    const std::filesystem::path auditOutPath =
+        outDir / (std::string(baseStem) + "_audit.csv");
+
     const bool wrote = exportUnifiedSiteCsv(
         csvOutPath.string(), req.latDeg, req.lonDeg, exportElevM, exportHp.svf,
         horizonDeg36, req.includeSolar, req.includeTemp,
@@ -993,6 +774,10 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         hasTempSensors ? tempVp.nugget : 0.0,
         hasTempSensors ? tempVp.sill : 0.0, uRows,
         usedCloudBaseline ? "cloud_nwp" : "clear_sky", &extra);
+
+    if (wrote) {
+        exportSiteAuditCsv(auditOutPath, allStations, allRejections);
+    }
 
     outResult.csvWritten = wrote;
     outResult.rowCount = uRows.size();

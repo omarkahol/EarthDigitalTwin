@@ -1,5 +1,8 @@
 #pragma once
 
+#include "kriging.hpp"
+
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -210,6 +213,16 @@ struct UnifiedExportExtra {
     double precipTimeRangeHours{1.0};
     double precipNugget{0.15};
     double precipSill{1.0};
+
+    LoocvMetrics solarLoocv{};
+    LoocvMetrics tempLoocv{};
+    LoocvMetrics windLoocv{};
+    LoocvMetrics pressureLoocv{};
+    LoocvMetrics humidityLoocv{};
+    LoocvMetrics precipLoocv{};
+    LoocvMetrics precipOccLoocv{};
+    size_t auditStationsTotal{0};
+    size_t auditQcRejectedTotal{0};
 };
 
 bool exportUnifiedSiteCsv(

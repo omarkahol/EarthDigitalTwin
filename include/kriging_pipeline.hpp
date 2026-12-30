@@ -15,7 +15,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 enum class BaselineMode {
@@ -48,8 +50,34 @@ ElevationPrior elevationPriorForMode(BaselineMode mode,
 
 LocalKriging::HyperparamPriors hyperparamPriorsForMode(BaselineMode mode);
 
-size_t applySpatialMadQc(std::vector<KrigingSample> &samples,
-                         BaselineMode mode);
+struct StationProvenanceRecord {
+    std::string variable;
+    std::string stationId;
+    double latDeg{0.0};
+    double lonDeg{0.0};
+    double elevationM{0.0};
+    double distanceKm{-1.0};
+    int qualityTier{2};
+    int rawCount{0};
+    int keptCount{0};
+    int qcRejectedCount{0};
+};
+
+struct QcRejectionRecord {
+    std::string variable;
+    std::string stationId;
+    int64_t timestampSec{0};
+    double latDeg{0.0};
+    double lonDeg{0.0};
+    double elevationM{0.0};
+    double residualValue{0.0};
+    std::string reason;
+};
+
+size_t applySpatialMadQc(
+    std::vector<KrigingSample> &samples, BaselineMode mode,
+    std::vector<QcRejectionRecord> *outRejections = nullptr,
+    const std::string &varLabel = "");
 
 std::vector<KrigingSample> buildDetrendedSamples(
     const std::vector<DataPoint> &pts, BaselineMode mode,
@@ -75,6 +103,11 @@ struct SpatioTemporalModel {
     std::vector<KrigingSample> precipOccSamples;
 
     double cloudRho{1.0};
+
+    LoocvMetrics loocv{};
+    LoocvMetrics precipOccLoocv{};
+    std::vector<StationProvenanceRecord> stationAudit;
+    std::vector<QcRejectionRecord> qcRejections;
 
     bool hasSensors() const {
         if (mode == BaselineMode::Precipitation) {
@@ -103,4 +136,6 @@ SpatioTemporalModel fitSpatioTemporalVar(
     const std::vector<DataPoint> &histPts, WeatherVar var, BaselineMode mode,
     const BaselineRefs &refs, int64_t fallbackTimestamp,
     const GeoBounds *fineBounds = nullptr,
-    const std::atomic<bool> *cancelFlag = nullptr);
+    const std::atomic<bool> *cancelFlag = nullptr,
+    double queryLatDeg = std::numeric_limits<double>::quiet_NaN(),
+    double queryLonDeg = std::numeric_limits<double>::quiet_NaN());

@@ -1014,12 +1014,14 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
     return params_;
 }
 
-VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
-    const std::vector<KrigingSample> &spaceTimeSamples,
-    const HyperparamPriors &priors, size_t maxSubset) {
+namespace {
+
+std::vector<size_t> selectStratifiedSpatioTemporalIndices(
+    const std::vector<KrigingSample> &spaceTimeSamples, size_t maxSubset) {
     const size_t nAvail = spaceTimeSamples.size();
-    if (nAvail < 12) {
-        return params_;
+    std::vector<size_t> subIdx;
+    if (nAvail == 0) {
+        return subIdx;
     }
 
     // Sort indices by timestamp without mutating caller's vector.
@@ -1032,96 +1034,108 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
               });
 
     const size_t targetN =
-        std::min(nAvail, std::clamp<size_t>(maxSubset, 12, 160));
-    std::vector<size_t> subIdx;
+        std::min(nAvail, std::clamp<size_t>(maxSubset, 4, 160));
     subIdx.reserve(targetN);
     if (nAvail <= targetN) {
-        subIdx = std::move(sortedIdx);
-    } else {
-        // Group sorted indices by stationId (or quantized lat/lon) so LOOCV
-        // sees both multi-station spatial lags and multi-hour temporal lags.
-        std::unordered_map<std::string, std::vector<size_t>> byStation;
-        byStation.reserve(64);
-        for (size_t idx : sortedIdx) {
-            const auto &s = spaceTimeSamples[idx];
-            std::string key = s.stationId;
-            if (key.empty()) {
-                char buf[48];
-                std::snprintf(buf, sizeof(buf), "%.3f_%.3f", s.latDeg, s.lonDeg);
-                key = buf;
-            }
-            byStation[key].push_back(idx);
+        return sortedIdx;
+    }
+
+    // Group sorted indices by stationId (or quantized lat/lon) so LOOCV
+    // sees both multi-station spatial lags and multi-hour temporal lags.
+    std::unordered_map<std::string, std::vector<size_t>> byStation;
+    byStation.reserve(64);
+    for (size_t idx : sortedIdx) {
+        const auto &s = spaceTimeSamples[idx];
+        std::string key = s.stationId;
+        if (key.empty()) {
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), "%.3f_%.3f", s.latDeg, s.lonDeg);
+            key = buf;
         }
+        byStation[key].push_back(idx);
+    }
 
-        if (byStation.size() >= 2) {
-            std::vector<std::vector<size_t> *> groups;
-            groups.reserve(byStation.size());
-            for (auto &kv : byStation) {
-                groups.push_back(&kv.second);
-            }
-            std::sort(groups.begin(), groups.end(),
-                      [](const auto *a, const auto *b) {
-                          return a->size() > b->size();
-                      });
-            const size_t kStations = std::min<size_t>(12, groups.size());
-            const int64_t tMin = spaceTimeSamples[sortedIdx.front()].timestampSec;
-            const int64_t tMax = spaceTimeSamples[sortedIdx.back()].timestampSec;
-            const int64_t span = std::max<int64_t>(0, tMax - tMin - 4 * 3600);
-            constexpr int kAnchors = 4;
-            constexpr int64_t kOffsets[4] = {0, 3600, 7200, 14400};
+    if (byStation.size() >= 2) {
+        std::vector<std::vector<size_t> *> groups;
+        groups.reserve(byStation.size());
+        for (auto &kv : byStation) {
+            groups.push_back(&kv.second);
+        }
+        std::sort(groups.begin(), groups.end(),
+                  [](const auto *a, const auto *b) {
+                      return a->size() > b->size();
+                  });
+        const size_t kStations = std::min<size_t>(12, groups.size());
+        const int64_t tMin = spaceTimeSamples[sortedIdx.front()].timestampSec;
+        const int64_t tMax = spaceTimeSamples[sortedIdx.back()].timestampSec;
+        const int64_t span = std::max<int64_t>(0, tMax - tMin - 4 * 3600);
+        constexpr int kAnchors = 4;
+        constexpr int64_t kOffsets[4] = {0, 3600, 7200, 14400};
 
-            std::unordered_set<size_t> used;
-            used.reserve(targetN);
-            for (int a = 0; a < kAnchors && subIdx.size() < targetN; ++a) {
-                const int64_t tAnchor =
-                    tMin + (span * a) / std::max(1, kAnchors - 1);
-                for (int o = 0; o < 4 && subIdx.size() < targetN; ++o) {
-                    const int64_t tTarget = tAnchor + kOffsets[o];
-                    for (size_t g = 0; g < kStations && subIdx.size() < targetN;
-                         ++g) {
-                        const auto &vec = *groups[g];
-                        auto it = std::lower_bound(
-                            vec.begin(), vec.end(), tTarget,
-                            [&](size_t idx, int64_t tv) {
-                                return spaceTimeSamples[idx].timestampSec < tv;
-                            });
-                        size_t bestIdx = SIZE_MAX;
-                        int64_t bestDiff = 1801;
-                        if (it != vec.end()) {
-                            const int64_t d = std::abs(
-                                spaceTimeSamples[*it].timestampSec - tTarget);
-                            if (d < bestDiff) {
-                                bestDiff = d;
-                                bestIdx = *it;
-                            }
+        std::unordered_set<size_t> used;
+        used.reserve(targetN);
+        for (int a = 0; a < kAnchors && subIdx.size() < targetN; ++a) {
+            const int64_t tAnchor =
+                tMin + (span * a) / std::max(1, kAnchors - 1);
+            for (int o = 0; o < 4 && subIdx.size() < targetN; ++o) {
+                const int64_t tTarget = tAnchor + kOffsets[o];
+                for (size_t g = 0; g < kStations && subIdx.size() < targetN;
+                     ++g) {
+                    const auto &vec = *groups[g];
+                    auto it = std::lower_bound(
+                        vec.begin(), vec.end(), tTarget,
+                        [&](size_t idx, int64_t tv) {
+                            return spaceTimeSamples[idx].timestampSec < tv;
+                        });
+                    size_t bestIdx = SIZE_MAX;
+                    int64_t bestDiff = 1801;
+                    if (it != vec.end()) {
+                        const int64_t d = std::abs(
+                            spaceTimeSamples[*it].timestampSec - tTarget);
+                        if (d < bestDiff) {
+                            bestDiff = d;
+                            bestIdx = *it;
                         }
-                        if (it != vec.begin()) {
-                            const size_t prev = *std::prev(it);
-                            const int64_t d = std::abs(
-                                spaceTimeSamples[prev].timestampSec - tTarget);
-                            if (d < bestDiff) {
-                                bestDiff = d;
-                                bestIdx = prev;
-                            }
+                    }
+                    if (it != vec.begin()) {
+                        const size_t prev = *std::prev(it);
+                        const int64_t d = std::abs(
+                            spaceTimeSamples[prev].timestampSec - tTarget);
+                        if (d < bestDiff) {
+                            bestDiff = d;
+                            bestIdx = prev;
                         }
-                        if (bestIdx != SIZE_MAX && used.insert(bestIdx).second) {
-                            subIdx.push_back(bestIdx);
-                        }
+                    }
+                    if (bestIdx != SIZE_MAX && used.insert(bestIdx).second) {
+                        subIdx.push_back(bestIdx);
                     }
                 }
             }
         }
-
-        if (subIdx.size() < 12) {
-            subIdx.clear();
-            const size_t stride = std::max<size_t>(1, nAvail / targetN);
-            for (size_t i = 0; i < nAvail && subIdx.size() < targetN;
-                 i += stride) {
-                subIdx.push_back(sortedIdx[i]);
-            }
-        }
     }
 
+    if (subIdx.size() < std::min<size_t>(12, targetN)) {
+        subIdx.clear();
+        const size_t stride = std::max<size_t>(1, nAvail / targetN);
+        for (size_t i = 0; i < nAvail && subIdx.size() < targetN; i += stride) {
+            subIdx.push_back(sortedIdx[i]);
+        }
+    }
+    return subIdx;
+}
+
+} // namespace
+
+VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
+    const std::vector<KrigingSample> &spaceTimeSamples,
+    const HyperparamPriors &priors, size_t maxSubset) {
+    const size_t nAvail = spaceTimeSamples.size();
+    if (nAvail < 12) {
+        return params_;
+    }
+
+    const std::vector<size_t> subIdx = selectStratifiedSpatioTemporalIndices(
+        spaceTimeSamples, std::clamp<size_t>(maxSubset, 12, 160));
     const size_t n = subIdx.size();
     if (n < 12) {
         return params_;
@@ -1400,6 +1414,124 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
     params_.nugget = bestNugget;
     params_.timeRangeHours = bestTimeRange;
     return params_;
+}
+
+LoocvMetrics LocalKriging::evaluateSpatioTemporalLOOCV(
+    const std::vector<KrigingSample> &allSamples) const {
+    LoocvMetrics out{};
+    if (allSamples.size() < 4) {
+        return out;
+    }
+
+    const std::vector<size_t> subIdx =
+        selectStratifiedSpatioTemporalIndices(allSamples, 140);
+    const size_t n = subIdx.size();
+    if (n < 4) {
+        return out;
+    }
+
+    double bA = baseA_;
+    double bB = baseB_;
+    if (!built_) {
+        fitLatBaselineOnSamples(allSamples, elevPrior_, bA, bB);
+    }
+
+    std::vector<glm::dvec3> pts(n);
+    std::vector<double> y(n, 0.0);
+    double meanY = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const auto &s = allSamples[subIdx[i]];
+        pts[i] = kriging_math::latLonToUnitSphere(s.latDeg, s.lonDeg);
+        y[i] = s.value - evaluateBaseline(s.latDeg, s.elevationM, bA, bB);
+        meanY += y[i];
+    }
+    meanY /= static_cast<double>(n);
+    for (size_t i = 0; i < n; ++i) {
+        y[i] -= meanY;
+    }
+
+    const double rangeKm = std::max(1e-3, params_.rangeKm);
+    const double timeRangeHours = std::max(1e-3, params_.timeRangeHours);
+    const double sill = std::max(1e-6, params_.sill);
+    const double nugget = std::max(1e-6, params_.nugget);
+
+    std::vector<double> K(n * n, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+        const double extraVar = std::max(0.0, allSamples[subIdx[i]].noiseVar);
+        K[i * n + i] = sill + nugget + extraVar;
+        for (size_t j = i + 1; j < n; ++j) {
+            const double dKm = kriging_math::chordalDistanceKm(pts[i], pts[j]);
+            const double dtHr =
+                std::abs(static_cast<double>(
+                    allSamples[subIdx[i]].timestampSec -
+                    allSamples[subIdx[j]].timestampSec)) /
+                3600.0;
+            const double rs =
+                kriging_math::evaluateKernel(params_.kernel, dKm / rangeKm);
+            const double rt = kriging_math::evaluateKernel(
+                params_.kernel, dtHr / timeRangeHours);
+            const double cov = sill * rs * rt;
+            K[i * n + j] = cov;
+            K[j * n + i] = cov;
+        }
+    }
+
+    std::vector<double> L;
+    if (!choleskyDecompose(K, n, L)) {
+        const double jit = 1e-6 * (sill + nugget + 1e-6);
+        for (size_t i = 0; i < n; ++i) K[i * n + i] += jit;
+        if (!choleskyDecompose(K, n, L)) {
+            return out;
+        }
+    }
+
+    std::vector<double> yCol(n), alpha(n), col(n), xCol(n), Kinv(n * n);
+    solveLower(L, n, y, yCol);
+    solveUpperTranspose(L, n, yCol, alpha);
+
+    for (size_t c = 0; c < n; ++c) {
+        std::fill(col.begin(), col.end(), 0.0);
+        col[c] = 1.0;
+        solveLower(L, n, col, yCol);
+        solveUpperTranspose(L, n, yCol, xCol);
+        for (size_t r = 0; r < n; ++r) {
+            Kinv[r * n + c] = xCol[r];
+        }
+    }
+
+    double sumSq = 0.0;
+    double sumAbs = 0.0;
+    double sumBias = 0.0;
+    double sumZ2 = 0.0;
+    size_t insideCi95 = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        const double kii = std::max(1e-12, Kinv[i * n + i]);
+        const double e_i = alpha[i] / kii;
+        const double var_i = 1.0 / kii;
+        const double std_i = std::sqrt(var_i);
+        if (!std::isfinite(e_i) || !std::isfinite(var_i)) {
+            return LoocvMetrics{};
+        }
+        sumSq += e_i * e_i;
+        sumAbs += std::abs(e_i);
+        // e_i = obs - pred, so pred - obs = -e_i
+        sumBias += -e_i;
+        if (std::abs(e_i) <= 1.96 * std_i) {
+            ++insideCi95;
+        }
+        sumZ2 += (e_i * e_i) / var_i;
+    }
+
+    const double invN = 1.0 / static_cast<double>(n);
+    out.nEval = static_cast<int>(n);
+    out.rmse = std::sqrt(sumSq * invN);
+    out.mae = sumAbs * invN;
+    out.bias = sumBias * invN;
+    out.ci95Coverage = static_cast<double>(insideCi95) * invN;
+    out.meanZ2 = sumZ2 * invN;
+    out.valid = true;
+    return out;
 }
 
 std::vector<size_t> LocalKriging::nearestIndices(double latDeg, double lonDeg,
@@ -1882,7 +2014,8 @@ KrigingResult LocalKriging::querySpatioTemporal(
 
 size_t filterOutliersSpatialMAD(std::vector<KrigingSample> &samples,
                                 double minScale, double rejectZ, double huberZ,
-                                double maxRadiusKm) {
+                                double maxRadiusKm,
+                                std::vector<SpatialMadRejection> *outRejected) {
     const size_t n = samples.size();
     if (n < 4) {
         return 0;
@@ -1896,6 +2029,8 @@ size_t filterOutliersSpatialMAD(std::vector<KrigingSample> &samples,
     const double maxChordSq = maxChord * maxChord;
 
     std::vector<uint8_t> rejected(n, 0);
+    std::vector<double> zScores(n, 0.0);
+    std::vector<const char *> rejectReasons(n, "");
     std::vector<glm::dvec3> unitPoints(n);
     for (size_t i = 0; i < n; ++i) {
         if (!std::isfinite(samples[i].latDeg) ||
@@ -1903,6 +2038,7 @@ size_t filterOutliersSpatialMAD(std::vector<KrigingSample> &samples,
             !std::isfinite(samples[i].elevationM) ||
             !std::isfinite(samples[i].value)) {
             rejected[i] = 1;
+            rejectReasons[i] = "non_finite";
             unitPoints[i] = glm::dvec3(1.0, 0.0, 0.0);
         } else {
             unitPoints[i] = kriging_math::latLonToUnitSphere(samples[i].latDeg,
@@ -1935,6 +2071,7 @@ size_t filterOutliersSpatialMAD(std::vector<KrigingSample> &samples,
             const double val = samples[i].value;
             if (!std::isfinite(val)) {
                 rejected[i] = 1;
+                rejectReasons[i] = "non_finite";
                 continue;
             }
 
@@ -1970,6 +2107,8 @@ size_t filterOutliersSpatialMAD(std::vector<KrigingSample> &samples,
 
             if (z > rejectZ) {
                 rejected[i] = 1;
+                zScores[i] = z;
+                rejectReasons[i] = "spatial_mad_outlier";
             } else if (z > safeHuberZ) {
                 const double ratio = z / safeHuberZ;
                 adjustedNoiseVar[i] =
@@ -2013,6 +2152,10 @@ size_t filterOutliersSpatialMAD(std::vector<KrigingSample> &samples,
     for (size_t i = 0; i < n; ++i) {
         if (rejected[i] != 0) {
             ++rejectedCount;
+            if (outRejected) {
+                outRejected->push_back(
+                    {samples[i], zScores[i], rejectReasons[i]});
+            }
             continue;
         }
         if (adjustedNoiseVar[i] >= 0.0) {

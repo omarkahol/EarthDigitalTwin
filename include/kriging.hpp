@@ -45,6 +45,16 @@ struct KrigingResult {
     bool valid{false};
 };
 
+struct LoocvMetrics {
+    int nEval{0};
+    double rmse{0.0};
+    double mae{0.0};
+    double bias{0.0};
+    double ci95Coverage{0.0};
+    double meanZ2{0.0};
+    bool valid{false};
+};
+
 namespace kriging_math {
 
 inline constexpr double kEarthRadiusKm = 6371.0;
@@ -219,6 +229,12 @@ struct HyperparamPriors {
         const HyperparamPriors &priors,
         size_t maxSubset = 140);
 
+    // Exact Rasmussen & Williams (2006) §5.4.2 analytical LOOCV on the
+    // stratified spatio-temporal subsample at the current VariogramParams
+    // and ElevationPrior.
+    LoocvMetrics evaluateSpatioTemporalLOOCV(
+        const std::vector<KrigingSample> &allSamples) const;
+
     // Spatial Local Bayesian Universal Kriging query.
     KrigingResult query(double latDeg, double lonDeg, double elevationM,
                         int kNeighbors = 24) const;
@@ -276,6 +292,12 @@ struct HyperparamPriors {
     bool built_{false};
 };
 
+struct SpatialMadRejection {
+    KrigingSample sample;
+    double zScore{0.0};
+    std::string reason;
+};
+
 // Universal Spatial MAD + Huber Anti-Outlier QC filter.
 // Builds a SphereKDTree over `samples`, evaluates each station against up to
 // 12 nearest neighbors within `maxRadiusKm` (skipping stations with < 3
@@ -286,7 +308,7 @@ struct HyperparamPriors {
 //     with `huberZ < z <= rejectZ`.
 // Recommended `minScale`: 1.2 (°C) for Temperature, 0.15 (k_t) for Solar.
 // Returns the number of hard-rejected outlier stations removed.
-size_t filterOutliersSpatialMAD(std::vector<KrigingSample> &samples,
-                                double minScale, double rejectZ = 4.0,
-                                double huberZ = 2.8,
-                                double maxRadiusKm = 250.0);
+size_t filterOutliersSpatialMAD(
+    std::vector<KrigingSample> &samples, double minScale,
+    double rejectZ = 4.0, double huberZ = 2.8, double maxRadiusKm = 250.0,
+    std::vector<SpatialMadRejection> *outRejected = nullptr);

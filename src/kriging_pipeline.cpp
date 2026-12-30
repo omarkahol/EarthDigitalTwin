@@ -77,32 +77,157 @@ LocalKriging::HyperparamPriors hyperparamPriorsForMode(BaselineMode mode) {
     }
 }
 
-size_t applySpatialMadQc(std::vector<KrigingSample> &samples,
-                         BaselineMode mode) {
+namespace {
+
+const char *varLabelForMode(BaselineMode mode) {
+    switch (mode) {
+    case BaselineMode::SolarClearSky:
+        return "solar";
+    case BaselineMode::ChelsaTemp:
+        return "temp";
+    case BaselineMode::WindLogRatio:
+        return "wind";
+    case BaselineMode::PressureMslp:
+        return "pressure";
+    case BaselineMode::HumidityRh:
+        return "humidity";
+    case BaselineMode::Precipitation:
+        return "precip";
+    default:
+        return "var";
+    }
+}
+
+std::string stationAuditKey(const std::string &stationId, double latDeg,
+                            double lonDeg) {
+    if (!stationId.empty()) {
+        return stationId;
+    }
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%.4f_%.4f", latDeg, lonDeg);
+    return buf;
+}
+
+void populateStationAudit(
+    const std::vector<DataPoint> &histPts,
+    const std::vector<KrigingSample> &keptSamples,
+    const std::vector<QcRejectionRecord> &qcRejections,
+    const std::string &varLabel, double queryLatDeg, double queryLonDeg,
+    std::vector<StationProvenanceRecord> &outAudit) {
+    outAudit.clear();
+    if (histPts.empty()) {
+        return;
+    }
+
+    const bool hasQuery =
+        std::isfinite(queryLatDeg) && std::isfinite(queryLonDeg);
+    const glm::dvec3 qUnit =
+        hasQuery ? kriging_math::latLonToUnitSphere(queryLatDeg, queryLonDeg)
+                 : glm::dvec3(0.0);
+
+    std::unordered_map<std::string, size_t> indexMap;
+    indexMap.reserve(64);
+    for (const auto &p : histPts) {
+        const std::string key =
+            stationAuditKey(p.stationId, p.latDeg, p.lonDeg);
+        auto [it, inserted] = indexMap.emplace(key, outAudit.size());
+        if (inserted) {
+            StationProvenanceRecord rec{};
+            rec.variable = varLabel;
+            rec.stationId = p.stationId.empty() ? key : p.stationId;
+            rec.latDeg = p.latDeg;
+            rec.lonDeg = p.lonDeg;
+            rec.elevationM = p.elevationM;
+            rec.qualityTier = static_cast<int>(p.qualityTier);
+            if (hasQuery && std::isfinite(p.latDeg) &&
+                std::isfinite(p.lonDeg)) {
+                rec.distanceKm = kriging_math::greatCircleDistanceKm(
+                    qUnit, kriging_math::latLonToUnitSphere(p.latDeg,
+                                                            p.lonDeg));
+            }
+            outAudit.push_back(std::move(rec));
+        }
+        auto &rec = outAudit[it->second];
+        ++rec.rawCount;
+        rec.qualityTier =
+            std::max(rec.qualityTier, static_cast<int>(p.qualityTier));
+    }
+
+    for (const auto &s : keptSamples) {
+        const std::string key =
+            stationAuditKey(s.stationId, s.latDeg, s.lonDeg);
+        auto it = indexMap.find(key);
+        if (it != indexMap.end()) {
+            ++outAudit[it->second].keptCount;
+        }
+    }
+
+    for (const auto &r : qcRejections) {
+        const std::string key =
+            stationAuditKey(r.stationId, r.latDeg, r.lonDeg);
+        auto it = indexMap.find(key);
+        if (it != indexMap.end()) {
+            ++outAudit[it->second].qcRejectedCount;
+        }
+    }
+
+    std::sort(outAudit.begin(), outAudit.end(),
+              [](const StationProvenanceRecord &a,
+                 const StationProvenanceRecord &b) {
+                  if (a.distanceKm >= 0.0 && b.distanceKm >= 0.0 &&
+                      a.distanceKm != b.distanceKm) {
+                      return a.distanceKm < b.distanceKm;
+                  }
+                  return a.stationId < b.stationId;
+              });
+}
+
+} // namespace
+
+size_t applySpatialMadQc(std::vector<KrigingSample> &samples, BaselineMode mode,
+                         std::vector<QcRejectionRecord> *outRejections,
+                         const std::string &varLabel) {
+    std::vector<SpatialMadRejection> madRejected;
+    std::vector<SpatialMadRejection> *madPtr =
+        outRejections ? &madRejected : nullptr;
+    size_t count = 0;
+
     if (mode == BaselineMode::ChelsaTemp) {
         // Preserve sharp valley cold-air pools / UHI peaks while catching
         // gross sensor faults (> 11 C off).
-        return filterOutliersSpatialMAD(samples, 2.0, 5.5, 3.0, 150.0);
-    }
-    if (mode == BaselineMode::SolarClearSky) {
-        return filterOutliersSpatialMAD(samples, 0.15);
-    }
-    if (mode == BaselineMode::WindLogRatio) {
+        count = filterOutliersSpatialMAD(samples, 2.0, 5.5, 3.0, 150.0, madPtr);
+    } else if (mode == BaselineMode::SolarClearSky) {
+        count = filterOutliersSpatialMAD(samples, 0.15, 4.0, 2.8, 250.0, madPtr);
+    } else if (mode == BaselineMode::WindLogRatio) {
         // Preserve extreme Bora / jet gusts against sheltered valley stations
         // while Huber-downweighting isolated spikes.
-        return filterOutliersSpatialMAD(samples, 0.50, 6.0, 3.0, 250.0);
-    }
-    if (mode == BaselineMode::PressureMslp) {
+        count = filterOutliersSpatialMAD(samples, 0.50, 6.0, 3.0, 250.0, madPtr);
+    } else if (mode == BaselineMode::PressureMslp) {
         // Already QC'd by PressureBaseline::prepareKrigingSamples
         return 0;
+    } else if (mode == BaselineMode::HumidityRh) {
+        if (madPtr) {
+            count =
+                filterOutliersSpatialMAD(samples, 1.5, 4.0, 2.8, 250.0, madPtr);
+        } else {
+            count = HumidityBaseline::filterHumidityOutliers(samples);
+        }
+    } else if (mode == BaselineMode::Precipitation) {
+        count = filterOutliersSpatialMAD(samples, 0.6, 4.5, 2.8, 150.0, madPtr);
     }
-    if (mode == BaselineMode::HumidityRh) {
-        return HumidityBaseline::filterHumidityOutliers(samples);
+
+    if (outRejections && !madRejected.empty()) {
+        const std::string label =
+            varLabel.empty() ? varLabelForMode(mode) : varLabel;
+        outRejections->reserve(outRejections->size() + madRejected.size());
+        for (const auto &r : madRejected) {
+            outRejections->push_back({label, r.sample.stationId,
+                                      r.sample.timestampSec, r.sample.latDeg,
+                                      r.sample.lonDeg, r.sample.elevationM,
+                                      r.sample.value, r.reason});
+        }
     }
-    if (mode == BaselineMode::Precipitation) {
-        return filterOutliersSpatialMAD(samples, 0.6, 4.5, 2.8, 150.0);
-    }
-    return 0;
+    return count;
 }
 
 std::vector<KrigingSample> buildDetrendedSamples(
@@ -566,9 +691,11 @@ PrecipReconstruction SpatioTemporalModel::queryPrecipAt(
 SpatioTemporalModel fitSpatioTemporalVar(
     const std::vector<DataPoint> &histPts, WeatherVar var, BaselineMode mode,
     const BaselineRefs &refs, int64_t fallbackTimestamp,
-    const GeoBounds *fineBounds, const std::atomic<bool> *cancelFlag) {
+    const GeoBounds *fineBounds, const std::atomic<bool> *cancelFlag,
+    double queryLatDeg, double queryLonDeg) {
     SpatioTemporalModel stm{};
     stm.mode = mode;
+    const std::string varLabel = varLabelForMode(mode);
 
     auto isCancelled = [&]() {
         return cancelFlag && cancelFlag->load(std::memory_order_acquire);
@@ -650,6 +777,11 @@ SpatioTemporalModel fitSpatioTemporalVar(
                     PrecipBaseline::forPrecipOccurrence());
                 stm.precipOccModel.setVariogramParams(stm.precipOccVp);
             }
+            if (!isCancelled()) {
+                stm.precipOccLoocv =
+                    stm.precipOccModel.evaluateSpatioTemporalLOOCV(
+                        stm.precipOccSamples);
+            }
         } else {
             stm.precipOccModel.setVariogramParams(stm.precipOccVp);
             stm.precipOccModel.setElevationPrior(ep);
@@ -659,7 +791,8 @@ SpatioTemporalModel fitSpatioTemporalVar(
             stm.samples = buildDetrendedSamples(
                 wetPts, BaselineMode::Precipitation, refs, fallbackTimestamp,
                 false, fineBounds);
-            applySpatialMadQc(stm.samples, BaselineMode::Precipitation);
+            applySpatialMadQc(stm.samples, BaselineMode::Precipitation,
+                              &stm.qcRejections, varLabel);
             std::sort(stm.samples.begin(), stm.samples.end(),
                       [](const KrigingSample &a, const KrigingSample &b) {
                           return a.timestampSec < b.timestampSec;
@@ -677,10 +810,23 @@ SpatioTemporalModel fitSpatioTemporalVar(
                         stm.samples, PrecipBaseline::forPrecipLogRate());
                     stm.model.setVariogramParams(stm.vp);
                 }
+                if (!isCancelled()) {
+                    stm.loocv =
+                        stm.model.evaluateSpatioTemporalLOOCV(stm.samples);
+                }
             }
         } else {
             stm.model.setVariogramParams(stm.vp);
             stm.model.setElevationPrior(ep);
+        }
+
+        // For precipitation, keptCount is all valid occSamples minus any
+        // wet-sample QC rejections for that station.
+        populateStationAudit(histPts, stm.precipOccSamples, stm.qcRejections,
+                             varLabel, queryLatDeg, queryLonDeg,
+                             stm.stationAudit);
+        for (auto &rec : stm.stationAudit) {
+            rec.keptCount = std::max(0, rec.keptCount - rec.qcRejectedCount);
         }
         return stm;
     }
@@ -689,7 +835,7 @@ SpatioTemporalModel fitSpatioTemporalVar(
         stm.samples = buildDetrendedSamples(histPts, mode, refs,
                                             fallbackTimestamp, false,
                                             fineBounds, &stm.cloudRho);
-        applySpatialMadQc(stm.samples, mode);
+        applySpatialMadQc(stm.samples, mode, &stm.qcRejections, varLabel);
         std::sort(stm.samples.begin(), stm.samples.end(),
                   [](const KrigingSample &a, const KrigingSample &b) {
                       return a.timestampSec < b.timestampSec;
@@ -722,5 +868,11 @@ SpatioTemporalModel fitSpatioTemporalVar(
         stm.vp.sill = std::max(stm.vp.sill, 1e-4);
         stm.model.setVariogramParams(stm.vp);
     }
+
+    if (!stm.samples.empty() && !isCancelled()) {
+        stm.loocv = stm.model.evaluateSpatioTemporalLOOCV(stm.samples);
+    }
+    populateStationAudit(histPts, stm.samples, stm.qcRejections, varLabel,
+                         queryLatDeg, queryLonDeg, stm.stationAudit);
     return stm;
 }

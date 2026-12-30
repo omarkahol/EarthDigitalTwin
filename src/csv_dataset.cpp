@@ -313,6 +313,33 @@ bool exportUnifiedSiteCsv(
             << ", precip_nugget=" << extra->precipNugget
             << ", precip_sill=" << extra->precipSill << "\n";
     }
+    if (extra) {
+        auto emitLoocv = [&](const char *var, const LoocvMetrics &m,
+                             const char *unit) {
+            if (!m.valid) return;
+            out << "# " << var << "_loocv_n=" << m.nEval << ", " << var
+                << "_loocv_rmse=" << m.rmse << ", " << var
+                << "_loocv_mae=" << m.mae << ", " << var
+                << "_loocv_bias=" << m.bias << ", " << var
+                << "_loocv_ci95_cov=" << m.ci95Coverage << ", " << var
+                << "_loocv_unit=" << unit << "\n";
+        };
+        if (includeSolar) emitLoocv("solar", extra->solarLoocv, "kt");
+        if (includeTemp) emitLoocv("temp", extra->tempLoocv, "degC");
+        if (incWind) emitLoocv("wind", extra->windLoocv, "log_ratio");
+        if (incPress) emitLoocv("pressure", extra->pressureLoocv, "hPa");
+        if (incHum) emitLoocv("humidity", extra->humidityLoocv, "degC_td");
+        if (incPrecip) {
+            emitLoocv("precip", extra->precipLoocv, "log_rate");
+            emitLoocv("precip_occ", extra->precipOccLoocv, "prob");
+        }
+        if (extra->auditStationsTotal > 0 || extra->auditQcRejectedTotal > 0 ||
+            useGroundSensors) {
+            out << "# audit_stations_total=" << extra->auditStationsTotal
+                << ", audit_qc_rejected_total=" << extra->auditQcRejectedTotal
+                << "\n";
+        }
+    }
 
     out << "timestamp_utc,timestamp_sec";
     if (includeSolar) {
