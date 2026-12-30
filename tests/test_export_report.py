@@ -257,6 +257,44 @@ def main() -> int:
         assert res2.returncode == 0, f"Zero-sensor report failed: {res2.stderr}"
         assert x2.exists() and p2.exists()
 
+    # Regression: Diurnal profile pairs Median+IQR for temp and Mean+SE for precip
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from unittest.mock import patch
+    from build_export_report import plot_variable_figure
+
+    precip_sp = next(s for s in VARIABLE_SPECS if s["key"] == "precip")
+    diurnal_times = [dt.datetime(2026, 12, d, h, 0, tzinfo=dt.timezone.utc) for d in range(1, 5) for h in range(24)]
+    diurnal_rows = []
+    for t_dt in diurnal_times:
+        is_storm = (t_dt.day == 4)
+        diurnal_rows.append({
+            "temp_c": 5.0 + (2.0 if t_dt.hour == 12 else 0.0),
+            "temp_ci95_low": 4.0,
+            "temp_ci95_high": 6.0,
+            "temp_baseline_c": 5.0,
+            "precip_mmh": 4.0 if is_storm else 0.0,
+            "precip_ci95_low": 0.0,
+            "precip_ci95_high": 5.0 if is_storm else 0.1,
+            "precip_baseline_mmh": 0.1,
+        })
+    captured_legends: dict[str, list[str]] = {}
+    orig_legend = plt.Axes.legend
+    def spy_legend(ax, *args, **kwargs):
+        _, labels = ax.get_legend_handles_labels()
+        captured_legends[ax.get_title() or "diurnal"] = labels
+        return orig_legend(ax, *args, **kwargs)
+
+    with tempfile.TemporaryDirectory(prefix="earth_diurnal_test_") as tmp_d:
+        with patch.object(plt.Axes, "legend", spy_legend):
+            plot_variable_figure(temp_sp, diurnal_times, diurnal_rows, Path(tmp_d) / "t.pdf", "UTC")
+            assert "Median" in captured_legends.get("diurnal", []), captured_legends
+            assert "IQR (P25\u2013P75)" in captured_legends.get("diurnal", []), captured_legends
+            plot_variable_figure(precip_sp, diurnal_times, diurnal_rows, Path(tmp_d) / "p.pdf", "UTC")
+            assert "Mean" in captured_legends.get("diurnal", []), captured_legends
+            assert "Mean \u00b1 SE" in captured_legends.get("diurnal", []), captured_legends
+
     print("[PASS] Export report pipeline (.xlsx 3-sheet workbook + vector PDF report + unique ticks + provenance)")
     return 0
 

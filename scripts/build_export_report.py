@@ -693,20 +693,44 @@ def plot_variable_figure(
     configure_time_axis(ax1, times)
     ax1.legend(fontsize=6.8, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.26), ncol=3)
 
-    # Right subplot: Diurnal mean cycle (hour 0..23)
+    # Right subplot: Diurnal cycle (hour 0..23)
+    # Pair Median with IQR (P25-P75) for general variables, and Mean +/- SE for
+    # zero-inflated precipitation so the central tendency stays inside its band.
     hr_vals: dict[int, list[float]] = defaultdict(list)
     for t_dt, val in zip(times, y):
         if math.isfinite(val):
             hr_vals[t_dt.hour].append(float(val))
     hrs = sorted(hr_vals.keys())
-    means = [float(np.mean(hr_vals[h])) for h in hrs]
-    p25 = [float(np.percentile(hr_vals[h], 25)) for h in hrs]
-    p75 = [float(np.percentile(hr_vals[h], 75)) for h in hrs]
     if hrs:
+        if sp["key"] == "precip":
+            center = [float(np.mean(hr_vals[h])) for h in hrs]
+            se = [
+                float(np.std(hr_vals[h], ddof=1) / math.sqrt(len(hr_vals[h])))
+                if len(hr_vals[h]) > 1
+                else 0.0
+                for h in hrs
+            ]
+            band_lo = [max(0.0, m - s) for m, s in zip(center, se)]
+            band_hi = [m + s for m, s in zip(center, se)]
+            band_label = "Mean \u00b1 SE"
+            line_label = "Mean"
+        else:
+            center = [float(np.median(hr_vals[h])) for h in hrs]
+            band_lo = [float(np.percentile(hr_vals[h], 25)) for h in hrs]
+            band_hi = [float(np.percentile(hr_vals[h], 75)) for h in hrs]
+            band_label = "IQR (P25\u2013P75)"
+            line_label = "Median"
         ax2.fill_between(
-            hrs, p25, p75, color=sp["color"], alpha=0.16, lw=0, edgecolor="none", label="IQR"
+            hrs,
+            band_lo,
+            band_hi,
+            color=sp["color"],
+            alpha=0.16,
+            lw=0,
+            edgecolor="none",
+            label=band_label,
         )
-        ax2.plot(hrs, means, color=sp["color"], lw=1.5, marker="o", ms=2.2, label="Mean")
+        ax2.plot(hrs, center, color=sp["color"], lw=1.5, marker="o", ms=2.2, label=line_label)
         ax2.legend(fontsize=6.8, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.34), ncol=2)
     ax2.set_title("Diurnal Profile", fontsize=9.2, fontweight="bold", color="#0F2942")
     ax2.set_xlabel(f"Hour ({tz_label})", fontsize=7.8, labelpad=3)
