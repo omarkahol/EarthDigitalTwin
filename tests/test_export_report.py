@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -26,6 +28,14 @@ def write_synthetic_csv(csv_path: Path) -> None:
         "# pressure_kernel=Matern32, pressure_range_km=650.0, pressure_time_range_hours=12.0, pressure_nugget=0.25, pressure_sill=80.0",
         "# humidity_kernel=Matern32, humidity_range_km=180.0, humidity_time_range_hours=8.0, humidity_nugget=0.60, humidity_sill=12.0",
         "# precip_kernel=Exponential, precip_range_km=35.0, precip_time_range_hours=1.0, precip_nugget=0.15, precip_sill=1.00",
+        "# solar_loocv_n=120, solar_loocv_rmse=0.18, solar_loocv_mae=0.12, solar_loocv_bias=-0.01, solar_loocv_ci95_cov=0.942, solar_loocv_unit=kt",
+        "# temp_loocv_n=140, temp_loocv_rmse=1.15, temp_loocv_mae=0.84, temp_loocv_bias=0.05, temp_loocv_ci95_cov=0.950, temp_loocv_unit=C",
+        "# wind_loocv_n=110, wind_loocv_rmse=0.92, wind_loocv_mae=0.68, wind_loocv_bias=-0.03, wind_loocv_ci95_cov=0.936, wind_loocv_unit=m/s",
+        "# pressure_loocv_n=95, pressure_loocv_rmse=0.75, pressure_loocv_mae=0.52, pressure_loocv_bias=0.02, pressure_loocv_ci95_cov=0.958, pressure_loocv_unit=hPa",
+        "# humidity_loocv_n=130, humidity_loocv_rmse=5.40, humidity_loocv_mae=4.10, humidity_loocv_bias=-0.25, humidity_loocv_ci95_cov=0.946, humidity_loocv_unit=%",
+        "# precip_loocv_n=85, precip_loocv_rmse=0.45, precip_loocv_mae=0.22, precip_loocv_bias=0.01, precip_loocv_ci95_cov=0.929, precip_loocv_unit=mm/h",
+        "# precip_occ_loocv_n=85, precip_occ_loocv_rmse=0.28, precip_occ_loocv_mae=0.19, precip_occ_loocv_bias=-0.02, precip_occ_loocv_ci95_cov=0.941, precip_occ_loocv_unit=prob",
+        "# audit_stations_total=3, audit_qc_rejected_total=2",
         (
             "timestamp_utc,timestamp_sec,"
             "solar_poa_wm2,solar_poa_std_wm2,solar_poa_ci95_low,solar_poa_ci95_high,solar_poa_baseline_wm2,"
@@ -64,13 +74,44 @@ def write_synthetic_csv(csv_path: Path) -> None:
     csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_synthetic_audit_csv(audit_path: Path) -> None:
+    lines = [
+        "record_type,variable,station_id,timestamp_utc,lat_deg,lon_deg,elev_m,distance_km,quality_tier,raw_count,kept_count,qc_rejected_count,residual_value,reason",
+        "station,temp,STN001,,46.0500,12.5400,155.0,1.35,A,48,47,1,,",
+        "station,solar,STN002,,46.0800,12.5000,180.0,5.02,B,48,47,1,,",
+        "station,wind,STN003,,46.1200,12.6000,210.0,10.40,A,48,48,0,,",
+        "qc_rejection,temp,STN001,2026-12-28T12:00:00Z,46.0500,12.5400,155.0,,,,,,14.8,spatial_mad_outlier",
+        "qc_rejection,solar,STN002,2026-12-28T13:00:00Z,46.0800,12.5000,180.0,,,,,,-0.62,spatial_mad_outlier",
+    ]
+    audit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def xlsx_shared_strings_and_sheets(xlsx_path: Path) -> tuple[list[str], dict[str, str]]:
+    with zipfile.ZipFile(xlsx_path, "r") as zf:
+        wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root:
+                shared.append("".join(t.text or "" for t in si.iter() if t.tag.endswith("}t")))
+        sheets = {
+            name: zf.read(name).decode("utf-8")
+            for name in zf.namelist()
+            if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+        }
+        sheets["xl/workbook.xml"] = wb_xml
+        return shared, sheets
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="earth_export_test_") as tmp:
         tmp_dir = Path(tmp)
         csv_path = tmp_dir / "site_test.csv"
+        audit_path = tmp_dir / "site_test_audit.csv"
         xlsx_path = tmp_dir / "site_test.xlsx"
         pdf_path = tmp_dir / "site_test_report.pdf"
         write_synthetic_csv(csv_path)
+        write_synthetic_audit_csv(audit_path)
 
         res = subprocess.run(
             [
@@ -94,15 +135,53 @@ def main() -> int:
             return 1
 
         assert xlsx_path.exists() and xlsx_path.stat().st_size > 4000, "XLSX missing or too small"
-        with zipfile.ZipFile(xlsx_path, "r") as zf:
-            wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
-            assert "Summary &amp; Reproducibility" in wb_xml or "Summary" in wb_xml
-            assert "Time Series" in wb_xml
-            assert "Daily Summary" in wb_xml
+        shared, sheets = xlsx_shared_strings_and_sheets(xlsx_path)
+        wb_xml = sheets["xl/workbook.xml"]
+        assert "Summary &amp; Reproducibility" in wb_xml or "Summary" in wb_xml
+        assert "Time Series" in wb_xml
+        assert "Daily Summary" in wb_xml
+        assert "Station Provenance" in wb_xml, "Missing Station Provenance sheet"
+        assert "QC Rejections" in wb_xml, "Missing QC Rejections sheet"
+        shared_blob = "\n".join(shared)
+        for expected in ("LOOCV N", "LOOCV RMSE", "LOOCV 95% CI Cov (%)", "Precipitation Occurrence (LOOCV)", "STN001", "spatial_mad_outlier", "3 station-var records, 2 QC-rejected obs"):
+            assert expected in shared_blob, f"Missing {expected!r} in XLSX shared strings"
 
         assert pdf_path.exists() and pdf_path.stat().st_size > 20000, "PDF missing or too small"
         head = pdf_path.read_bytes()[:5]
         assert head == b"%PDF-", f"Unexpected PDF header: {head!r}"
+
+        # Verify Page 1 stays strictly 1 page (total 3 pages for 7 variables: 1 cover + 2 figure pages)
+        info = subprocess.run(["pdfinfo", str(pdf_path)], capture_output=True, text=True, check=True)
+        m_pages = re.search(r"Pages:\s+(\d+)", info.stdout)
+        assert m_pages and int(m_pages.group(1)) == 3, f"Expected 3 pages (no Page 1 overflow), got:\n{info.stdout}"
+
+        p1_txt = subprocess.run(["pdftotext", "-f", "1", "-l", "1", str(pdf_path), "-"], capture_output=True, text=True, check=True).stdout
+        for expected in ("LOOCV Validation", "Precip Occur.", "94.2%", "Audit Trail", "3 station-var records, 2 QC-rejected obs"):
+            assert expected in p1_txt, f"Expected {expected!r} on Page 1, got:\n{p1_txt}"
+
+        # Also verify explicit --audit-csv override
+        custom_audit = tmp_dir / "custom_audit.csv"
+        write_synthetic_audit_csv(custom_audit)
+        audit_path.unlink()
+        xlsx_override = tmp_dir / "site_override.xlsx"
+        res_ov = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "build_export_report.py"),
+                str(csv_path),
+                "--audit-csv",
+                str(custom_audit),
+                "--xlsx",
+                str(xlsx_override),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ov.returncode == 0, f"--audit-csv override failed: {res_ov.stderr}"
+        _, ov_sheets = xlsx_shared_strings_and_sheets(xlsx_override)
+        assert "Station Provenance" in ov_sheets["xl/workbook.xml"]
+        assert "QC Rejections" in ov_sheets["xl/workbook.xml"]
 
     # Regression: x-axis tick labels must never repeat (e.g. "12-29 12-29 12-29")
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -112,8 +191,29 @@ def main() -> int:
         compute_provenance,
         configure_time_axis,
         fmt_num,
+        parse_loocv_metrics,
         parse_unified_csv,
     )
+
+    loocv_parsed = parse_loocv_metrics(
+        {
+            "solar_loocv_n": "100",
+            "solar_loocv_rmse": "0.15",
+            "solar_loocv_mae": "0.10",
+            "solar_loocv_bias": "0.01",
+            "solar_loocv_ci95_cov": "0.95",
+            "solar_loocv_unit": "kt",
+            "precip_occ_loocv_n": "50",
+            "precip_occ_loocv_rmse": "0.25",
+            "precip_occ_loocv_mae": "0.18",
+            "precip_occ_loocv_bias": "-0.01",
+            "precip_occ_loocv_ci95_cov": "94.0",
+            "precip_occ_loocv_unit": "prob",
+        }
+    )
+    assert loocv_parsed["solar"]["n"] == 100
+    assert abs(loocv_parsed["solar"]["ci95_cov"] - 95.0) < 1e-6
+    assert abs(loocv_parsed["precip_occ"]["ci95_cov"] - 94.0) < 1e-6
 
     t_start = dt.datetime(2026, 12, 28, 0, 0, tzinfo=dt.timezone.utc)
     for hours in (24, 48, 14 * 24, 90 * 24, 730 * 24):

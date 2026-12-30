@@ -36,23 +36,23 @@
 \renewcommand{\headrule}{\hbox to\headwidth{\color{BorderGray}\leaders\hrule height \headrulewidth\hfill}}
 \renewcommand{\footrule}{\hbox to\headwidth{\color{BorderGray}\leaders\hrule height \footrulewidth\hfill}}
 
-\titleformat{\section}{\large\bfseries\color{Navy}}{}{0pt}{}[\vspace{-3pt}\color{Amber}\rule{\textwidth}{1.2pt}\vspace{3pt}]
-\titlespacing*{\section}{0pt}{10pt}{5pt}
+\titleformat{\section}{\large\bfseries\color{Navy}}{}{0pt}{}[\vspace{-3pt}\color{Amber}\rule{\textwidth}{1.2pt}\vspace{2pt}]
+\titlespacing*{\section}{0pt}{7pt}{3pt}
 
 \newtcolorbox{kpicard}[2][]{
   enhanced, equal height group=kpis, colback=Ice, colframe=BorderGray,
-  boxrule=0.6pt, arc=3pt, left=6pt, right=6pt, top=5pt, bottom=5pt,
+  boxrule=0.6pt, arc=3pt, left=6pt, right=6pt, top=4pt, bottom=4pt,
   borderline north={2.2pt}{0pt}{#2},
   #1
 }
 
 \newtcolorbox{callout}[1][Navy]{
   enhanced, colback=Ice, colframe=BorderGray, boxrule=0.5pt, arc=3pt,
-  borderline west={3pt}{0pt}{#1}, left=8pt, right=8pt, top=6pt, bottom=6pt
+  borderline west={3pt}{0pt}{#1}, left=8pt, right=8pt, top=5pt, bottom=5pt
 }
 
 \setlength{\parindent}{0pt}
-\setlength{\parskip}{4pt}
+\setlength{\parskip}{3pt}
 
 \begin{document}
 \thispagestyle{empty}
@@ -117,11 +117,12 @@
     Time Window & @@PERIOD_STR@@ \\
     Step / Timezone & @@STEP_STR@@ \;\textbullet\; @@TIMEZONE@@ \\
     Ground Sensors & @@SENSORS_ENABLED@@ \\
+    Audit Trail & @@AUDIT_TRAIL_STR@@ \\
     Generated UTC & @@GENERATED_UTC@@ \\
     \bottomrule
   \end{tabularx}
-  \par\vspace{12pt}
-  {\footnotesize\bfseries\color{Navy}Kriging \& Baseline Configuration}\\[3pt]
+  \par\vspace{6pt}
+  {\footnotesize\bfseries\color{Navy}Kriging \& Baseline Configuration}\\[2pt]
   \scriptsize
   \begin{tabularx}{\textwidth}{@{}l l r r@{}}
     \toprule
@@ -142,7 +143,17 @@
   \bottomrule
 \end{tabularx}
 
-\vspace{6pt}
+\section{LOOCV Validation \& UQ Calibration}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}X r r r r r@{}}
+  \toprule
+  \textbf{Variable (Unit)} & \textbf{N} & \textbf{RMSE} & \textbf{MAE} & \textbf{Bias} & \textbf{95\% CI Cov (\%)} \\
+  \midrule
+  @@LOOCV_ROWS@@
+  \bottomrule
+\end{tabularx}
+
+\vspace{4pt}
 \begin{callout}[Emerald]
   \footnotesize\textbf{Methodology Note:} Ground observations are detrended against 1\,km CHELSA v2.1 / Global Wind / WMO hypsometric / Ineichen-Perez DEM-horizon baselines, quality-controlled via CrowdQC and Spatial-MAD filtering, and interpolated via spatio-temporal Universal/Hurdle Kriging with calibrated 95\% confidence intervals.
 \end{callout}

@@ -241,6 +241,115 @@ VARIABLE_SPECS = [
 ]
 
 
+LOOCV_VARS = [
+    ("solar", "Solar POA", "W/m2"),
+    ("temp", "Air Temp (2 m)", "C"),
+    ("wind", "Wind Speed", "m/s"),
+    ("pressure", "Pressure (MSLP)", "hPa"),
+    ("humidity", "Rel. Humidity", "%"),
+    ("precip", "Precip Rate", "mm/h"),
+    ("precip_occ", "Precip Occur.", "prob"),
+]
+
+
+def parse_loocv_metrics(meta: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Parse per-variable LOOCV validation metrics from CSV '#' metadata."""
+    out: dict[str, dict[str, Any]] = {}
+    for key, label, default_unit in LOOCV_VARS:
+        n_raw = meta.get(f"{key}_loocv_n", "")
+        rmse_raw = meta.get(f"{key}_loocv_rmse", "")
+        if not n_raw and not rmse_raw:
+            continue
+        try:
+            n_val = int(float(n_raw)) if n_raw else 0
+        except ValueError:
+            n_val = 0
+
+        def _f(suffix: str) -> float:
+            raw = meta.get(f"{key}_loocv_{suffix}", "")
+            try:
+                return float(raw) if raw else float("nan")
+            except ValueError:
+                return float("nan")
+
+        cov = _f("ci95_cov")
+        cov_pct = cov * 100.0 if (math.isfinite(cov) and 0.0 <= cov <= 1.0) else cov
+        unit = meta.get(f"{key}_loocv_unit", "").strip() or default_unit
+        out[key] = {
+            "key": key,
+            "label": label,
+            "n": n_val,
+            "rmse": _f("rmse"),
+            "mae": _f("mae"),
+            "bias": _f("bias"),
+            "ci95_cov": cov_pct,
+            "unit": unit,
+        }
+    return out
+
+
+def discover_audit_csv(csv_path: Path, audit_csv: Path | None = None) -> Path | None:
+    """Resolve explicit --audit-csv or auto-discover <stem>_audit.csv next to csv_path."""
+    if audit_csv is not None:
+        if not audit_csv.exists():
+            raise FileNotFoundError(f"Audit CSV not found: {audit_csv}")
+        return audit_csv
+    cand = csv_path.with_name(f"{csv_path.stem}_audit.csv")
+    return cand if cand.exists() else None
+
+
+def parse_audit_csv(audit_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse <stem>_audit.csv into (station_records, qc_rejection_records)."""
+    stations: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+
+    def _f(val: str | None) -> float:
+        try:
+            return float(val) if val not in (None, "") else float("nan")
+        except ValueError:
+            return float("nan")
+
+    def _i(val: str | None) -> int:
+        try:
+            return int(float(val)) if val not in (None, "") else 0
+        except ValueError:
+            return 0
+
+    with audit_path.open("r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for raw in reader:
+            rtype = (raw.get("record_type") or "").strip().lower()
+            if rtype == "station":
+                stations.append(
+                    {
+                        "variable": (raw.get("variable") or "").strip(),
+                        "station_id": (raw.get("station_id") or "").strip(),
+                        "lat_deg": _f(raw.get("lat_deg")),
+                        "lon_deg": _f(raw.get("lon_deg")),
+                        "elev_m": _f(raw.get("elev_m")),
+                        "distance_km": _f(raw.get("distance_km")),
+                        "quality_tier": (raw.get("quality_tier") or "").strip(),
+                        "raw_count": _i(raw.get("raw_count")),
+                        "kept_count": _i(raw.get("kept_count")),
+                        "qc_rejected_count": _i(raw.get("qc_rejected_count")),
+                    }
+                )
+            elif rtype == "qc_rejection":
+                rejections.append(
+                    {
+                        "variable": (raw.get("variable") or "").strip(),
+                        "station_id": (raw.get("station_id") or "").strip(),
+                        "timestamp_utc": (raw.get("timestamp_utc") or "").strip(),
+                        "lat_deg": _f(raw.get("lat_deg")),
+                        "lon_deg": _f(raw.get("lon_deg")),
+                        "elev_m": _f(raw.get("elev_m")),
+                        "residual_value": _f(raw.get("residual_value")),
+                        "reason": (raw.get("reason") or "").strip(),
+                    }
+                )
+    return stations, rejections
+
+
 def active_specs(headers: list[str]) -> list[dict[str, Any]]:
     hset = set(headers)
     return [sp for sp in VARIABLE_SPECS if sp["col"] in hset]
@@ -266,6 +375,25 @@ def compute_stats(arr: np.ndarray) -> dict[str, float]:
     }
 
 
+def format_audit_summary(
+    meta: dict[str, str],
+    audit_data: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None,
+) -> str:
+    if audit_data is not None:
+        return f"{len(audit_data[0])} station-var records, {len(audit_data[1])} QC-rejected obs"
+    if "audit_stations_total" in meta or "audit_qc_rejected_total" in meta:
+        try:
+            n_stn = int(float(meta.get("audit_stations_total", 0) or 0))
+        except ValueError:
+            n_stn = 0
+        try:
+            n_rej = int(float(meta.get("audit_qc_rejected_total", 0) or 0))
+        except ValueError:
+            n_rej = 0
+        return f"{n_stn} station-var records, {n_rej} QC-rejected obs"
+    return "-"
+
+
 def write_xlsx(
     xlsx_path: Path,
     meta: dict[str, str],
@@ -273,6 +401,7 @@ def write_xlsx(
     rows: list[dict[str, Any]],
     tz: dt.tzinfo,
     tz_label: str,
+    audit_data: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None,
 ) -> None:
     xlsx_path.parent.mkdir(parents=True, exist_ok=True)
     wb = xlsxwriter.Workbook(str(xlsx_path), {"nan_inf_to_errors": True})
@@ -284,12 +413,16 @@ def write_xlsx(
     key_fmt = wb.add_format({"bold": True, "bg_color": "#F4F7FA", "border": 1})
     val_fmt = wb.add_format({"border": 1})
     num_fmt = wb.add_format({"num_format": "0.00", "border": 1})
+    coord_fmt = wb.add_format({"num_format": "0.0000", "border": 1})
+    int_fmt = wb.add_format({"num_format": "0", "border": 1})
     ts_fmt = wb.add_format({"border": 1, "font_name": "Courier New"})
+
+    loocv = parse_loocv_metrics(meta)
 
     # Sheet 1: Summary & Reproducibility
     ws_sum = wb.add_worksheet("Summary & Reproducibility")
     ws_sum.set_column(0, 0, 28)
-    ws_sum.set_column(1, 8, 15)
+    ws_sum.set_column(1, 17, 15)
     ws_sum.write(0, 0, "Earth Site Environmental Export — Summary & Reproducibility", sec_fmt)
 
     meta_items = [
@@ -302,6 +435,7 @@ def write_xlsx(
         ("Step (sec)", meta.get("step_sec", "")),
         ("Timezone", tz_label),
         ("Ground Sensors Used", meta.get("use_ground_sensors", "")),
+        ("Audit Trail", format_audit_summary(meta, audit_data)),
         ("Generated UTC", meta.get("generated_utc", "")),
     ]
     r_idx = 2
@@ -314,15 +448,30 @@ def write_xlsx(
         r_idx += 1
 
     r_idx += 1
-    ws_sum.write(r_idx, 0, "Variable Summary Statistics", sec_fmt)
+    ws_sum.write(r_idx, 0, "Variable Summary Statistics & LOOCV Validation", sec_fmt)
     r_idx += 1
     stat_cols = [
         "Variable", "Unit", "Min", "P10", "Median", "Mean", "P90", "Max",
         "Baseline Mean", "Stations", "Nearest (km)", "Provenance",
+        "LOOCV N", "LOOCV RMSE", "LOOCV MAE", "LOOCV Bias", "LOOCV 95% CI Cov (%)", "LOOCV Unit",
     ]
     for c_i, h in enumerate(stat_cols):
         ws_sum.write(r_idx, c_i, h, hdr_fmt)
     r_idx += 1
+
+    def _write_loocv_cells(row_out: int, m: dict[str, Any] | None) -> None:
+        if not m or m["n"] <= 0:
+            for c_i in range(12, 18):
+                ws_sum.write(row_out, c_i, "-", val_fmt)
+            return
+        ws_sum.write_number(row_out, 12, m["n"], int_fmt)
+        for c_i, k in enumerate(("rmse", "mae", "bias", "ci95_cov"), start=13):
+            if math.isfinite(m[k]):
+                ws_sum.write_number(row_out, c_i, m[k], num_fmt)
+            else:
+                ws_sum.write(row_out, c_i, "-", val_fmt)
+        ws_sum.write(row_out, 17, m["unit"], val_fmt)
+
     specs = active_specs(headers)
     for sp in specs:
         arr = col_array(rows, sp["col"])
@@ -344,6 +493,15 @@ def write_xlsx(
         ws_sum.write(r_idx, 9, stn_str, val_fmt)
         ws_sum.write(r_idx, 10, nkm_str, val_fmt)
         ws_sum.write(r_idx, 11, prov_str, val_fmt)
+        _write_loocv_cells(r_idx, loocv.get(sp["key"]))
+        r_idx += 1
+
+    if "precip_occ" in loocv and loocv["precip_occ"]["n"] > 0:
+        ws_sum.write(r_idx, 0, "Precipitation Occurrence (LOOCV)", key_fmt)
+        ws_sum.write(r_idx, 1, loocv["precip_occ"]["unit"], val_fmt)
+        for c_i in range(2, 12):
+            ws_sum.write(r_idx, c_i, "-", val_fmt)
+        _write_loocv_cells(r_idx, loocv["precip_occ"])
         r_idx += 1
 
     # Sheet 2: Time Series
@@ -396,6 +554,67 @@ def write_xlsx(
             ws_day.write_number(r_i, c_i, float(np.mean(valid)) if valid.size else float("nan"), num_fmt)
             ws_day.write_number(r_i, c_i + 1, float(np.max(valid)) if valid.size else float("nan"), num_fmt)
             c_i += 2
+
+    if audit_data is not None:
+        station_rows, rejection_rows = audit_data
+
+        # Sheet 4: Station Provenance
+        ws_stn = wb.add_worksheet("Station Provenance")
+        ws_stn.freeze_panes(1, 0)
+        stn_headers = [
+            "Variable", "Station ID", "Lat (deg)", "Lon (deg)", "Elev (m)",
+            "Distance (km)", "Quality Tier", "Raw Count", "Kept Count", "QC Rejected",
+        ]
+        for c_i, h in enumerate(stn_headers):
+            ws_stn.write(0, c_i, h, hdr_fmt)
+            ws_stn.set_column(c_i, c_i, max(13, len(h) + 2))
+        ws_stn.set_column(1, 1, 18)
+        for r_i, rec in enumerate(station_rows, start=1):
+            ws_stn.write(r_i, 0, rec["variable"], val_fmt)
+            ws_stn.write(r_i, 1, rec["station_id"], ts_fmt)
+            for c_i, k, fmt in (
+                (2, "lat_deg", coord_fmt),
+                (3, "lon_deg", coord_fmt),
+                (4, "elev_m", num_fmt),
+                (5, "distance_km", num_fmt),
+            ):
+                if math.isfinite(rec[k]):
+                    ws_stn.write_number(r_i, c_i, rec[k], fmt)
+                else:
+                    ws_stn.write(r_i, c_i, "-", val_fmt)
+            ws_stn.write(r_i, 6, rec["quality_tier"] or "-", val_fmt)
+            ws_stn.write_number(r_i, 7, rec["raw_count"], int_fmt)
+            ws_stn.write_number(r_i, 8, rec["kept_count"], int_fmt)
+            ws_stn.write_number(r_i, 9, rec["qc_rejected_count"], int_fmt)
+
+        # Sheet 5: QC Rejections
+        ws_rej = wb.add_worksheet("QC Rejections")
+        ws_rej.freeze_panes(1, 0)
+        rej_headers = [
+            "Variable", "Station ID", "Timestamp (UTC)", "Lat (deg)",
+            "Lon (deg)", "Elev (m)", "Residual", "Reason",
+        ]
+        for c_i, h in enumerate(rej_headers):
+            ws_rej.write(0, c_i, h, hdr_fmt)
+            ws_rej.set_column(c_i, c_i, max(13, len(h) + 2))
+        ws_rej.set_column(1, 1, 18)
+        ws_rej.set_column(2, 2, 22)
+        ws_rej.set_column(7, 7, 28)
+        for r_i, rec in enumerate(rejection_rows, start=1):
+            ws_rej.write(r_i, 0, rec["variable"], val_fmt)
+            ws_rej.write(r_i, 1, rec["station_id"], ts_fmt)
+            ws_rej.write(r_i, 2, rec["timestamp_utc"], ts_fmt)
+            for c_i, k, fmt in (
+                (3, "lat_deg", coord_fmt),
+                (4, "lon_deg", coord_fmt),
+                (5, "elev_m", num_fmt),
+                (6, "residual_value", num_fmt),
+            ):
+                if math.isfinite(rec[k]):
+                    ws_rej.write_number(r_i, c_i, rec[k], fmt)
+                else:
+                    ws_rej.write(r_i, c_i, "-", val_fmt)
+            ws_rej.write(r_i, 7, rec["reason"] or "-", val_fmt)
 
     wb.close()
 
@@ -507,6 +726,7 @@ def write_pdf_report(
     rows: list[dict[str, Any]],
     tz: dt.tzinfo,
     tz_label: str,
+    audit_data: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None,
 ) -> None:
     pdflatex = find_pdflatex()
     if not pdflatex:
@@ -570,6 +790,20 @@ def write_pdf_report(
         if not kriging_rows:
             kriging_rows.append("All & Baseline & - & - \\\\")
 
+        loocv = parse_loocv_metrics(meta)
+        loocv_rows: list[str] = []
+        for key, label, _ in LOOCV_VARS:
+            m = loocv.get(key)
+            if m and m["n"] > 0:
+                cov_str = f"{fmt_num(m['ci95_cov'], 1)}\\%" if math.isfinite(m["ci95_cov"]) else "-"
+                loocv_rows.append(
+                    f"{tex_escape(label)} ({tex_unit(m['unit'])}) & {m['n']} & "
+                    f"{fmt_num(m['rmse'])} & {fmt_num(m['mae'])} & "
+                    f"{fmt_num(m['bias'])} & {cov_str} \\\\"
+                )
+        if not loocv_rows:
+            loocv_rows.append("All & - & - & - & - & - \\\\")
+
         stat_rows: list[str] = []
         for sp in specs:
             st = compute_stats(col_array(rows, sp["col"]))
@@ -602,9 +836,11 @@ def write_pdf_report(
             "@@STEP_STR@@": tex_escape(step_str),
             "@@N_ROWS@@": str(len(rows)),
             "@@SENSORS_ENABLED@@": "Enabled" if meta.get("use_ground_sensors", "1") == "1" else "Baseline only",
+            "@@AUDIT_TRAIL_STR@@": tex_escape(format_audit_summary(meta, audit_data)),
             "@@GENERATED_UTC@@": tex_escape(meta.get("generated_utc", "") or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
             "@@FIG_SITE_MAP@@": site_map_pdf.name,
             "@@KRIGING_META_ROWS@@": "\n    ".join(kriging_rows),
+            "@@LOOCV_ROWS@@": "\n  ".join(loocv_rows),
             "@@SUMMARY_STAT_ROWS@@": "\n  ".join(stat_rows),
             "@@VARIABLE_FIGURES@@": "\n".join(var_fig_tex),
         }
@@ -638,18 +874,21 @@ def write_pdf_report(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build Earth Excel (.xlsx) and PDF reports from unified CSV")
     ap.add_argument("csv_path", type=Path, help="Input unified site CSV")
+    ap.add_argument("--audit-csv", type=Path, default=None, help="Optional station/QC audit CSV (defaults to <stem>_audit.csv)")
     ap.add_argument("--xlsx", type=Path, default=None, help="Output Excel .xlsx path")
     ap.add_argument("--pdf", type=Path, default=None, help="Output PDF report path")
     ap.add_argument("--tz", type=str, default="Local", help="Display timezone (Local, UTC, Europe/Rome, ...)")
     args = ap.parse_args()
 
     meta, headers, rows = parse_unified_csv(args.csv_path)
+    audit_path = discover_audit_csv(args.csv_path, args.audit_csv)
+    audit_data = parse_audit_csv(audit_path) if audit_path is not None else None
     tz, tz_label = parse_tz(args.tz)
 
     if args.xlsx:
-        write_xlsx(args.xlsx, meta, headers, rows, tz, tz_label)
+        write_xlsx(args.xlsx, meta, headers, rows, tz, tz_label, audit_data=audit_data)
     if args.pdf:
-        write_pdf_report(args.pdf, meta, headers, rows, tz, tz_label)
+        write_pdf_report(args.pdf, meta, headers, rows, tz, tz_label, audit_data=audit_data)
     return 0
 
 
