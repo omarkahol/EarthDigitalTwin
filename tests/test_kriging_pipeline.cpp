@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -399,6 +400,157 @@ void testStationProvenanceAndQcRejectionAudit() {
     std::cout << "[PASS] StationProvenanceRecord & QcRejectionRecord audit + CSV export\n";
 }
 
+void testConformalCalibrationHeteroscedasticAndL1Hook() {
+    // 1. Exact zero-nugget interpolation preserved
+    {
+        const std::vector<KrigingSample> stations = {
+            {45.4642, 9.1900, 120.0, 18.5, 1000, "S0", 0.0},
+            {46.0200, 8.9500, 120.0, 16.8, 1000, "S1", 0.0},
+            {45.0703, 7.6869, 120.0, 17.2, 1000, "S2", 0.0},
+            {44.4949, 11.3426, 120.0, 19.6, 1000, "S3", 0.0},
+            {45.4408, 12.3155, 120.0, 19.1, 1000, "S4", 0.0},
+        };
+        VariogramParams vp{};
+        vp.nugget = 0.0;
+        vp.sill = 4.0;
+        vp.rangeKm = 150.0;
+        vp.timeRangeHours = 4.0;
+
+        LocalKriging lk;
+        lk.build(stations, vp, ElevationPrior{false, 0.0, 0.0, false});
+        lk.setConformalScale(1.40);
+
+        const KrigingResult r1 =
+            lk.query(stations[0].latDeg, stations[0].lonDeg, 120.0, 5);
+        const KrigingResult r2 = lk.querySpatioTemporal(
+            stations[0].latDeg, stations[0].lonDeg, 120.0, 1000, stations, 5);
+        check(r1.valid && std::abs(r1.mean - stations[0].value) < 1e-6 &&
+                  r1.stdDev < 1e-6,
+              "Zero-nugget spatial query must preserve exact interpolation");
+        check(r2.valid && std::abs(r2.mean - stations[0].value) < 1e-6 &&
+                  r2.stdDev < 1e-6,
+              "Zero-nugget ST query must preserve exact interpolation");
+    }
+
+    // 2. Conformal LOOCV calibration achieves [0.92, 0.98] coverage
+    {
+        std::mt19937_64 rng(20261230ULL);
+        std::normal_distribution<double> noise(0.0, 1.10);
+        const int64_t t0 = 1700000000;
+        std::vector<KrigingSample> train;
+        train.reserve(100);
+        for (int i = 0; i < 100; ++i) {
+            const double lat = 45.0 + 0.25 * (i / 10);
+            const double lon = 11.0 + 0.25 * (i % 10);
+            train.push_back({lat, lon, 100.0, noise(rng), t0,
+                             "TR_" + std::to_string(i), 0.0});
+        }
+
+        // Deliberately under-dispersed variogram (sill + nugget < 1.10^2)
+        VariogramParams vp{};
+        vp.kernel = KernelType::Matern32;
+        vp.nugget = 0.05;
+        vp.sill = 0.90;
+        vp.rangeKm = 5.0;
+        vp.timeRangeHours = 4.0;
+
+        LocalKriging lk;
+        lk.build(train, vp, ElevationPrior{false, 0.0, 0.0, false});
+        const LoocvMetrics m = lk.evaluateSpatioTemporalLOOCV(train);
+        check(m.valid && m.nEval == 100, "LOOCV must evaluate 100 samples");
+        check(lk.conformalScale() > 1.05 && lk.conformalScale() <= 1.50,
+              "Conformal scale must inflate under-dispersed model");
+
+        int covered = 0;
+        constexpr int kHoldout = 400;
+        for (int i = 0; i < kHoldout; ++i) {
+            const double lat = 45.125 + 0.25 * (i % 9);
+            const double lon = 11.125 + 0.25 * ((i / 9) % 9);
+            const double yTrue = noise(rng);
+            const KrigingResult r = lk.query(lat, lon, 100.0, 24);
+            check(r.valid, "Holdout query must be valid");
+            if (yTrue >= r.ci95Low && yTrue <= r.ci95High) {
+                ++covered;
+            }
+        }
+        const double cov = static_cast<double>(covered) / kHoldout;
+        std::cout << "[INFO] Conformal LOOCV calibration (scale="
+                  << lk.conformalScale() << ", cov=" << cov << ")\n";
+        check(cov >= 0.92 && cov <= 0.98,
+              "Conformal-calibrated 95% CI coverage must be in [0.92, 0.98]");
+        std::cout << "[PASS] Conformal LOOCV calibration (scale="
+                  << lk.conformalScale() << ", cov=" << cov << ")\n";
+    }
+
+    // 3. Heteroscedastic calm-vs-storm modulation
+    {
+        std::mt19937_64 rng(999ULL);
+        std::normal_distribution<double> norm(0.0, 1.0);
+        std::vector<KrigingSample> calm, storm;
+        for (int i = 0; i < 16; ++i) {
+            const double lat = 46.0 + 0.08 * (i / 4);
+            const double lon = 12.0 + 0.08 * (i % 4);
+            const double z = norm(rng);
+            calm.push_back(
+                {lat, lon, 150.0, 0.05 * z, 1000, "C" + std::to_string(i), 0.0});
+            storm.push_back(
+                {lat, lon, 150.0, 3.5 * z, 1000, "S" + std::to_string(i), 0.0});
+        }
+        VariogramParams vp{};
+        vp.nugget = 0.5;
+        vp.sill = 2.0;
+        vp.rangeKm = 100.0;
+        vp.timeRangeHours = 4.0;
+
+        LocalKriging lkCalm, lkStorm;
+        lkCalm.build(calm, vp, ElevationPrior{false, 0.0, 0.0, false});
+        lkStorm.build(storm, vp, ElevationPrior{false, 0.0, 0.0, false});
+
+        const KrigingResult rCalm = lkCalm.query(46.12, 12.12, 150.0, 16);
+        const KrigingResult rStorm = lkStorm.query(46.12, 12.12, 150.0, 16);
+        check(rCalm.valid && rStorm.valid && rStorm.stdDev > rCalm.stdDev * 1.4,
+              "Storm stdDev must exceed calm stdDev under heteroscedastic modulation");
+        std::cout << "[PASS] Heteroscedastic calm-vs-storm modulation (calm="
+                  << rCalm.stdDev << ", storm=" << rStorm.stdDev << ")\n";
+    }
+
+    // 4. Dynamical L1 multi-fidelity hook in buildDetrendedSamples & fitSpatioTemporalVar
+    {
+        const int64_t ts = 1700000000;
+        std::vector<DataPoint> pts;
+        for (int i = 0; i < 20; ++i) {
+            const double lat = 45.5 + 0.05 * (i / 5);
+            const double lon = 11.0 + 0.05 * (i % 5);
+            const double anomaly = 2.0 * std::sin(lat * 3.0 + lon * 2.0);
+            pts.push_back({"L1_" + std::to_string(i), lat, lon, 100.0, anomaly,
+                           ts, 0.1, 2});
+        }
+        L1OffsetCallback l1Cb = [](double lat, double lon, int64_t,
+                                   double &outL1) {
+            outL1 = 2.0 * std::sin(lat * 3.0 + lon * 2.0);
+            return true;
+        };
+
+        BaselineRefs refs{};
+        const SpatioTemporalModel stmNoL1 = fitSpatioTemporalVar(
+            pts, WeatherVar::Temperature, BaselineMode::None, refs, ts);
+        const SpatioTemporalModel stmWithL1 = fitSpatioTemporalVar(
+            pts, WeatherVar::Temperature, BaselineMode::None, refs, ts,
+            nullptr, nullptr, std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::quiet_NaN(), l1Cb);
+
+        check(stmNoL1.l1Rho == 0.0, "l1Rho must be 0 without L1 callback");
+        check(stmWithL1.l1Rho > 0.7 && stmWithL1.l1Rho <= 1.0,
+              "l1Rho must be fitted in (0.7, 1.0] for correlated L1");
+        check(stmWithL1.loocv.valid &&
+                  stmWithL1.loocv.rmse < stmNoL1.loocv.rmse * 0.5,
+              "L1 detrending must reduce LOOCV RMSE");
+        std::cout << "[PASS] Dynamical L1 hook (l1Rho=" << stmWithL1.l1Rho
+                  << ", rmse " << stmNoL1.loocv.rmse << " -> "
+                  << stmWithL1.loocv.rmse << ")\n";
+    }
+}
+
 } // namespace
 
 int main() {
@@ -408,6 +560,7 @@ int main() {
     testRareEventPreservation();
     testEvaluateSpatioTemporalLoocvMetrics();
     testStationProvenanceAndQcRejectionAudit();
+    testConformalCalibrationHeteroscedasticAndL1Hook();
     std::cout << "ALL KRIGING PIPELINE TESTS PASSED!\n";
     return 0;
 }

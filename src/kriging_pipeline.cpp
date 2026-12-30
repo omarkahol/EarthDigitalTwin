@@ -233,9 +233,53 @@ size_t applySpatialMadQc(std::vector<KrigingSample> &samples, BaselineMode mode,
 std::vector<KrigingSample> buildDetrendedSamples(
     const std::vector<DataPoint> &pts, BaselineMode mode,
     const BaselineRefs &refs, int64_t fallbackTimestamp,
-    bool useCoarseGlobal, const GeoBounds *fineBounds, double *outCloudRho) {
+    bool useCoarseGlobal, const GeoBounds *fineBounds, double *outCloudRho,
+    const L1OffsetCallback &l1Offset, double *outL1Rho) {
+    auto applyL1Hook = [&](std::vector<KrigingSample> &samples) {
+        double rhoL1 = 0.0;
+        if (l1Offset && !samples.empty()) {
+            std::vector<double> l2Anom;
+            std::vector<double> l1Anom;
+            std::vector<double> l1W;
+            std::vector<double> perSampleL1(samples.size(), 0.0);
+            std::vector<uint8_t> hasL1(samples.size(), 0);
+            l2Anom.reserve(samples.size());
+            l1Anom.reserve(samples.size());
+            l1W.reserve(samples.size());
+
+            for (size_t i = 0; i < samples.size(); ++i) {
+                double l1Val = 0.0;
+                if (l1Offset(samples[i].latDeg, samples[i].lonDeg,
+                             samples[i].timestampSec, l1Val) &&
+                    std::isfinite(l1Val)) {
+                    hasL1[i] = 1;
+                    perSampleL1[i] = l1Val;
+                    l2Anom.push_back(samples[i].value);
+                    l1Anom.push_back(l1Val);
+                    l1W.push_back(1.0);
+                }
+            }
+            if (l2Anom.size() >= 8) {
+                rhoL1 = std::clamp(MultiFidelityEstimator::fitEmpiricalRho(
+                                       l2Anom, l1Anom, l1W),
+                                   0.0, 1.0);
+                if (rhoL1 > 0.0) {
+                    for (size_t i = 0; i < samples.size(); ++i) {
+                        if (hasL1[i]) {
+                            samples[i].value -= rhoL1 * perSampleL1[i];
+                        }
+                    }
+                }
+            }
+        }
+        if (outL1Rho) {
+            *outL1Rho = rhoL1;
+        }
+    };
+
     std::vector<KrigingSample> out;
     if (pts.empty()) {
+        if (outL1Rho) *outL1Rho = 0.0;
         return out;
     }
 
@@ -245,6 +289,7 @@ std::vector<KrigingSample> buildDetrendedSamples(
             out.push_back({p.latDeg, p.lonDeg, p.elevationM, p.value,
                            p.timestampSec, p.stationId, p.noiseVar});
         }
+        applyL1Hook(out);
         return out;
     }
 
@@ -415,6 +460,7 @@ std::vector<KrigingSample> buildDetrendedSamples(
             out.push_back({sp.lat, sp.lon, sp.elev, kt, sp.ts, sp.stationId,
                            sp.noiseVar});
         }
+        applyL1Hook(out);
         return out;
     }
 
@@ -442,8 +488,10 @@ std::vector<KrigingSample> buildDetrendedSamples(
             pi.noiseVar = p.noiseVar;
             pInputs.push_back(std::move(pi));
         }
-        return PressureBaseline::prepareKrigingSamples(pInputs,
-                                                       fallbackTimestamp);
+        out = PressureBaseline::prepareKrigingSamples(pInputs,
+                                                      fallbackTimestamp);
+        applyL1Hook(out);
+        return out;
     }
 
     out.resize(pts.size());
@@ -541,6 +589,7 @@ std::vector<KrigingSample> buildDetrendedSamples(
     for (auto &th : pool) {
         th.join();
     }
+    applyL1Hook(out);
     return out;
 }
 
@@ -692,7 +741,7 @@ SpatioTemporalModel fitSpatioTemporalVar(
     const std::vector<DataPoint> &histPts, WeatherVar var, BaselineMode mode,
     const BaselineRefs &refs, int64_t fallbackTimestamp,
     const GeoBounds *fineBounds, const std::atomic<bool> *cancelFlag,
-    double queryLatDeg, double queryLonDeg) {
+    double queryLatDeg, double queryLonDeg, const L1OffsetCallback &l1Offset) {
     SpatioTemporalModel stm{};
     stm.mode = mode;
     const std::string varLabel = varLabelForMode(mode);
@@ -790,7 +839,7 @@ SpatioTemporalModel fitSpatioTemporalVar(
         if (!wetPts.empty() && !isCancelled()) {
             stm.samples = buildDetrendedSamples(
                 wetPts, BaselineMode::Precipitation, refs, fallbackTimestamp,
-                false, fineBounds);
+                false, fineBounds, nullptr, l1Offset, &stm.l1Rho);
             applySpatialMadQc(stm.samples, BaselineMode::Precipitation,
                               &stm.qcRejections, varLabel);
             std::sort(stm.samples.begin(), stm.samples.end(),
@@ -834,7 +883,8 @@ SpatioTemporalModel fitSpatioTemporalVar(
     if (!histPts.empty() && !isCancelled()) {
         stm.samples = buildDetrendedSamples(histPts, mode, refs,
                                             fallbackTimestamp, false,
-                                            fineBounds, &stm.cloudRho);
+                                            fineBounds, &stm.cloudRho,
+                                            l1Offset, &stm.l1Rho);
         applySpatialMadQc(stm.samples, mode, &stm.qcRejections, varLabel);
         std::sort(stm.samples.begin(), stm.samples.end(),
                   [](const KrigingSample &a, const KrigingSample &b) {

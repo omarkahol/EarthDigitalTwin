@@ -267,6 +267,9 @@ struct HyperparamPriors {
     double baselineIntercept() const { return baseA_; }
     double baselineCosLatSlope() const { return baseB_; }
 
+    void setConformalScale(double scale);
+    double conformalScale() const { return conformalScale_; }
+
   private:
     void fitBaseline();
     double evaluateBaseline(double latDeg, double elevationM, double a,
@@ -289,6 +292,7 @@ struct HyperparamPriors {
     ElevationPrior elevPrior_;
     double baseA_{0.0};
     double baseB_{0.0};
+    mutable double conformalScale_{1.0};
     bool built_{false};
 };
 

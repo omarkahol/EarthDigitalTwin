@@ -372,6 +372,81 @@ inline void testConcurrentQueries() {
               << kThreads << " threads x 64 queries)\n";
 }
 
+inline void testConformalAndHeteroscedasticUQ() {
+    // 1. Exact zero-nugget interpolation preserved even with conformalScale != 1
+    {
+        std::vector<KrigingSample> stations = {
+            {45.4642, 9.1900, 120.0, 18.5, 1000, "S0", 0.0},
+            {46.0200, 8.9500, 120.0, 16.8, 1000, "S1", 0.0},
+            {45.0703, 7.6869, 120.0, 17.2, 1000, "S2", 0.0},
+            {44.4949, 11.3426, 120.0, 19.6, 1000, "S3", 0.0},
+            {45.4408, 12.3155, 120.0, 19.1, 1000, "S4", 0.0},
+        };
+        VariogramParams vp{};
+        vp.nugget = 0.0;
+        vp.sill = 4.0;
+        vp.rangeKm = 150.0;
+        vp.timeRangeHours = 4.0;
+
+        LocalKriging lk;
+        lk.build(stations, vp, ElevationPrior{false, 0.0, 0.0, false});
+        lk.setConformalScale(1.45);
+
+        const KrigingResult rSpatial =
+            lk.query(stations[0].latDeg, stations[0].lonDeg, 120.0, 5);
+        KRIGING_CHECK(rSpatial.valid);
+        KRIGING_CHECK(std::abs(rSpatial.mean - stations[0].value) < 1e-6);
+        KRIGING_CHECK(rSpatial.stdDev < 1e-6);
+
+        const KrigingResult rST = lk.querySpatioTemporal(
+            stations[0].latDeg, stations[0].lonDeg, 120.0, 1000, stations, 5);
+        KRIGING_CHECK(rST.valid);
+        KRIGING_CHECK(std::abs(rST.mean - stations[0].value) < 1e-6);
+        KRIGING_CHECK(rST.stdDev < 1e-6);
+    }
+
+    // 2. Heteroscedastic calm-vs-storm modulation
+    {
+        std::mt19937_64 rng(777ULL);
+        std::normal_distribution<double> norm(0.0, 1.0);
+        std::vector<KrigingSample> calmSamples;
+        std::vector<KrigingSample> stormSamples;
+        for (int i = 0; i < 16; ++i) {
+            const double lat = 45.5 + 0.1 * (i / 4);
+            const double lon = 11.0 + 0.1 * (i % 4);
+            const double z = norm(rng);
+            calmSamples.push_back(
+                {lat, lon, 100.0, 0.05 * z, 1000, "C" + std::to_string(i), 0.0});
+            stormSamples.push_back(
+                {lat, lon, 100.0, 3.5 * z, 1000, "S" + std::to_string(i), 0.0});
+        }
+        VariogramParams vp{};
+        vp.kernel = KernelType::Matern32;
+        vp.nugget = 0.5;
+        vp.sill = 2.0;
+        vp.rangeKm = 100.0;
+        vp.timeRangeHours = 4.0;
+
+        LocalKriging calmKrig, stormKrig;
+        calmKrig.build(calmSamples, vp, ElevationPrior{false, 0.0, 0.0, false});
+        stormKrig.build(stormSamples, vp, ElevationPrior{false, 0.0, 0.0, false});
+
+        const KrigingResult rCalm = calmKrig.query(45.65, 11.15, 100.0, 16);
+        const KrigingResult rStorm = stormKrig.query(45.65, 11.15, 100.0, 16);
+        KRIGING_CHECK(rCalm.valid && rStorm.valid);
+        KRIGING_CHECK(rStorm.stdDev > rCalm.stdDev * 1.4);
+
+        const KrigingResult rCalmST = calmKrig.querySpatioTemporal(
+            45.65, 11.15, 100.0, 1000, calmSamples, 16);
+        const KrigingResult rStormST = stormKrig.querySpatioTemporal(
+            45.65, 11.15, 100.0, 1000, stormSamples, 16);
+        KRIGING_CHECK(rCalmST.valid && rStormST.valid);
+        KRIGING_CHECK(rStormST.stdDev > rCalmST.stdDev * 1.4);
+    }
+
+    std::cout << "[PASS] Zero-nugget exactness & heteroscedastic calm-vs-storm UQ\n";
+}
+
 #undef KRIGING_CHECK
 
 } // namespace kriging_tests
@@ -383,4 +458,5 @@ inline void runKrigingTests() {
     kriging_tests::testSpatioTemporalUnsyncedTimestamps();
     kriging_tests::testEmpiricalVariogramFit();
     kriging_tests::testConcurrentQueries();
+    kriging_tests::testConformalAndHeteroscedasticUQ();
 }

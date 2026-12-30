@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -79,11 +80,15 @@ size_t applySpatialMadQc(
     std::vector<QcRejectionRecord> *outRejections = nullptr,
     const std::string &varLabel = "");
 
+using L1OffsetCallback =
+    std::function<bool(double lat, double lon, int64_t ts, double &outL1)>;
+
 std::vector<KrigingSample> buildDetrendedSamples(
     const std::vector<DataPoint> &pts, BaselineMode mode,
     const BaselineRefs &refs, int64_t fallbackTimestamp,
     bool useCoarseGlobal = true, const GeoBounds *fineBounds = nullptr,
-    double *outCloudRho = nullptr);
+    double *outCloudRho = nullptr, const L1OffsetCallback &l1Offset = {},
+    double *outL1Rho = nullptr);
 
 std::shared_ptr<PrecipHurdleKriging> buildPrecipHurdleModel(
     const std::vector<DataPoint> &pts,
@@ -103,6 +108,7 @@ struct SpatioTemporalModel {
     std::vector<KrigingSample> precipOccSamples;
 
     double cloudRho{1.0};
+    double l1Rho{0.0};
 
     LoocvMetrics loocv{};
     LoocvMetrics precipOccLoocv{};
@@ -138,4 +144,5 @@ SpatioTemporalModel fitSpatioTemporalVar(
     const GeoBounds *fineBounds = nullptr,
     const std::atomic<bool> *cancelFlag = nullptr,
     double queryLatDeg = std::numeric_limits<double>::quiet_NaN(),
-    double queryLonDeg = std::numeric_limits<double>::quiet_NaN());
+    double queryLonDeg = std::numeric_limits<double>::quiet_NaN(),
+    const L1OffsetCallback &l1Offset = {});
