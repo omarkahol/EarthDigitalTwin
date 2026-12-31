@@ -21,6 +21,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -47,6 +48,7 @@ struct OverlayBaselineConfig {
     int cloudLayerMode{0}; // 0=Total, 1=Low, 2=Mid, 3=High
     bool windHubHeight100m{false};
     bool useSensorData{true};
+    double windFromDeg{std::numeric_limits<double>::quiet_NaN()};
 };
 
 // Asynchronous Kriging data overlay manager:
@@ -131,7 +133,8 @@ class DataOverlay {
                                  const KrigingResult &rawRes, double latDeg,
                                  double lonDeg, double elevM, bool useCoarse,
                                  float &outMean, float &outStd,
-                                 const HorizonProfile *hp = nullptr);
+                                 const HorizonProfile *hp = nullptr,
+                                 double l1Shift = 0.0);
 
     void uploadTexture(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *tex,
                        SDL_GPUTransferBuffer *transfer, int width, int height,

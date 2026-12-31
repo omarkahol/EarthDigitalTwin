@@ -86,6 +86,18 @@ def write_synthetic_audit_csv(audit_path: Path) -> None:
     audit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_calibrated_audit_csv(audit_path: Path) -> None:
+    lines = [
+        "record_type,variable,station_id,timestamp_utc,lat_deg,lon_deg,elev_m,distance_km,quality_tier,raw_count,kept_count,qc_rejected_count,residual_value,reason,learned_bias,empirical_noise_std,effective_weight,bias_sample_count",
+        "station,temp,STN001,,46.0500,12.5400,155.0,1.35,2,48,47,1,,,1.2500,0.4800,1.0000,47",
+        "station,solar,STN002,,46.0800,12.5000,180.0,5.02,0,48,47,1,,,-0.0450,0.1100,0.4200,47",
+        "station,wind,STN003,,46.1200,12.6000,210.0,10.40,2,48,48,0,,,0.0000,0.1800,1.0000,48",
+        "qc_rejection,temp,STN001,2026-12-28T12:00:00Z,46.0500,12.5400,155.0,,,,,,14.8,spatial_mad_outlier,,,,",
+        "qc_rejection,solar,STN002,2026-12-28T13:00:00Z,46.0800,12.5000,180.0,,,,,,-0.62,spatial_mad_outlier,,,,",
+    ]
+    audit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def xlsx_shared_strings_and_sheets(xlsx_path: Path) -> tuple[list[str], dict[str, str]]:
     with zipfile.ZipFile(xlsx_path, "r") as zf:
         wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
@@ -159,29 +171,40 @@ def main() -> int:
         for expected in ("LOOCV Validation", "Precip Occur.", "94.2%", "Audit Trail", "3 station-var records, 2 QC-rejected obs"):
             assert expected in p1_txt, f"Expected {expected!r} on Page 1, got:\n{p1_txt}"
 
-        # Also verify explicit --audit-csv override
-        custom_audit = tmp_dir / "custom_audit.csv"
-        write_synthetic_audit_csv(custom_audit)
+        # Also verify explicit --audit-csv override with new 18-column calibrated audit CSV
+        cal_audit = tmp_dir / "calibrated_audit.csv"
+        write_calibrated_audit_csv(cal_audit)
         audit_path.unlink()
         xlsx_override = tmp_dir / "site_override.xlsx"
+        pdf_override = tmp_dir / "site_override_report.pdf"
         res_ov = subprocess.run(
             [
                 sys.executable,
                 str(ROOT / "scripts" / "build_export_report.py"),
                 str(csv_path),
                 "--audit-csv",
-                str(custom_audit),
+                str(cal_audit),
                 "--xlsx",
                 str(xlsx_override),
+                "--pdf",
+                str(pdf_override),
             ],
             capture_output=True,
             text=True,
             check=False,
         )
         assert res_ov.returncode == 0, f"--audit-csv override failed: {res_ov.stderr}"
-        _, ov_sheets = xlsx_shared_strings_and_sheets(xlsx_override)
+        ov_shared, ov_sheets = xlsx_shared_strings_and_sheets(xlsx_override)
         assert "Station Provenance" in ov_sheets["xl/workbook.xml"]
         assert "QC Rejections" in ov_sheets["xl/workbook.xml"]
+        ov_blob = "\n".join(ov_shared)
+        for col_hdr in ("Learned Bias", "Empirical Noise Std", "Effective Weight", "Calib. Samples", "3 station-var records, 2 QC-rejected obs, 2 bias calibrated"):
+            assert col_hdr in ov_blob, f"Missing {col_hdr!r} in calibrated XLSX"
+        info_ov = subprocess.run(["pdfinfo", str(pdf_override)], capture_output=True, text=True, check=True)
+        m_ov_pages = re.search(r"Pages:\s+(\d+)", info_ov.stdout)
+        assert m_ov_pages and int(m_ov_pages.group(1)) == 3, f"Calibrated PDF overflowed Page 1:\n{info_ov.stdout}"
+        p1_ov = subprocess.run(["pdftotext", "-f", "1", "-l", "1", str(pdf_override), "-"], capture_output=True, text=True, check=True).stdout
+        assert "3 station-var records, 2 QC-rejected obs, 2 bias calibrated" in p1_ov or "2 bias calibrated" in p1_ov, f"Missing bias-calibrated summary on Page 1:\n{p1_ov}"
 
     # Regression: x-axis tick labels must never repeat (e.g. "12-29 12-29 12-29")
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -191,9 +214,13 @@ def main() -> int:
         compute_provenance,
         configure_time_axis,
         fmt_num,
+        parse_l1_rho_metrics,
         parse_loocv_metrics,
         parse_unified_csv,
     )
+
+    l1_parsed = parse_l1_rho_metrics({"temp_l1_rho": "0.62", "wind_l1_rho": "0.45", "solar_cloud_rho": "0.88"})
+    assert abs(l1_parsed["temp"] - 0.62) < 1e-6 and abs(l1_parsed["wind"] - 0.45) < 1e-6 and abs(l1_parsed["solar_cloud_rho"] - 0.88) < 1e-6
 
     loocv_parsed = parse_loocv_metrics(
         {

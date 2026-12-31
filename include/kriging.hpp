@@ -1,11 +1,16 @@
 #pragma once
 
+#include "advection_geostrophic.hpp"
+
 #include <glm/vec3.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+inline constexpr size_t kMaxExtraCovariates = 3;
 
 struct KrigingSample {
     double latDeg{0.0};
@@ -15,6 +20,8 @@ struct KrigingSample {
     int64_t timestampSec{0};
     std::string stationId;
     double noiseVar{0.0};
+    std::array<double, kMaxExtraCovariates> covariates{};
+    uint8_t numCovariates{0};
 };
 
 enum class KernelType { Matern32, Exponential, Spherical };
@@ -32,6 +39,8 @@ struct ElevationPrior {
     double priorSlopePerKm{-6.5};
     double priorStdPerKm{4.0};
     bool useLatitudeBaseline{true};
+    std::array<double, kMaxExtraCovariates> covariatePriorStd{};
+    uint8_t numCovariates{0};
 };
 
 struct KrigingResult {
@@ -147,6 +156,8 @@ class LocalKriging {
 
     void setVariogramParams(const VariogramParams &params);
     void setElevationPrior(const ElevationPrior &elevPrior);
+    void setAdvectionVelocity(const AdvectionVelocity &adv);
+    const AdvectionVelocity &advectionVelocity() const { return advection_; }
 
     // Estimate nugget, sill, and rangeKm from binned empirical variogram on
 struct HyperparamPriors {
@@ -237,13 +248,16 @@ struct HyperparamPriors {
 
     // Spatial Local Bayesian Universal Kriging query.
     KrigingResult query(double latDeg, double lonDeg, double elevationM,
-                        int kNeighbors = 24) const;
+                        int kNeighbors = 24,
+                        const double *queryCovariates = nullptr,
+                        uint8_t numQueryCovariates = 0) const;
 
     // KD-tree-backed spatio-temporal query on the built sample set.
-    KrigingResult querySpatioTemporalAt(double latDeg, double lonDeg,
-                                        double elevationM,
-                                        int64_t targetTimestampSec,
-                                        int kNeighbors = 24) const;
+    KrigingResult querySpatioTemporalAt(
+        double latDeg, double lonDeg, double elevationM,
+        int64_t targetTimestampSec, int kNeighbors = 24,
+        const double *queryCovariates = nullptr,
+        uint8_t numQueryCovariates = 0) const;
 
     // Spatio-temporal kriging with separable kernel:
     //   C(dx, dt) = sill * k_s(r_s / rangeKm) * k_t(|dt| / timeRangeHours)
@@ -253,7 +267,8 @@ struct HyperparamPriors {
         double latDeg, double lonDeg, double elevationM,
         int64_t targetTimestampSec,
         const std::vector<KrigingSample> &localSpaceTimeSamples,
-        int maxSamples = 48) const;
+        int maxSamples = 48, const double *queryCovariates = nullptr,
+        uint8_t numQueryCovariates = 0) const;
 
     // Return indices into samples() of the k nearest stations on S^2.
     std::vector<size_t> nearestIndices(double latDeg, double lonDeg,
@@ -274,15 +289,16 @@ struct HyperparamPriors {
     void fitBaseline();
     double evaluateBaseline(double latDeg, double elevationM, double a,
                             double b) const;
-    KrigingResult solveLocalSystem(const std::vector<glm::dvec3> &pts,
-                                   const std::vector<double> &elevKm,
-                                   const std::vector<double> &residuals,
-                                   const std::vector<double> &sampleNoiseVar,
-                                   const std::vector<int64_t> *timestamps,
-                                   const glm::dvec3 &queryPt, double queryLatDeg,
-                                   double queryElevKm, int64_t targetTimestampSec,
-                                   double baseA, double baseB,
-                                   double nearestKm) const;
+    KrigingResult solveLocalSystem(
+        const std::vector<glm::dvec3> &pts, const std::vector<double> &elevKm,
+        const std::vector<double> &residuals,
+        const std::vector<double> &sampleNoiseVar,
+        const std::vector<int64_t> *timestamps,
+        const std::vector<std::array<double, kMaxExtraCovariates>> *sampleCovs,
+        uint8_t activeExtraCovCount, const glm::dvec3 &queryPt,
+        double queryLatDeg, double queryElevKm, int64_t targetTimestampSec,
+        const double *queryCovs, uint8_t queryCovCount, double baseA,
+        double baseB, double nearestKm) const;
 
     std::vector<KrigingSample> samples_;
     std::vector<glm::dvec3> unitPoints_;
@@ -290,6 +306,8 @@ struct HyperparamPriors {
     SphereKDTree kdTree_;
     VariogramParams params_;
     ElevationPrior elevPrior_;
+    AdvectionVelocity advection_{};
+    glm::dvec3 advectionV3DKmH_{0.0};
     double baseA_{0.0};
     double baseB_{0.0};
     mutable double conformalScale_{1.0};

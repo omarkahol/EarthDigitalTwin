@@ -111,12 +111,14 @@ UNIT_TEST_SRCS  := $(wildcard \
                      $(TEST_DIR)/test_humidity_baseline.cpp \
                      $(TEST_DIR)/test_wind_vector_baseline.cpp \
                      $(TEST_DIR)/test_precip_baseline.cpp \
+                     $(TEST_DIR)/test_cloud_baseline.cpp \
                      $(TEST_DIR)/test_kriging_pipeline.cpp \
-                     $(TEST_DIR)/test_station_pool.cpp \
-                     $(TEST_DIR)/test_europe_providers.cpp \
                      $(TEST_DIR)/test_global_providers.cpp \
                      $(TEST_DIR)/test_forensic_physics.cpp \
-                     $(TEST_DIR)/test_dynamical_baseline.cpp)
+                     $(TEST_DIR)/test_dynamical_baseline.cpp \
+                     $(TEST_DIR)/test_dem_covariates.cpp \
+                     $(TEST_DIR)/test_advection_geostrophic.cpp \
+                     $(TEST_DIR)/test_station_calibration.cpp)
 AUDIT_SRC       := $(TEST_DIR)/baseline_audit.cpp
 AUDIT_BIN       := $(OUT_DIR)/baseline_audit
 

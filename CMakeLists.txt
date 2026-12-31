@@ -59,6 +59,14 @@ if(EARTH_BUILD_TESTS)
         test_humidity_baseline
         test_wind_vector_baseline
         test_precip_baseline
+        test_cloud_baseline
+        test_kriging_pipeline
+        test_global_providers
+        test_forensic_physics
+        test_dynamical_baseline
+        test_dem_covariates
+        test_advection_geostrophic
+        test_station_calibration
     )
     foreach(tname ${EARTH_UNIT_TESTS})
         add_executable(${tname} "${CMAKE_CURRENT_SOURCE_DIR}/tests/${tname}.cpp")

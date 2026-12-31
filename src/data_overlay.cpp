@@ -77,7 +77,7 @@ void DataOverlay::reconstructPixel(const OverlayBaselineConfig &baseline,
                                    const KrigingResult &rawRes, double latDeg,
                                    double lonDeg, double elevM, bool useCoarse,
                                    float &outMean, float &outStd,
-                                   const HorizonProfile *hp) {
+                                   const HorizonProfile *hp, double l1Shift) {
     switch (baseline.mode) {
     case BaselineMode::ChelsaTemp: {
         const double baseT =
@@ -88,7 +88,7 @@ void DataOverlay::reconstructPixel(const OverlayBaselineConfig &baseline,
                        : baseline.chelsa->sampleAtTimestamp(
                              latDeg, lonDeg, baseline.timestampSec, elevM))
                 : ChelsaBaseline::fallbackTempC(latDeg, elevM);
-        outMean = static_cast<float>(rawRes.mean + baseT);
+        outMean = static_cast<float>(rawRes.mean + baseT + l1Shift);
         outStd = static_cast<float>(rawRes.stdDev);
         return;
     }
@@ -173,7 +173,7 @@ void DataOverlay::reconstructPixel(const OverlayBaselineConfig &baseline,
                        : WindBaseline::shear10mTo100m(base10m, elevM))
                 : base10m;
         const WindReconstruction rec = WindBaseline::fromLogRatio(
-            rawRes.mean, rawRes.stdDev, base10m, base100m,
+            rawRes.mean + l1Shift, rawRes.stdDev, base10m, base100m,
             baseline.windHubHeight100m);
         outMean = static_cast<float>(rec.mean);
         outStd = static_cast<float>(rec.stdDev);
@@ -189,7 +189,7 @@ void DataOverlay::reconstructPixel(const OverlayBaselineConfig &baseline,
                              latDeg, lonDeg, baseline.timestampSec, elevM))
                 : ChelsaBaseline::fallbackTempC(latDeg, elevM);
         const PressureReconstruction rec = PressureBaseline::reconstruct(
-            rawRes.mean, rawRes.stdDev, latDeg, lonDeg, elevM,
+            rawRes.mean + l1Shift, rawRes.stdDev, latDeg, lonDeg, elevM,
             baseline.timestampSec, tempC, 50.0);
         outMean = static_cast<float>(rec.mslpHpa);
         outStd = static_cast<float>(rec.mslpStdHpa);
@@ -226,7 +226,7 @@ void DataOverlay::reconstructPixel(const OverlayBaselineConfig &baseline,
                              latDeg, lonDeg, baseline.timestampSec, elevM))
                 : HumidityBaseline::fallbackDewPointC(latDeg, elevM);
         const HumidityReconstruction rec = HumidityBaseline::reconstructCorrelated(
-            tempC, tempStdC, baseTd + rawRes.mean, rawRes.stdDev,
+            tempC, tempStdC, baseTd + l1Shift + rawRes.mean, rawRes.stdDev,
             baseline.tempTdCorr);
         outMean = static_cast<float>(rec.rhPct);
         outStd = static_cast<float>(rec.rhStdPct);
@@ -520,6 +520,10 @@ void DataOverlay::localWorkerLoop() {
         }
 
         if (localGen_.load(std::memory_order_acquire) != req.gen) {
+            std::lock_guard<std::mutex> lock(localReqMutex_);
+            if (!localPendingReq_.has_value()) {
+                localBusy_.store(false, std::memory_order_release);
+            }
             continue;
         }
 
@@ -529,6 +533,7 @@ void DataOverlay::localWorkerLoop() {
             static_cast<size_t>(kLocalWidth) * kLocalHeight, 0.0f);
 
         const double midLat = 0.5 * (req.minLat + req.maxLat);
+        const double midLon = 0.5 * (req.minLon + req.maxLon);
         const double cosMidLat = std::max(0.15, std::cos(midLat * kDegToRad));
         const double metersPerPxLat =
             std::abs(req.maxLat - req.minLat) * 111320.0 /
@@ -541,8 +546,38 @@ void DataOverlay::localWorkerLoop() {
         const uint8_t localDemZoom =
             (req.baseline.mode == BaselineMode::SolarClearSky)
                 ? ElevationService::zoomForResolutionMeters(
-                      patchMetersPerPx, midLat, 8, 14)
+                      patchMetersPerPx, midLat, 8, 12)
                 : 8;
+        const bool allowLocalDemCov =
+            (std::abs(req.maxLat - req.minLat) <= 1.0);
+
+        // Hoist non-blocking L1 synoptic anomaly lookup once per viewport patch
+        // instead of locking cacheMutex_ 65,536 times inside reconstructPixel.
+        double localL1Shift = 0.0;
+        if (req.baseline.dynamical && req.baseline.l1Rho > 0.0) {
+            double l1Anom = 0.0;
+            if (req.baseline.mode == BaselineMode::ChelsaTemp &&
+                req.baseline.dynamical->sampleLiveAnomaly(
+                    midLat, midLon, req.baseline.timestampSec,
+                    DynamicalVar::Temperature, l1Anom)) {
+                localL1Shift = req.baseline.l1Rho * l1Anom;
+            } else if (req.baseline.mode == BaselineMode::WindLogRatio &&
+                       req.baseline.dynamical->sampleLiveAnomaly(
+                           midLat, midLon, req.baseline.timestampSec,
+                           DynamicalVar::WindLogSpeed, l1Anom)) {
+                localL1Shift = req.baseline.l1Rho * l1Anom;
+            } else if (req.baseline.mode == BaselineMode::PressureMslp &&
+                       req.baseline.dynamical->sampleLiveAnomaly(
+                           midLat, midLon, req.baseline.timestampSec,
+                           DynamicalVar::PressureMslp, l1Anom)) {
+                localL1Shift = req.baseline.l1Rho * l1Anom;
+            } else if (req.baseline.mode == BaselineMode::HumidityRh &&
+                       req.baseline.dynamical->sampleLiveAnomaly(
+                           midLat, midLon, req.baseline.timestampSec,
+                           DynamicalVar::DewPoint, l1Anom)) {
+                localL1Shift = req.baseline.l1Rho * l1Anom;
+            }
+        }
 
         std::atomic<int> nextRow{0};
         auto worker = [&]() {
@@ -582,11 +617,34 @@ void DataOverlay::localWorkerLoop() {
                     KrigingResult res{};
                     if (req.baseline.useSensorData && req.model &&
                         req.model->isBuilt()) {
+                        double qCov = 0.0;
+                        uint8_t nQCov = 0;
+                        if (allowLocalDemCov && req.elevation &&
+                            req.model->elevationPrior().numCovariates > 0 &&
+                            (req.baseline.mode == BaselineMode::ChelsaTemp ||
+                             req.baseline.mode == BaselineMode::HumidityRh ||
+                             req.baseline.mode == BaselineMode::WindLogRatio)) {
+                            const DemTerrainFeatures feat =
+                                req.elevation->sampleTerrainFeatures(latDeg,
+                                                                     lonDeg,
+                                                                     10);
+                            if (feat.valid) {
+                                qCov = (req.baseline.mode ==
+                                        BaselineMode::WindLogRatio)
+                                           ? directionalExposureRad(
+                                                 feat, req.baseline.windFromDeg)
+                                           : feat.tpiKm;
+                                nQCov = 1;
+                            }
+                        }
                         res = (req.baseline.timestampSec > 0)
                                   ? req.model->querySpatioTemporalAt(
                                         latDeg, lonDeg, elevM,
-                                        req.baseline.timestampSec, 24)
-                                  : req.model->query(latDeg, lonDeg, elevM, 24);
+                                        req.baseline.timestampSec, 24,
+                                        nQCov > 0 ? &qCov : nullptr, nQCov)
+                                  : req.model->query(
+                                        latDeg, lonDeg, elevM, 24,
+                                        nQCov > 0 ? &qCov : nullptr, nQCov);
                     } else {
                         const bool solarWithCloud =
                             (req.baseline.mode == BaselineMode::SolarClearSky) &&
@@ -685,13 +743,9 @@ void DataOverlay::localWorkerLoop() {
                                     std::pow(18000.0 / rayMinM,
                                              static_cast<double>(s) / 23.0);
                                 const uint8_t rayZoom =
-                                    (distM <= 1000.0)
-                                        ? std::min<uint8_t>(localDemZoom, 14)
-                                        : ((distM <= 5000.0)
-                                               ? std::min<uint8_t>(localDemZoom,
-                                                                   12)
-                                               : std::min<uint8_t>(localDemZoom,
-                                                                   10));
+                                    (distM <= 5000.0)
+                                        ? std::min<uint8_t>(localDemZoom, 12)
+                                        : std::min<uint8_t>(localDemZoom, 10);
                                 const double rLat =
                                     latDeg + distM * cosAz * degPerMLat;
                                 const double rLon =
@@ -712,7 +766,8 @@ void DataOverlay::localWorkerLoop() {
                     float meanVal = 0.0f;
                     float stdVal = 0.0f;
                     reconstructPixel(req.baseline, res, latDeg, lonDeg, elevM,
-                                     false, meanVal, stdVal, hpPtr);
+                                     false, meanVal, stdVal, hpPtr,
+                                     localL1Shift);
                     const size_t idx = rowBase + static_cast<size_t>(x) * 2;
                     buf[idx] = floatToHalf(meanVal);
                     buf[idx + 1] = floatToHalf(stdVal);
@@ -731,18 +786,21 @@ void DataOverlay::localWorkerLoop() {
         }
 
         if (localGen_.load(std::memory_order_acquire) == req.gen) {
-            {
-                std::lock_guard<std::mutex> lock(pendingMutex_);
-                pendingLocal_ = std::move(buf);
-                pendingLocalMean_ = std::move(meanBuf);
-                pendingLocalBounds_ = glm::vec4(
-                    static_cast<float>(req.minLon),
-                    static_cast<float>(req.maxLon),
-                    static_cast<float>(req.minLat),
-                    static_cast<float>(req.maxLat));
-                localDirty_ = true;
+            std::lock_guard<std::mutex> lock(pendingMutex_);
+            pendingLocal_ = std::move(buf);
+            pendingLocalMean_ = std::move(meanBuf);
+            pendingLocalBounds_ = glm::vec4(
+                static_cast<float>(req.minLon),
+                static_cast<float>(req.maxLon),
+                static_cast<float>(req.minLat),
+                static_cast<float>(req.maxLat));
+            localDirty_ = true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(localReqMutex_);
+            if (!localPendingReq_.has_value()) {
+                localBusy_.store(false, std::memory_order_release);
             }
-            localBusy_.store(false, std::memory_order_release);
         }
     }
 }
@@ -775,6 +833,11 @@ void DataOverlay::triggerGlobalRebuild(
     // frame, WITHOUT clearing hasLocalPatch_ so the previous patch stays
     // visible smoothly until the replacement finishes rendering (zero flicker).
     localGen_.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(localReqMutex_);
+        localPendingReq_.reset();
+        localBusy_.store(false, std::memory_order_release);
+    }
     lastLocalModelVer_ = 0;
 
     const uint64_t gen = globalGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -802,6 +865,12 @@ void DataOverlay::updateLocalRefinement(
     if (altM >= kLocalRefinementMaxAltMeters) {
         steadySeconds_ = 0.0;
         hasLocalPatch_ = false;
+        localGen_.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lock(localReqMutex_);
+            localPendingReq_.reset();
+            localBusy_.store(false, std::memory_order_release);
+        }
         return;
     }
 
@@ -852,10 +921,10 @@ void DataOverlay::updateLocalRefinement(
     const double maxLon = lon + halfLon;
 
     const uint64_t gen = localGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    localBusy_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(localReqMutex_);
         ensureLocalWorkerStarted();
+        localBusy_.store(true, std::memory_order_release);
         localPendingReq_ = LocalRequest{gen,
                                         minLat,
                                         maxLat,

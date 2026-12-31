@@ -379,7 +379,9 @@ void testStationProvenanceAndQcRejectionAudit() {
         check(content.find("record_type,variable,station_id,timestamp_utc,"
                            "lat_deg,lon_deg,elev_m,distance_km,quality_tier,"
                            "raw_count,kept_count,qc_rejected_count,"
-                           "residual_value,reason") != std::string::npos,
+                           "residual_value,reason,learned_bias,"
+                           "empirical_noise_std,effective_weight,"
+                           "bias_sample_count") != std::string::npos,
               "Audit CSV header must match exact specification");
         check(content.find("station,temp,T_OUTLIER") != std::string::npos,
               "Audit CSV must contain T_OUTLIER station row");
@@ -390,8 +392,8 @@ void testStationProvenanceAndQcRejectionAudit() {
         while (std::getline(iss, line)) {
             if (line.empty()) continue;
             const auto commas = std::count(line.begin(), line.end(), ',');
-            check(commas == 13,
-                  "Every audit CSV row must have exactly 14 columns (13 commas)");
+            check(commas == 17,
+                  "Every audit CSV row must have exactly 18 columns (17 commas)");
         }
     }
     std::remove(csvPath.c_str());
@@ -566,6 +568,125 @@ void testConformalCalibrationHeteroscedasticAndL1Hook() {
     }
 }
 
+void testStage2BIntegratedPipelineHooks() {
+    const int64_t t0 = 1700000000;
+
+    // 1. Track 1: makeDynamicalL1Callback removes static coarse-grid elevation
+    //    bias via computeSeriesMeans + extractSynopticAnomaly.
+    {
+        std::vector<DynamicalSample> dynSeries;
+        for (int h = 0; h < 24; ++h) {
+            DynamicalSample ds{};
+            ds.timestampSec = t0 + h * 3600;
+            // Static +5.0 C coarse-grid bias + diurnal wave
+            ds.tempC = 15.0 + 3.0 * std::sin(2.0 * 3.14159265 * h / 24.0);
+            ds.hasTemp = true;
+            ds.valid = true;
+            dynSeries.push_back(ds);
+        }
+        auto cb = makeDynamicalL1Callback(dynSeries, BaselineMode::ChelsaTemp);
+        check(static_cast<bool>(cb), "makeDynamicalL1Callback must return valid callback");
+        double anomMean = 0.0;
+        for (int h = 0; h < 24; ++h) {
+            double a = 0.0;
+            check(cb(46.0, 12.0, t0 + h * 3600, a), "Dynamical L1 callback must succeed");
+            anomMean += a;
+        }
+        check(std::abs(anomMean / 24.0) < 1e-6,
+              "makeDynamicalL1Callback anomalies must be zero-mean");
+    }
+
+    // 2. Track 2: elevationPriorForMode sets DEM covariate priors in fine mode
+    //    and leaves them disabled in coarse global mode.
+    {
+        const DatasetDisplayConfig cfg =
+            MultiVarDataset::configForVariable(WeatherVar::Temperature);
+        const auto epTempFine =
+            elevationPriorForMode(BaselineMode::ChelsaTemp, cfg, false);
+        const auto epTempCoarse =
+            elevationPriorForMode(BaselineMode::ChelsaTemp, cfg, true);
+        check(epTempFine.numCovariates == 1 &&
+                  std::abs(epTempFine.covariatePriorStd[0] - 6.0) < 1e-9,
+              "ChelsaTemp fine prior must enable 1 DEM covariate (std=6.0)");
+        check(epTempCoarse.numCovariates == 0,
+              "ChelsaTemp coarse prior must disable DEM covariates");
+
+        const auto epHum =
+            elevationPriorForMode(BaselineMode::HumidityRh, cfg, false);
+        const auto epWind =
+            elevationPriorForMode(BaselineMode::WindLogRatio, cfg, false);
+        check(epHum.numCovariates == 1 &&
+                  std::abs(epHum.covariatePriorStd[0] - 4.0) < 1e-9,
+              "HumidityRh fine prior must enable 1 DEM covariate (std=4.0)");
+        check(epWind.numCovariates == 1 &&
+                  std::abs(epWind.covariatePriorStd[0] - 2.0) < 1e-9,
+              "WindLogRatio fine prior must enable 1 DEM covariate (std=2.0)");
+    }
+
+    // 3. Track 4: fitSpatioTemporalVar populates calibrated StationProvenanceRecord
+    //    fields (learnedBias, empiricalNoiseStd, effectiveWeight, biasSampleCount).
+    {
+        BaselineRefs refs{}; // offline fallbackTempC, zero network I/O
+        const double qLat = 46.05, qLon = 12.50, elev = 150.0;
+        const double offsets[5][2] = {
+            {0.00, 0.00}, {0.04, 0.02}, {-0.03, 0.03}, {0.02, -0.04}, {-0.02, -0.02}};
+        std::vector<DataPoint> pts;
+        for (int s = 0; s < 5; ++s) {
+            const double sLat = qLat + offsets[s][0];
+            const double sLon = qLon + offsets[s][1];
+            const std::string id = (s == 4) ? "CAL_BIASED" : ("CAL_OK_" + std::to_string(s));
+            for (int h = 0; h < 24; ++h) {
+                const int64_t t = t0 + h * 3600;
+                const double baseT = ChelsaBaseline::fallbackTempC(sLat, elev);
+                const double bias = (s == 4) ? 2.8 : 0.0;
+                pts.push_back({id, sLat, sLon, elev, baseT + bias, t, 0.25, 2});
+            }
+        }
+        const SpatioTemporalModel stm = fitSpatioTemporalVar(
+            pts, WeatherVar::Temperature, BaselineMode::ChelsaTemp, refs, t0,
+            nullptr, nullptr, qLat, qLon);
+        bool foundBiased = false;
+        for (const auto &st : stm.stationAudit) {
+            check(st.empiricalNoiseStd > 0.0 && st.effectiveWeight > 0.0 &&
+                      st.effectiveWeight <= 1.0,
+                  "StationProvenanceRecord calibration fields must be populated");
+            if (st.stationId == "CAL_BIASED") {
+                foundBiased = true;
+                check(st.learnedBias > 1.8 && st.biasSampleCount == 24,
+                      "CAL_BIASED stationAudit must record learnedBias > 1.8 & count 24");
+            }
+        }
+        check(foundBiased, "CAL_BIASED must appear in stationAudit");
+    }
+
+    // 4. Track 3: fitSpatioTemporalVar accepts AdvectionVelocity for Wind/Precip
+    //    and gates cleanly on LOOCV RMSE without regressing.
+    {
+        BaselineRefs refs{}; // offline fallbackWind10m, zero network I/O
+        std::vector<DataPoint> pts;
+        for (int s = 0; s < 5; ++s) {
+            for (int h = 0; h < 6; ++h) {
+                pts.push_back({"WADV_" + std::to_string(s), 46.0 + 0.05 * s,
+                               12.0 + 0.04 * (s % 3), 100.0,
+                               3.0 + 0.5 * std::sin(0.4 * h + 0.2 * s),
+                               t0 + h * 3600, 0.1, 2});
+            }
+        }
+        AdvectionVelocity adv{8.0, 4.0, 46.0, 12.0, true};
+        const SpatioTemporalModel stmStatic = fitSpatioTemporalVar(
+            pts, WeatherVar::WindSpeed, BaselineMode::WindLogRatio, refs, t0);
+        const SpatioTemporalModel stmAdv = fitSpatioTemporalVar(
+            pts, WeatherVar::WindSpeed, BaselineMode::WindLogRatio, refs, t0,
+            nullptr, nullptr, 46.0, 12.0, {}, adv);
+        check(stmAdv.hasSensors() && stmAdv.loocv.valid,
+              "Advected WindLogRatio model must build & evaluate LOOCV");
+        check(stmAdv.loocv.rmse <= stmStatic.loocv.rmse + 1e-6,
+              "Advection LOOCV gate must prevent RMSE regression");
+    }
+
+    std::cout << "[PASS] Stage 2B integrated pipeline hooks (L1 anomaly, DEM cov, advection gate, station calibration)\n";
+}
+
 } // namespace
 
 int main() {
@@ -576,6 +697,7 @@ int main() {
     testEvaluateSpatioTemporalLoocvMetrics();
     testStationProvenanceAndQcRejectionAudit();
     testConformalCalibrationHeteroscedasticAndL1Hook();
+    testStage2BIntegratedPipelineHooks();
     std::cout << "ALL KRIGING PIPELINE TESTS PASSED!\n";
     return 0;
 }

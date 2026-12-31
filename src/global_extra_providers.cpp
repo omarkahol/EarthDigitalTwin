@@ -200,7 +200,7 @@ class NoaaGmlRadiationProvider final : public IStationProvider {
     std::string name() const override { return "NOAA-GML-SURFRAD-SOLRAD"; }
     GeoBounds bounds() const override { return GeoBounds{24.0, 50.0, -126.0, -66.0}; }
     bool isGlobal() const override { return false; }
-    ProviderTier providerTier() const override { return ProviderTier::StartupBackbone; }
+    ProviderTier providerTier() const override { return ProviderTier::RegionalLazy; }
     QualityTier qualityTier() const override { return QualityTier::ReferencePyranometer; }
     VarMask supportedVars() const override {
         return VarMask::SolarGhi | VarMask::Temp | VarMask::Wind |
@@ -254,7 +254,7 @@ class NoaaGmlRadiationProvider final : public IStationProvider {
                     (fs::path(cacheDir) / "gml_rad" /
                      (std::string(site.code) + "_" + tag + ".dat"))
                         .string();
-                if (http_utils::httpGetCached(url, cachePath, kLiveTtlSec, body, 18L) &&
+                if (http_utils::httpGetCached(url, cachePath, kLiveTtlSec, body, 6L) &&
                     !body.empty()) {
                     break;
                 }

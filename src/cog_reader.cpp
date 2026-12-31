@@ -71,7 +71,7 @@ bool httpFetchRange(const std::string &url, uint64_t offset, uint64_t length,
     long httpCode = 0;
     const size_t maxBytes = static_cast<size_t>(
         std::max<uint64_t>(length * 2ULL, 32ULL << 20));
-    return http_utils::httpGetRange(url, offset, length, out, httpCode, 10L,
+    return http_utils::httpGetRange(url, offset, length, out, httpCode, 4L,
                                     maxBytes) &&
            !out.empty();
 }

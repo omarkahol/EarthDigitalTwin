@@ -331,6 +331,11 @@ class StationProviderPool {
                         std::function<void()> onProgress = nullptr,
                         const std::atomic<bool> *cancelFlag = nullptr);
 
+    // Fetches only unfetched/stale StartupBackbone providers whose bounds
+    // intersect `vp` (reusing in-RAM snapshot if < 15 min old). Thread-safe.
+    bool fetchRegionLatest(const GeoBounds &vp, const std::string &cacheDir,
+                           const std::atomic<bool> *cancelFlag = nullptr);
+
     // Extracts all stations that have a valid observation for `var`.
     void extractVariable(WeatherVar var,
                          std::vector<DataPoint> &outPoints) const;
@@ -352,7 +357,8 @@ class StationProviderPool {
     // with QualityTier priority and registering per-variable ownership.
     bool fetchViewportFor(const GeoBounds &vp, const std::string &cacheDir,
                           WeatherVar var, std::vector<DataPoint> &outPoints,
-                          double krigingRangeKm = 350.0);
+                          double krigingRangeKm = 350.0,
+                          bool historyCapableOnly = false);
 
     // Routes historical queries to each station's owning provider.
     bool fetchHistory(const std::vector<std::string> &stationIds,

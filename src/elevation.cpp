@@ -43,7 +43,7 @@ double latToTileYLocal(double latDeg, uint8_t z) {
 
 bool httpGetBytes(const std::string &url, std::vector<uint8_t> &outBytes) {
     long code = 0;
-    return http_utils::httpGetBytes(url, outBytes, code, 15L, false) &&
+    return http_utils::httpGetBytes(url, outBytes, code, 5L, false) &&
            !outBytes.empty();
 }
 
@@ -455,4 +455,16 @@ double ElevationService::sampleDetailed(double latDeg, double lonDeg,
     }
 
     return sampleGlobal(latDeg, lonDeg);
+}
+
+DemTerrainFeatures ElevationService::sampleTerrainFeatures(double latDeg,
+                                                           double lonDeg,
+                                                           uint8_t zoom) {
+    const uint8_t z = std::min<uint8_t>(zoom, 14);
+    return terrainFeatureCache_.getOrCompute(latDeg, lonDeg, z, [&]() {
+        return computeTerrainFeaturesFromSampler(
+            latDeg, lonDeg, [this, z](double lat, double lon) {
+                return this->sampleDetailed(lat, lon, z);
+            });
+    });
 }

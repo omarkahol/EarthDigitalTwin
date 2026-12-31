@@ -984,6 +984,7 @@ class DwdAirTemp10MinProvider final : public IStationProvider {
     ProviderTier providerTier() const override {
         return ProviderTier::RegionalLazy;
     }
+    FetchMode fetchMode() const override { return FetchMode::StationCatalog; }
     QualityTier qualityTier() const override {
         return QualityTier::OfficialNMHS;
     }
@@ -993,6 +994,17 @@ class DwdAirTemp10MinProvider final : public IStationProvider {
 
     bool fetchLatest(const std::string &cacheDir,
                      std::vector<StationObs> &out) override {
+        return fetchSubset(nullptr, cacheDir, out);
+    }
+
+    bool fetchViewport(const GeoBounds &vp, const std::string &cacheDir,
+                       std::vector<StationObs> &out) override {
+        return fetchSubset(&vp, cacheDir, out);
+    }
+
+  private:
+    bool fetchSubset(const GeoBounds *vpFilter, const std::string &cacheDir,
+                     std::vector<StationObs> &out) {
         out.clear();
         const std::string baseUrl =
             "https://opendata.dwd.de/climate_environment/CDC/"
@@ -1006,6 +1018,32 @@ class DwdAirTemp10MinProvider final : public IStationProvider {
                                  meta, ids)) {
             return false;
         }
+
+        if (vpFilter) {
+            std::vector<std::string> filtered;
+            filtered.reserve(ids.size());
+            for (const auto &id5 : ids) {
+                const auto it = meta.find(id5);
+                if (it == meta.end()) continue;
+                if (it->second.lat >= vpFilter->minLat &&
+                    it->second.lat <= vpFilter->maxLat &&
+                    it->second.lon >= vpFilter->minLon &&
+                    it->second.lon <= vpFilter->maxLon) {
+                    filtered.push_back(id5);
+                }
+            }
+            if (filtered.size() > 64) {
+                std::vector<std::string> strided;
+                strided.reserve(64);
+                const size_t n = filtered.size();
+                for (size_t k = 0; k < 64; ++k) {
+                    strided.push_back(filtered[(k * n) / 64]);
+                }
+                filtered = std::move(strided);
+            }
+            ids = std::move(filtered);
+        }
+        if (ids.empty()) return false;
 
         const int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
         std::atomic<size_t> nextIdx{0};
@@ -1027,7 +1065,7 @@ class DwdAirTemp10MinProvider final : public IStationProvider {
                         .string();
                 std::string zipBytes;
                 if (!http_utils::httpGetCached(url, cpath, kObsCacheTtlSec,
-                                               zipBytes, 12L)) {
+                                               zipBytes, 6L)) {
                     continue;
                 }
 

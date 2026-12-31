@@ -143,6 +143,57 @@ void fitLatBaselineOnSamples(const std::vector<KrigingSample> &samples,
     outA = meanY - outB * meanX;
 }
 
+// Add exact Bayesian Universal Kriging marginal covariance H_tilde * B * H_tilde^T
+// for any active extra microclimate covariates (centered per column).
+// Preserves strict positive semi-definiteness and leaves dK/d(theta) unchanged.
+void addExtraCovariateMarginalCovariance(
+    std::vector<double> &K, size_t n,
+    const std::vector<KrigingSample> &samples,
+    const std::vector<size_t> &subIdx, const ElevationPrior &elevPrior) {
+    const uint8_t nCov =
+        std::min<uint8_t>(elevPrior.numCovariates, kMaxExtraCovariates);
+    if (nCov == 0 || n == 0) {
+        return;
+    }
+
+    std::vector<double> col(n, 0.0);
+    for (uint8_t c = 0; c < nCov; ++c) {
+        const double priorStd = elevPrior.covariatePriorStd[c];
+        if (!(priorStd > 0.0) || !std::isfinite(priorStd)) {
+            continue;
+        }
+        double meanC = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const auto &s = samples[subIdx[i]];
+            const double v = (c < s.numCovariates &&
+                              std::isfinite(s.covariates[c]))
+                                 ? s.covariates[c]
+                                 : 0.0;
+            col[i] = v;
+            meanC += v;
+        }
+        meanC /= static_cast<double>(n);
+        double normSq = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            col[i] -= meanC;
+            normSq += col[i] * col[i];
+        }
+        if (normSq <= 1e-18) {
+            continue;
+        }
+        const double sigma2 = priorStd * priorStd;
+        for (size_t i = 0; i < n; ++i) {
+            const double si = sigma2 * col[i];
+            K[i * n + i] += si * col[i];
+            for (size_t j = i + 1; j < n; ++j) {
+                const double add = si * col[j];
+                K[i * n + j] += add;
+                K[j * n + i] += add;
+            }
+        }
+    }
+}
+
 } // namespace
 
 namespace kriging_math {
@@ -500,6 +551,11 @@ void LocalKriging::setElevationPrior(const ElevationPrior &elevPrior) {
     if (!samples_.empty()) {
         fitBaseline();
     }
+}
+
+void LocalKriging::setAdvectionVelocity(const AdvectionVelocity &adv) {
+    advection_ = adv;
+    advectionV3DKmH_ = advection::advectionVelocity3DKmH(adv);
 }
 
 void LocalKriging::fitBaseline() {
@@ -893,6 +949,8 @@ VariogramParams LocalKriging::fitVariogramLOOCV(
             }
         }
 
+        addExtraCovariateMarginalCovariance(K, n, samples_, subIdx, elevPrior_);
+
         if (!choleskyDecompose(K, n, L)) {
             const double jit = 1e-6 * (sill + nugget + 1e-6);
             for (size_t i = 0; i < n; ++i) K[i * n + i] += jit;
@@ -1200,12 +1258,14 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
     std::vector<double> Dt(n * n, 0.0);
     for (size_t i = 0; i < n; ++i) {
         for (size_t j = i + 1; j < n; ++j) {
-            const double dKm = kriging_math::chordalDistanceKm(pts[i], pts[j]);
-            const double dtHr =
-                std::abs(static_cast<double>(
-                    spaceTimeSamples[subIdx[i]].timestampSec -
-                    spaceTimeSamples[subIdx[j]].timestampSec)) /
-                3600.0;
+            const int64_t ti = spaceTimeSamples[subIdx[i]].timestampSec;
+            const int64_t tj = spaceTimeSamples[subIdx[j]].timestampSec;
+            const double dKm =
+                advection_.enabled
+                    ? advection::advectedDistanceKmFast(pts[i], ti, pts[j], tj,
+                                                        advectionV3DKmH_)
+                    : kriging_math::chordalDistanceKm(pts[i], pts[j]);
+            const double dtHr = std::abs(static_cast<double>(ti - tj)) / 3600.0;
             Ds[i * n + j] = dKm;
             Ds[j * n + i] = dKm;
             Dt[i * n + j] = dtHr;
@@ -1308,6 +1368,9 @@ VariogramParams LocalKriging::fitSpatioTemporalLOOCV(
                 K[j * n + i] = sill * r;
             }
         }
+
+        addExtraCovariateMarginalCovariance(K, n, spaceTimeSamples, subIdx,
+                                            elevPrior_);
 
         if (!choleskyDecompose(K, n, L)) {
             const double jit = 1e-6 * (sill + nugget + 1e-6);
@@ -1488,12 +1551,14 @@ LoocvMetrics LocalKriging::evaluateSpatioTemporalLOOCV(
         const double extraVar = std::max(0.0, allSamples[subIdx[i]].noiseVar);
         K[i * n + i] = sill + nugget + extraVar;
         for (size_t j = i + 1; j < n; ++j) {
-            const double dKm = kriging_math::chordalDistanceKm(pts[i], pts[j]);
-            const double dtHr =
-                std::abs(static_cast<double>(
-                    allSamples[subIdx[i]].timestampSec -
-                    allSamples[subIdx[j]].timestampSec)) /
-                3600.0;
+            const int64_t ti = allSamples[subIdx[i]].timestampSec;
+            const int64_t tj = allSamples[subIdx[j]].timestampSec;
+            const double dKm =
+                advection_.enabled
+                    ? advection::advectedDistanceKmFast(pts[i], ti, pts[j], tj,
+                                                        advectionV3DKmH_)
+                    : kriging_math::chordalDistanceKm(pts[i], pts[j]);
+            const double dtHr = std::abs(static_cast<double>(ti - tj)) / 3600.0;
             const double rs =
                 kriging_math::evaluateKernel(params_.kernel, dKm / rangeKm);
             const double rt = kriging_math::evaluateKernel(
@@ -1503,6 +1568,8 @@ LoocvMetrics LocalKriging::evaluateSpatioTemporalLOOCV(
             K[j * n + i] = cov;
         }
     }
+
+    addExtraCovariateMarginalCovariance(K, n, allSamples, subIdx, elevPrior_);
 
     std::vector<double> L;
     if (!choleskyDecompose(K, n, L)) {
@@ -1531,7 +1598,6 @@ LoocvMetrics LocalKriging::evaluateSpatioTemporalLOOCV(
     double sumAbs = 0.0;
     double sumBias = 0.0;
     double sumZ2 = 0.0;
-    size_t insideCi95 = 0;
     std::vector<double> absZ(n);
 
     for (size_t i = 0; i < n; ++i) {
@@ -1547,9 +1613,6 @@ LoocvMetrics LocalKriging::evaluateSpatioTemporalLOOCV(
         sumAbs += std::abs(e_i);
         // e_i = obs - pred, so pred - obs = -e_i
         sumBias += -e_i;
-        if (std::abs(e_i) <= 1.96 * std_i) {
-            ++insideCi95;
-        }
         sumZ2 += (e_i * e_i) / var_i;
     }
 
@@ -1605,8 +1668,10 @@ KrigingResult LocalKriging::solveLocalSystem(
     const std::vector<double> &residuals,
     const std::vector<double> &sampleNoiseVar,
     const std::vector<int64_t> *timestamps,
-    const glm::dvec3 &queryPt, double queryLatDeg, double queryElevKm,
-    int64_t targetTimestampSec, double baseA, double baseB,
+    const std::vector<std::array<double, kMaxExtraCovariates>> *sampleCovs,
+    uint8_t activeExtraCovCount, const glm::dvec3 &queryPt, double queryLatDeg,
+    double queryElevKm, int64_t targetTimestampSec, const double *queryCovs,
+    uint8_t queryCovCount, double baseA, double baseB,
     double nearestKm) const {
     KrigingResult res;
     const size_t m = pts.size();
@@ -1620,13 +1685,19 @@ KrigingResult LocalKriging::solveLocalSystem(
     const double timeRangeSec =
         std::max(1e-6, params_.timeRangeHours * 3600.0);
 
+    const bool useAdvection = (timestamps != nullptr && advection_.enabled);
     std::vector<double> K(m * m, 0.0);
     for (size_t i = 0; i < m; ++i) {
         const double extraVar =
             (i < sampleNoiseVar.size()) ? std::max(0.0, sampleNoiseVar[i]) : 0.0;
         K[i * m + i] = sill + nugget + extraVar;
         for (size_t j = i + 1; j < m; ++j) {
-            const double dKm = kriging_math::chordalDistanceKm(pts[i], pts[j]);
+            const double dKm =
+                useAdvection
+                    ? advection::advectedDistanceKmFast(
+                          pts[i], (*timestamps)[i], pts[j], (*timestamps)[j],
+                          advectionV3DKmH_)
+                    : kriging_math::chordalDistanceKm(pts[i], pts[j]);
             double c =
                 sill * kriging_math::evaluateKernel(params_.kernel, dKm / rangeKm);
             if (timestamps != nullptr && (*timestamps)[i] != (*timestamps)[j]) {
@@ -1666,7 +1737,12 @@ KrigingResult LocalKriging::solveLocalSystem(
     // Build cross-covariance vector k_*.
     std::vector<double> kStar(m, 0.0);
     for (size_t i = 0; i < m; ++i) {
-        const double dKm = kriging_math::chordalDistanceKm(pts[i], queryPt);
+        const double dKm =
+            useAdvection
+                ? advection::advectedDistanceKmFast(
+                      pts[i], (*timestamps)[i], queryPt, targetTimestampSec,
+                      advectionV3DKmH_)
+                : kriging_math::chordalDistanceKm(pts[i], queryPt);
         double c =
             sill * kriging_math::evaluateKernel(params_.kernel, dKm / rangeKm);
         if (timestamps != nullptr && (*timestamps)[i] != targetTimestampSec) {
@@ -1698,87 +1774,134 @@ KrigingResult LocalKriging::solveLocalSystem(
     double trendMeanAdj = 0.0;
     double trendVarAdj = 0.0;
 
-    if (!elevPrior_.enabled) {
-        // True Ordinary Kriging (weights sum to 1 via local GLS mean).
-        std::vector<double> ones(m, 1.0);
-        std::vector<double> yOne, kInvOne;
-        solveLower(L, m, ones, yOne);
-        solveUpperTranspose(L, m, yOne, kInvOne);
+    // 1. Ordinary Kriging local intercept (1^T K^{-1} 1).
+    std::vector<double> ones(m, 1.0);
+    std::vector<double> yOne, kInvOne;
+    solveLower(L, m, ones, yOne);
+    solveUpperTranspose(L, m, yOne, kInvOne);
 
-        double oneKinvOne = 0.0;
-        double oneKinvR = 0.0;
-        double kStarKinvOne = 0.0;
-        for (size_t i = 0; i < m; ++i) {
-            oneKinvOne += kInvOne[i];
-            oneKinvR += alpha[i];
-            kStarKinvOne += kStar[i] * kInvOne[i];
-        }
-        if (oneKinvOne > 1e-12) {
-            const double muLoc = oneKinvR / oneKinvOne;
-            const double u = 1.0 - kStarKinvOne;
-            trendMeanAdj = muLoc * u;
-            trendVarAdj = (u * u) / oneKinvOne;
-        }
-    } else if (elevPrior_.enabled && elevPrior_.priorStdPerKm > 0.0) {
-        // Compute K^{-1}-weighted mean elevation zBarK so the elevation
-        // contrast vector h = z - zBarK * 1 is strictly K^{-1}-orthogonal to 1.
-        // This prevents any local constant offset from biasing deltaBeta.
-        std::vector<double> ones(m, 1.0);
-        std::vector<double> yOne, kInvOne;
-        solveLower(L, m, ones, yOne);
-        solveUpperTranspose(L, m, yOne, kInvOne);
+    double denom = 0.0;
+    double oneKinvR = 0.0;
+    double kStarKinvOne = 0.0;
+    for (size_t i = 0; i < m; ++i) {
+        denom += kInvOne[i];
+        oneKinvR += alpha[i];
+        kStarKinvOne += kStar[i] * kInvOne[i];
+    }
+    if (denom > 1e-12) {
+        const double muLoc = oneKinvR / denom;
+        const double u = 1.0 - kStarKinvOne;
+        trendMeanAdj += muLoc * u;
+        trendVarAdj += (u * u) / denom;
+    }
 
-        double denom = 0.0;
+    // 2. Generalized p <= 4 regularized Bayesian Universal Kriging covariates
+    //    (optional elevKm + up to 3 DEM microclimate covariates), each
+    //    K^{-1}-orthogonalized against 1 so intercept and slopes decouple.
+    constexpr size_t kMaxCols = 1 + kMaxExtraCovariates;
+    std::array<std::vector<double>, kMaxCols> hCols;
+    std::array<std::vector<double>, kMaxCols> vHCols;
+    std::array<double, kMaxCols> hStars{};
+    std::array<double, kMaxCols> priorStds{};
+    std::array<double, kMaxCols> betaHat{};
+    size_t p = 0;
+    int elevColIdx = -1;
+
+    auto addCovariateCol = [&](const std::vector<double> &rawCol,
+                               double rawQuery, double priorStd, bool isElev) {
+        if (p >= kMaxCols || !(priorStd > 0.0) || !std::isfinite(priorStd) ||
+            !std::isfinite(rawQuery)) {
+            return;
+        }
         double numer = 0.0;
         for (size_t i = 0; i < m; ++i) {
-            denom += kInvOne[i];
-            numer += kInvOne[i] * elevKm[i];
+            numer += kInvOne[i] * rawCol[i];
         }
-        const double zBarK = (std::abs(denom) > 1e-12) ? (numer / denom) : 0.0;
+        const double xBarK = (std::abs(denom) > 1e-12) ? (numer / denom) : 0.0;
+        hCols[p].resize(m);
+        for (size_t i = 0; i < m; ++i) {
+            hCols[p][i] = rawCol[i] - xBarK;
+        }
+        hStars[p] = rawQuery - xBarK;
+        priorStds[p] = priorStd;
+        solveLower(L, m, hCols[p], vHCols[p]);
+        if (isElev) {
+            elevColIdx = static_cast<int>(p);
+        }
+        ++p;
+    };
 
-        // Restore Universal Kriging local intercept (decoupled since h _|_ 1 in K^{-1})
-        if (denom > 1e-12) {
-            double oneKinvR = 0.0;
-            double kStarKinvOne = 0.0;
-            for (size_t i = 0; i < m; ++i) {
-                oneKinvR += alpha[i];
-                kStarKinvOne += kStar[i] * kInvOne[i];
+    if (elevPrior_.enabled && elevPrior_.priorStdPerKm > 0.0) {
+        addCovariateCol(elevKm, queryElevKm, elevPrior_.priorStdPerKm, true);
+    }
+
+    const uint8_t nPriorExtra =
+        std::min<uint8_t>(elevPrior_.numCovariates, kMaxExtraCovariates);
+    if (nPriorExtra > 0 && sampleCovs != nullptr && queryCovs != nullptr) {
+        const uint8_t nAvail = std::min<uint8_t>(
+            nPriorExtra, std::min<uint8_t>(activeExtraCovCount, queryCovCount));
+        std::vector<double> tmpCol(m, 0.0);
+        for (uint8_t c = 0; c < nAvail; ++c) {
+            const double pStd = elevPrior_.covariatePriorStd[c];
+            if (!(pStd > 0.0) || !std::isfinite(pStd) ||
+                !std::isfinite(queryCovs[c])) {
+                continue;
             }
-            const double muLoc = oneKinvR / denom;
-            const double u = 1.0 - kStarKinvOne;
-            trendMeanAdj += muLoc * u;
-            trendVarAdj += (u * u) / denom;
+            for (size_t i = 0; i < m; ++i) {
+                const double v = (*sampleCovs)[i][c];
+                tmpCol[i] = std::isfinite(v) ? v : 0.0;
+            }
+            addCovariateCol(tmpCol, queryCovs[c], pStd, false);
+        }
+    }
+
+    if (p > 0) {
+        // Posterior precision A = B^{-1} + V_H^T V_H (strictly SPD since B^{-1} > 0)
+        std::vector<double> A(p * p, 0.0);
+        std::vector<double> g(p, 0.0);
+        std::vector<double> R(p, 0.0);
+        for (size_t a = 0; a < p; ++a) {
+            double gDot = 0.0;
+            double rDot = 0.0;
+            for (size_t i = 0; i < m; ++i) {
+                gDot += vHCols[a][i] * yRes[i];
+                rDot += vHCols[a][i] * vKStar[i];
+            }
+            g[a] = gDot;
+            R[a] = hStars[a] - rDot;
+            for (size_t b = a; b < p; ++b) {
+                double dotAB = 0.0;
+                for (size_t i = 0; i < m; ++i) {
+                    dotAB += vHCols[a][i] * vHCols[b][i];
+                }
+                if (a == b) {
+                    dotAB += 1.0 / (priorStds[a] * priorStds[a]);
+                }
+                A[a * p + b] = dotAB;
+                A[b * p + a] = dotAB;
+            }
         }
 
-        std::vector<double> h(m, 0.0);
-        for (size_t i = 0; i < m; ++i) {
-            h[i] = elevKm[i] - zBarK;
+        std::vector<double> LA;
+        if (choleskyDecompose(A, p, LA)) {
+            std::vector<double> yBeta, betaVec, vR;
+            solveLower(LA, p, g, yBeta);
+            solveUpperTranspose(LA, p, yBeta, betaVec);
+            solveLower(LA, p, R, vR);
+
+            double meanAdd = 0.0;
+            double varAdd = 0.0;
+            for (size_t a = 0; a < p; ++a) {
+                betaHat[a] = betaVec[a];
+                meanAdd += R[a] * betaVec[a];
+                varAdd += vR[a] * vR[a];
+            }
+            trendMeanAdj += meanAdd;
+            trendVarAdj += varAdd;
+            if (elevColIdx >= 0) {
+                deltaBeta = betaHat[static_cast<size_t>(elevColIdx)];
+            }
         }
-        const double hStar = queryElevKm - zBarK;
-
-        std::vector<double> vH;
-        solveLower(L, m, h, vH);
-
-        // h^T K^{-1} h = ||vH||_2^2,  h^T K^{-1} r = vH^T yRes,
-        // h^T K^{-1} k_* = vH^T vKStar.
-        double hKinvH = 0.0;
-        double hKinvR = 0.0;
-        double hKinvKStar = 0.0;
-        for (size_t i = 0; i < m; ++i) {
-            hKinvH += vH[i] * vH[i];
-            hKinvR += vH[i] * yRes[i];
-            hKinvKStar += vH[i] * vKStar[i];
-        }
-
-        const double priorPrec =
-            1.0 / (elevPrior_.priorStdPerKm * elevPrior_.priorStdPerKm);
-        const double postPrec = priorPrec + hKinvH;
-        const double postVarBeta = 1.0 / postPrec;
-
-        deltaBeta = hKinvR * postVarBeta;
-        const double R = hStar - hKinvKStar;
-        trendMeanAdj += R * deltaBeta;
-        trendVarAdj += R * R * postVarBeta;
     }
 
     const double baseMean =
@@ -1797,9 +1920,11 @@ KrigingResult LocalKriging::solveLocalSystem(
         const double localPredRes = skMean + trendMeanAdj;
         for (size_t i = 0; i < m; ++i) {
             const double w = std::clamp(kStar[i] / std::max(sill, 1e-12), 0.0, 1.0);
-            const double elevAdj =
-                elevPrior_.enabled ? (elevKm[i] - queryElevKm) * deltaBeta : 0.0;
-            const double r = residuals[i] - (localPredRes + elevAdj);
+            double covAdj = 0.0;
+            for (size_t a = 0; a < p; ++a) {
+                covAdj += (hCols[a][i] - hStars[a]) * betaHat[a];
+            }
+            const double r = residuals[i] - (localPredRes + covAdj);
             const double extraVar =
                 (i < sampleNoiseVar.size()) ? std::max(0.0, sampleNoiseVar[i])
                                             : 0.0;
@@ -1829,7 +1954,9 @@ KrigingResult LocalKriging::solveLocalSystem(
 }
 
 KrigingResult LocalKriging::query(double latDeg, double lonDeg,
-                                  double elevationM, int kNeighbors) const {
+                                  double elevationM, int kNeighbors,
+                                  const double *queryCovariates,
+                                  uint8_t numQueryCovariates) const {
     if (!built_ || samples_.empty() || kNeighbors <= 0) {
         return KrigingResult{};
     }
@@ -1845,28 +1972,44 @@ KrigingResult LocalKriging::query(double latDeg, double lonDeg,
     std::vector<double> elevKm(m);
     std::vector<double> resVec(m);
     std::vector<double> noiseVar(m);
+    const bool useExtraCov =
+        (elevPrior_.numCovariates > 0 && queryCovariates != nullptr &&
+         numQueryCovariates > 0);
+    std::vector<std::array<double, kMaxExtraCovariates>> covs;
+    uint8_t minSampleCovs = kMaxExtraCovariates;
+    if (useExtraCov) {
+        covs.resize(m);
+    }
     for (size_t i = 0; i < m; ++i) {
         const size_t idx = neighbors[i].index;
         pts[i] = unitPoints_[idx];
         elevKm[i] = samples_[idx].elevationM * 1e-3;
         resVec[i] = residuals_[idx];
         noiseVar[i] = samples_[idx].noiseVar;
+        if (useExtraCov) {
+            covs[i] = samples_[idx].covariates;
+            minSampleCovs = std::min(minSampleCovs, samples_[idx].numCovariates);
+        }
     }
 
-    return solveLocalSystem(pts, elevKm, resVec, noiseVar, nullptr, qPt, latDeg,
-                            elevationM * 1e-3, 0, baseA_, baseB_,
+    return solveLocalSystem(pts, elevKm, resVec, noiseVar, nullptr,
+                            useExtraCov ? &covs : nullptr,
+                            useExtraCov ? minSampleCovs : 0, qPt, latDeg,
+                            elevationM * 1e-3, 0, queryCovariates,
+                            numQueryCovariates, baseA_, baseB_,
                             neighbors.front().distanceKm);
 }
 
-KrigingResult LocalKriging::querySpatioTemporalAt(double latDeg, double lonDeg,
-                                                  double elevationM,
-                                                  int64_t targetTimestampSec,
-                                                  int kNeighbors) const {
+KrigingResult LocalKriging::querySpatioTemporalAt(
+    double latDeg, double lonDeg, double elevationM, int64_t targetTimestampSec,
+    int kNeighbors, const double *queryCovariates,
+    uint8_t numQueryCovariates) const {
     if (!built_ || samples_.empty() || kNeighbors <= 0) {
         return KrigingResult{};
     }
     if (targetTimestampSec <= 0 || params_.timeRangeHours <= 0.0) {
-        return query(latDeg, lonDeg, elevationM, kNeighbors);
+        return query(latDeg, lonDeg, elevationM, kNeighbors, queryCovariates,
+                     numQueryCovariates);
     }
 
     const glm::dvec3 qPt = kriging_math::latLonToUnitSphere(latDeg, lonDeg);
@@ -1886,6 +2029,7 @@ KrigingResult LocalKriging::querySpatioTemporalAt(double latDeg, double lonDeg,
     thread_local std::vector<double> resVec;
     thread_local std::vector<double> noiseVar;
     thread_local std::vector<int64_t> timestamps;
+    thread_local std::vector<std::array<double, kMaxExtraCovariates>> covs;
 
     auto gatherCandidates = [&](int candK) {
         validCands.clear();
@@ -1902,10 +2046,16 @@ KrigingResult LocalKriging::querySpatioTemporalAt(double latDeg, double lonDeg,
             }
             const double dKm =
                 kriging_math::chordalDistanceKm(unitPoints_[idx], qPt);
-            const double normDist =
-                std::hypot(dKm / safeRangeKm, dtSec / timeRangeSec);
             const int64_t effTs =
                 (s.timestampSec > 0) ? s.timestampSec : targetTimestampSec;
+            const double dSpaceKm =
+                advection_.enabled
+                    ? advection::advectedDistanceKmFast(
+                          unitPoints_[idx], effTs, qPt, targetTimestampSec,
+                          advectionV3DKmH_)
+                    : dKm;
+            const double normDist =
+                std::hypot(dSpaceKm / safeRangeKm, dtSec / timeRangeSec);
             validCands.push_back(Candidate{idx, normDist, dKm, effTs});
         }
     };
@@ -1954,6 +2104,13 @@ KrigingResult LocalKriging::querySpatioTemporalAt(double latDeg, double lonDeg,
     resVec.resize(m);
     noiseVar.resize(m);
     timestamps.resize(m);
+    const bool useExtraCov =
+        (elevPrior_.numCovariates > 0 && queryCovariates != nullptr &&
+         numQueryCovariates > 0);
+    uint8_t minSampleCovs = kMaxExtraCovariates;
+    if (useExtraCov) {
+        covs.resize(m);
+    }
     double nearestUsedKm = std::numeric_limits<double>::infinity();
 
     for (size_t i = 0; i < m; ++i) {
@@ -1964,20 +2121,27 @@ KrigingResult LocalKriging::querySpatioTemporalAt(double latDeg, double lonDeg,
         resVec[i] = residuals_[idx];
         noiseVar[i] = s.noiseVar;
         timestamps[i] = validCands[i].effTs;
+        if (useExtraCov) {
+            covs[i] = s.covariates;
+            minSampleCovs = std::min(minSampleCovs, s.numCovariates);
+        }
         if (validCands[i].distKm < nearestUsedKm) {
             nearestUsedKm = validCands[i].distKm;
         }
     }
 
-    return solveLocalSystem(pts, elevKm, resVec, noiseVar, &timestamps, qPt,
-                            latDeg, elevationM * 1e-3, targetTimestampSec,
-                            baseA_, baseB_, nearestUsedKm);
+    return solveLocalSystem(pts, elevKm, resVec, noiseVar, &timestamps,
+                            useExtraCov ? &covs : nullptr,
+                            useExtraCov ? minSampleCovs : 0, qPt, latDeg,
+                            elevationM * 1e-3, targetTimestampSec,
+                            queryCovariates, numQueryCovariates, baseA_, baseB_,
+                            nearestUsedKm);
 }
 
 KrigingResult LocalKriging::querySpatioTemporal(
     double latDeg, double lonDeg, double elevationM, int64_t targetTimestampSec,
-    const std::vector<KrigingSample> &localSpaceTimeSamples,
-    int maxSamples) const {
+    const std::vector<KrigingSample> &localSpaceTimeSamples, int maxSamples,
+    const double *queryCovariates, uint8_t numQueryCovariates) const {
     if (localSpaceTimeSamples.empty() || maxSamples <= 0) {
         return KrigingResult{};
     }
@@ -2011,6 +2175,12 @@ KrigingResult LocalKriging::querySpatioTemporal(
         const auto &s = localSpaceTimeSamples[i];
         allPts[i] = kriging_math::latLonToUnitSphere(s.latDeg, s.lonDeg);
         const double dChordKm = kriging_math::chordalDistanceKm(allPts[i], qPt);
+        const double dSpaceKm =
+            advection_.enabled
+                ? advection::advectedDistanceKmFast(
+                      allPts[i], s.timestampSec, qPt, targetTimestampSec,
+                      advectionV3DKmH_)
+                : dChordKm;
         const double dArcKm =
             kriging_math::greatCircleDistanceKm(allPts[i], qPt);
         if (dArcKm < minArcKm) {
@@ -2018,7 +2188,7 @@ KrigingResult LocalKriging::querySpatioTemporal(
         }
         const double dtSec =
             std::abs(static_cast<double>(s.timestampSec - targetTimestampSec));
-        const double us = dChordKm / rangeKm;
+        const double us = dSpaceKm / rangeKm;
         const double ut = dtSec / timeRangeSec;
         const double corr =
             kriging_math::evaluateKernel(params_.kernel, us) *
@@ -2068,6 +2238,14 @@ KrigingResult LocalKriging::querySpatioTemporal(
     std::vector<double> resVec(m);
     std::vector<double> noiseVar(m);
     std::vector<int64_t> timestamps(m);
+    const bool useExtraCov =
+        (elevPrior_.numCovariates > 0 && queryCovariates != nullptr &&
+         numQueryCovariates > 0);
+    std::vector<std::array<double, kMaxExtraCovariates>> covs;
+    uint8_t minSampleCovs = kMaxExtraCovariates;
+    if (useExtraCov) {
+        covs.resize(m);
+    }
 
     double nearestUsedKm = std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < m; ++i) {
@@ -2079,14 +2257,21 @@ KrigingResult LocalKriging::querySpatioTemporal(
             s.value - evaluateBaseline(s.latDeg, s.elevationM, bA, bB);
         noiseVar[i] = s.noiseVar;
         timestamps[i] = s.timestampSec;
+        if (useExtraCov) {
+            covs[i] = s.covariates;
+            minSampleCovs = std::min(minSampleCovs, s.numCovariates);
+        }
         if (selected[i].arcKm < nearestUsedKm) {
             nearestUsedKm = selected[i].arcKm;
         }
     }
 
-    return solveLocalSystem(pts, elevKm, resVec, noiseVar, &timestamps, qPt,
-                            latDeg, elevationM * 1e-3, targetTimestampSec, bA,
-                            bB, nearestUsedKm);
+    return solveLocalSystem(pts, elevKm, resVec, noiseVar, &timestamps,
+                            useExtraCov ? &covs : nullptr,
+                            useExtraCov ? minSampleCovs : 0, qPt, latDeg,
+                            elevationM * 1e-3, targetTimestampSec,
+                            queryCovariates, numQueryCovariates, bA, bB,
+                            nearestUsedKm);
 }
 
 // ============================================================================

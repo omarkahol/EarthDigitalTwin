@@ -288,6 +288,30 @@ def parse_loocv_metrics(meta: dict[str, str]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def parse_l1_rho_metrics(meta: dict[str, str]) -> dict[str, float]:
+    """Parse optional per-variable dynamical L1 coupling (rho) metadata from CSV '#' headers."""
+    out: dict[str, float] = {}
+    for key in ("solar", "temp", "wind", "pressure", "humidity", "precip"):
+        raw = meta.get(f"{key}_l1_rho", "")
+        if raw:
+            try:
+                val = float(raw)
+                if math.isfinite(val):
+                    out[key] = val
+            except ValueError:
+                pass
+    for extra_key in ("solar_cloud_rho", "precip_occ_rho"):
+        raw = meta.get(extra_key, "")
+        if raw:
+            try:
+                val = float(raw)
+                if math.isfinite(val):
+                    out[extra_key] = val
+            except ValueError:
+                pass
+    return out
+
+
 def discover_audit_csv(csv_path: Path, audit_csv: Path | None = None) -> Path | None:
     """Resolve explicit --audit-csv or auto-discover <stem>_audit.csv next to csv_path."""
     if audit_csv is not None:
@@ -332,6 +356,10 @@ def parse_audit_csv(audit_path: Path) -> tuple[list[dict[str, Any]], list[dict[s
                         "raw_count": _i(raw.get("raw_count")),
                         "kept_count": _i(raw.get("kept_count")),
                         "qc_rejected_count": _i(raw.get("qc_rejected_count")),
+                        "learned_bias": _f(raw.get("learned_bias")),
+                        "empirical_noise_std": _f(raw.get("empirical_noise_std")),
+                        "effective_weight": _f(raw.get("effective_weight")),
+                        "bias_sample_count": _i(raw.get("bias_sample_count")),
                     }
                 )
             elif rtype == "qc_rejection":
@@ -380,7 +408,18 @@ def format_audit_summary(
     audit_data: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None,
 ) -> str:
     if audit_data is not None:
-        return f"{len(audit_data[0])} station-var records, {len(audit_data[1])} QC-rejected obs"
+        stations, rejections = audit_data
+        base = f"{len(stations)} station-var records, {len(rejections)} QC-rejected obs"
+        n_bias_cal = sum(
+            1
+            for s in stations
+            if s.get("bias_sample_count", 0) > 0
+            and math.isfinite(s.get("learned_bias", float("nan")))
+            and abs(s["learned_bias"]) > 1e-6
+        )
+        if n_bias_cal > 0:
+            return f"{base}, {n_bias_cal} bias calibrated"
+        return base
     if "audit_stations_total" in meta or "audit_qc_rejected_total" in meta:
         try:
             n_stn = int(float(meta.get("audit_stations_total", 0) or 0))
@@ -418,6 +457,7 @@ def write_xlsx(
     ts_fmt = wb.add_format({"border": 1, "font_name": "Courier New"})
 
     loocv = parse_loocv_metrics(meta)
+    l1_rhos = parse_l1_rho_metrics(meta)
 
     # Sheet 1: Summary & Reproducibility
     ws_sum = wb.add_worksheet("Summary & Reproducibility")
@@ -436,8 +476,11 @@ def write_xlsx(
         ("Timezone", tz_label),
         ("Ground Sensors Used", meta.get("use_ground_sensors", "")),
         ("Audit Trail", format_audit_summary(meta, audit_data)),
-        ("Generated UTC", meta.get("generated_utc", "")),
     ]
+    if l1_rhos:
+        rho_str = ", ".join(f"{k}={v:.3f}" for k, v in l1_rhos.items())
+        meta_items.append(("Dynamical L1 Coupling (rho)", rho_str))
+    meta_items.append(("Generated UTC", meta.get("generated_utc", "")))
     r_idx = 2
     ws_sum.write(r_idx, 0, "Site & Run Parameter", hdr_fmt)
     ws_sum.write(r_idx, 1, "Value", hdr_fmt)
@@ -564,6 +607,7 @@ def write_xlsx(
         stn_headers = [
             "Variable", "Station ID", "Lat (deg)", "Lon (deg)", "Elev (m)",
             "Distance (km)", "Quality Tier", "Raw Count", "Kept Count", "QC Rejected",
+            "Learned Bias", "Empirical Noise Std", "Effective Weight", "Calib. Samples",
         ]
         for c_i, h in enumerate(stn_headers):
             ws_stn.write(0, c_i, h, hdr_fmt)
@@ -586,6 +630,17 @@ def write_xlsx(
             ws_stn.write_number(r_i, 7, rec["raw_count"], int_fmt)
             ws_stn.write_number(r_i, 8, rec["kept_count"], int_fmt)
             ws_stn.write_number(r_i, 9, rec["qc_rejected_count"], int_fmt)
+            for c_i, k in (
+                (10, "learned_bias"),
+                (11, "empirical_noise_std"),
+                (12, "effective_weight"),
+            ):
+                val = rec.get(k, float("nan"))
+                if math.isfinite(val):
+                    ws_stn.write_number(r_i, c_i, val, num_fmt)
+                else:
+                    ws_stn.write(r_i, c_i, "-", val_fmt)
+            ws_stn.write_number(r_i, 13, rec.get("bias_sample_count", 0), int_fmt)
 
         # Sheet 5: QC Rejections
         ws_rej = wb.add_worksheet("QC Rejections")

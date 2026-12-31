@@ -555,9 +555,14 @@ void UiOverlay::buildFrame(UiControlState &controls, InspectorState &inspector,
                     break;
                 case SyncPhase::Ready:
                 default:
-                    ImGui::TextColored(ImVec4(0.36f, 0.84f, 0.52f, 0.95f),
-                                       "Loaded %d stations — Ready",
-                                       controls.stationCount);
+                    if (controls.isCloudDataset) {
+                        ImGui::TextColored(ImVec4(0.36f, 0.84f, 0.52f, 0.95f),
+                                           "Open-Meteo 3-Layer NWP — Ready");
+                    } else {
+                        ImGui::TextColored(ImVec4(0.36f, 0.84f, 0.52f, 0.95f),
+                                           "Loaded %d stations — Ready",
+                                           controls.stationCount);
+                    }
                     break;
                 }
             }

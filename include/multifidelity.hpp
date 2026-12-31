@@ -117,11 +117,20 @@ class FailSafeMidFidelityStack {
 //   sigma2(x) = sqrt((rho * w1(x) * sigma1(x))^2 + sigma_delta2(x)^2)
 class MultiFidelityEstimator {
   public:
-    // Fits regularized empirical cross-fidelity correlation rho in [0.5, 1.1]
+    // Fits regularized empirical cross-fidelity correlation rho in [0.0, 1.1]
     // from co-located L2 vs L1 anomalies over L0. Shrinks toward 0 if N < 8.
     static double fitEmpiricalRho(const std::vector<double> &l2Anomalies,
                                   const std::vector<double> &l1Anomalies,
                                   const std::vector<double> &l1Weights);
+
+    // Fits regularized synoptic anomaly coupling rho in [0.0, 1.0] after
+    // centering both L2 residuals and L1 anomalies around their weighted means,
+    // preventing static coarse-grid elevation/microclimate offsets from biasing
+    // rho or corrupting 1 km L0 climatologies. Shrinks toward 0 when N < 8 or
+    // uncorrelated.
+    static double fitSynopticAnomalyRho(const std::vector<double> &l2Residuals,
+                                        const std::vector<double> &l1Anomalies,
+                                        const std::vector<double> &l1Weights);
 
     // Combines L0 baseline, L1 sample, and L2 Kriging residual posterior.
     static KrigingResult combine(double baseL0,

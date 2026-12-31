@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
 #define TEST_ASSERT(cond) \
@@ -162,39 +163,110 @@ int main() {
         std::cout << "[PASS] solar_defaults.cfg persistence round-trip\n";
     }
 
-    // 5. Real site CSV + write .cache/test_analysis_results.json
+    // 5. Self-contained 1800s sub-hourly CSV ingestion + full PvAnalysis + JSON write (never skipped)
     {
-        const std::string csv_path = "exports/site_46.034_12.528_2025-12-20_2026-12-27.csv";
-        if (std::filesystem::exists(csv_path)) {
-            pv::SiteData site;
-            std::string err;
-            TEST_ASSERT(pv::loadSiteCsv(csv_path, site, &err));
-            TEST_ASSERT(site.steps.size() > 1000);
+        namespace fs = std::filesystem;
+        const fs::path tmp_dir = fs::temp_directory_path() / "earth_solar_pv_1800s_test";
+        std::error_code ec;
+        fs::create_directories(tmp_dir, ec);
+        const fs::path csv_path = tmp_dir / "site_1800s_synthetic.csv";
+        const fs::path json_path = tmp_dir / "analysis_1800s.json";
 
-            pv::PvSystemConfig cfg;
-            cfg.mounting_type = "ventilated_roof";
-            cfg.planes = {
-                {"South", 32.0, 180.0, 4.5},
-                {"West", 25.0, 270.0, 2.0}
-            };
-            cfg.inverter_ac_max_kw = 6.0;
-            cfg.mc_samples = 500;
-            cfg.economics.enabled = true;
-            cfg.economics.installed_cost_eur_per_kwp = 1400.0;
-            cfg.economics.electricity_price_eur_per_kwh = 0.28;
-            cfg.economics.self_consumption_pct = 45.0;
-            cfg.economics.feed_in_tariff_eur_per_kwh = 0.08;
+        // Generate a realistic full-year (365 days x 48 half-hourly steps = 17520 rows) 1800s CSV
+        {
+            std::ofstream ofs(csv_path);
+            TEST_ASSERT(ofs.is_open());
+            ofs << "# dataset_id=unified_site, dataset_name=Synthetic 1800s Budoia\n"
+                << "# query_lat_deg=46.0438, query_lon_deg=12.5310, query_elev_m=141.30, svf=0.9838\n"
+                << "# use_ground_sensors=1, step_sec=1800, timezone=UTC\n"
+                << "# solar_kernel=Matern32, solar_range_km=45.0, solar_time_range_hours=1.0, solar_nugget=0.01, solar_sill=0.10\n"
+                << "# temp_kernel=Matern32, temp_range_km=20.0, temp_time_range_hours=12.0, temp_nugget=0.5, temp_sill=12.0\n"
+                << "# horizon_deg=8.0;6.0;4.0;3.0;2.0;2.0;1.5;1.0;1.0;0.5;0.5;0.0;0.0;0.0;0.0;0.0;0.5;1.0;1.5;1.0;0.5;0.5;1.0;2.0;4.0;6.0;8.0;9.0;10.0;11.0;12.0;12.0;11.0;10.0;9.0;8.5\n"
+                << "timestamp_utc,timestamp_sec,ghi_wm2,dni_wm2,dhi_wm2,clearness_kt,kt_std,solar_poa_std_wm2,"
+                   "solar_elev_deg,solar_az_deg,beam_vis,albedo,solar_n_stations,solar_nearest_km,"
+                   "temp_c,temp_std_c,temp_n_stations,temp_nearest_km,wind_ms\n";
 
-            auto res = pv::runPvAnalysis(site, cfg);
-            TEST_ASSERT(res.is_annual_eligible);
-            TEST_ASSERT(res.kwh_p50 > 1000.0);
-            TEST_ASSERT(res.capex_eur > 0.0);
-            TEST_ASSERT(pv::writeSolarAnalysisJson(".cache/test_analysis_results.json", res, &err));
-            std::cout << "[PASS] Real site CSV analysis & .cache/test_analysis_results.json written (P50="
-                      << res.kwh_p50 << " kWh, P90=" << res.kwh_p90 << " kWh)\n";
-        } else {
-            std::cout << "[SKIP] Real site CSV not found: " << csv_path << "\n";
+            const int64_t t0 = 1735689600LL; // 2025-01-01T00:00:00Z
+            constexpr int kDaysPerMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+            int doy = 0;
+            for (int m = 0; m < 12; ++m) {
+                for (int d = 1; d <= kDaysPerMonth[m]; ++d) {
+                    const double season = std::sin((doy - 80.0) * 2.0 * 3.14159265 / 365.0);
+                    const double max_el = 44.0 + 23.0 * season;
+                    const double t_base = 13.0 + 10.0 * season;
+                    const double half_day_h = 6.0 + 1.8 * season;
+                    for (int s = 0; s < 48; ++s) {
+                        const int64_t ts = t0 + static_cast<int64_t>(doy) * 86400LL + static_cast<int64_t>(s) * 1800LL;
+                        const int hh = s / 2;
+                        const int mm = (s % 2) * 30;
+                        const double hour = s * 0.5;
+                        const double temp = t_base + 4.5 * std::sin((hour - 6.0) * 3.14159265 / 12.0);
+                        const double wind = 2.0 + 0.8 * std::cos((hour - 14.0) * 3.14159265 / 12.0);
+
+                        double elev = -10.0;
+                        double az = 180.0;
+                        double ghi = 0.0, dni = 0.0, dhi = 0.0, kt = 0.0, poa_std = 0.0;
+                        if (hour > (12.0 - half_day_h) && hour < (12.0 + half_day_h)) {
+                            const double u = (hour - (12.0 - half_day_h)) / (2.0 * half_day_h);
+                            elev = max_el * std::sin(u * 3.14159265);
+                            az = 90.0 + u * 180.0;
+                            const double sin_e = std::sin(elev * 3.14159265 / 180.0);
+                            const double cloud_fac = 0.75 + 0.15 * std::cos((doy * 3 + s) * 0.37);
+                            dni = 760.0 * sin_e * cloud_fac;
+                            dhi = 110.0 * sin_e;
+                            ghi = dni * sin_e + dhi;
+                            kt = 0.65 * cloud_fac;
+                            poa_std = 45.0 * sin_e + 10.0;
+                        }
+                        char line[256];
+                        std::snprintf(
+                            line, sizeof(line),
+                            "2025-%02d-%02dT%02d:%02d:00Z,%lld,%.2f,%.2f,%.2f,%.3f,0.06,%.2f,%.2f,%.2f,1.0,0.20,12,8.5,%.2f,1.20,16,6.0,%.2f\n",
+                            m + 1, d, hh, mm, static_cast<long long>(ts),
+                            ghi, dni, dhi, kt, poa_std, elev, az, temp, wind);
+                        ofs << line;
+                    }
+                    ++doy;
+                }
+            }
         }
+
+        pv::SiteData site;
+        std::string err;
+        TEST_ASSERT(pv::loadSiteCsv(csv_path.string(), site, &err));
+        TEST_ASSERT(site.steps.size() == 365 * 48);
+        TEST_ASSERT(std::abs(site.step_hours - 0.5) < 1e-6);
+        TEST_ASSERT(std::abs(site.meta.lat_deg - 46.0438) < 1e-4);
+        TEST_ASSERT(std::abs(site.meta.horizon_deg_36[0] - 8.0) < 1e-4);
+
+        pv::PvSystemConfig cfg;
+        cfg.mounting_type = "ventilated_roof";
+        cfg.planes = {
+            {"South", 32.0, 180.0, 4.5},
+            {"West", 25.0, 270.0, 2.0}
+        };
+        cfg.inverter_ac_max_kw = 6.0;
+        cfg.mc_samples = 100;
+        cfg.economics.enabled = true;
+        cfg.economics.installed_cost_eur_per_kwp = 1400.0;
+        cfg.economics.electricity_price_eur_per_kwh = 0.28;
+        cfg.economics.self_consumption_pct = 45.0;
+        cfg.economics.feed_in_tariff_eur_per_kwh = 0.08;
+
+        auto res = pv::runPvAnalysis(site, cfg);
+        TEST_ASSERT(res.is_annual_eligible);
+        TEST_ASSERT(std::abs(res.step_hours - 0.5) < 1e-6);
+        TEST_ASSERT(res.total_kwh_det > 3000.0);
+        TEST_ASSERT(res.performance_ratio_pct > 55.0 && res.performance_ratio_pct < 95.0);
+        TEST_ASSERT(res.kwh_p10 >= res.kwh_p50 && res.kwh_p50 >= res.kwh_p90 && res.kwh_p90 > 2000.0);
+        TEST_ASSERT(res.capex_eur > 0.0);
+        TEST_ASSERT(pv::writeSolarAnalysisJson(json_path.string(), res, &err));
+        TEST_ASSERT(fs::exists(json_path) && fs::file_size(json_path) > 4000);
+
+        fs::remove_all(tmp_dir, ec);
+        std::cout << "[PASS] Self-contained 1800s sub-hourly CSV analysis & JSON export (P50="
+                  << res.kwh_p50 << " kWh, P90=" << res.kwh_p90
+                  << " kWh, PR=" << res.performance_ratio_pct << "%)\n";
     }
 
     // 6. House Reference Frame normalization, 4-side analysis, persistence, JSON & camera projection
@@ -382,6 +454,56 @@ int main() {
         }
         TEST_ASSERT(hasRealPeak);
         std::cout << "[PASS] Year-1 vs lifetime P90, post-subsidy tax credit & true daily ts_ac_peak_kw\n";
+    }
+
+    // 10. Extreme & zero-capacity PV edge cases (no NaN/Inf)
+    {
+        auto site = makeSyntheticSite(45.0, 0.0);
+
+        // 10a. Zero-capacity plane
+        pv::PvSystemConfig cfg_zero;
+        cfg_zero.planes = {{"Zero", 30.0, 180.0, 0.0}};
+        cfg_zero.mc_samples = 20;
+        cfg_zero.economics.enabled = true;
+        auto r_zero = pv::runPvAnalysis(site, cfg_zero);
+        TEST_ASSERT(r_zero.total_kwh_det == 0.0);
+        TEST_ASSERT(r_zero.kwh_p50 == 0.0 && r_zero.kwh_p90 == 0.0);
+        TEST_ASSERT(std::isfinite(r_zero.specific_yield_p50));
+        TEST_ASSERT(std::isfinite(r_zero.performance_ratio_pct));
+        TEST_ASSERT(std::isfinite(r_zero.capex_eur) && r_zero.capex_eur >= 0.0 && r_zero.capex_eur < 0.01);
+        TEST_ASSERT(std::isfinite(r_zero.npv_p50_eur));
+
+        // 10b. Empty planes vector auto-populates 4 kWp Default plane (NH -> 180 deg)
+        pv::PvSystemConfig cfg_empty;
+        cfg_empty.planes.clear();
+        cfg_empty.mc_samples = 10;
+        auto r_empty = pv::runPvAnalysis(site, cfg_empty);
+        TEST_ASSERT(r_empty.config.planes.size() == 1);
+        TEST_ASSERT(r_empty.config.planes[0].name == "Default");
+        TEST_ASSERT(std::abs(r_empty.config.planes[0].azimuth_deg - 180.0) < 1e-6);
+        TEST_ASSERT(r_empty.total_kwh_det > 0.0 && std::isfinite(r_empty.kwh_p50) && std::isfinite(r_empty.performance_ratio_pct));
+
+        // 10c. Extreme tilts (0 deg flat roof and 90 deg vertical facade) + extreme economics
+        pv::PvSystemConfig cfg_flat;
+        cfg_flat.planes = {{"Flat", 0.0, 180.0, 4.0}};
+        cfg_flat.mc_samples = 20;
+        auto r_flat = pv::runPvAnalysis(site, cfg_flat);
+        TEST_ASSERT(r_flat.total_kwh_det > 0.0 && std::isfinite(r_flat.performance_ratio_pct));
+        TEST_ASSERT(r_flat.kwh_p10 >= r_flat.kwh_p50 && r_flat.kwh_p50 >= r_flat.kwh_p90);
+
+        pv::PvSystemConfig cfg_vert;
+        cfg_vert.planes = {{"Facade", 90.0, 180.0, 4.0}};
+        cfg_vert.mc_samples = 20;
+        cfg_vert.economics.enabled = true;
+        cfg_vert.economics.electricity_price_eur_per_kwh = 0.0;
+        cfg_vert.economics.export_enabled = false;
+        cfg_vert.economics.subsidy_pct = 100.0;
+        auto r_vert = pv::runPvAnalysis(site, cfg_vert);
+        TEST_ASSERT(r_vert.total_kwh_det > 0.0 && std::isfinite(r_vert.performance_ratio_pct));
+        TEST_ASSERT(std::abs(r_vert.net_capex_eur) < 1e-6);
+        TEST_ASSERT(std::isfinite(r_vert.npv_p50_eur));
+
+        std::cout << "[PASS] Extreme & zero-capacity PV edge cases (0 kWp, empty, 0/90 deg tilt, 100% subsidy)\n";
     }
 
     return 0;

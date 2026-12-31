@@ -1,12 +1,15 @@
 #include "site_export.hpp"
 
+#include "advection_geostrophic.hpp"
 #include "dataset.hpp"
+#include "dem_covariates.hpp"
 #include "kriging.hpp"
 #include "process_runner.hpp"
 #include "solar_baseline.hpp"
 #include "wind_vector_baseline.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -14,6 +17,9 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <mutex>
+#include <sstream>
+#include <thread>
 #include <unordered_map>
 
 namespace earth::export_site {
@@ -108,7 +114,8 @@ bool exportSiteAuditCsv(const std::filesystem::path &path,
     out << std::fixed << std::setprecision(4);
     out << "record_type,variable,station_id,timestamp_utc,lat_deg,lon_deg,"
            "elev_m,distance_km,quality_tier,raw_count,kept_count,"
-           "qc_rejected_count,residual_value,reason\n";
+           "qc_rejected_count,residual_value,reason,learned_bias,"
+           "empirical_noise_std,effective_weight,bias_sample_count\n";
 
     for (const auto &s : stations) {
         out << "station," << csvEscapeAudit(s.variable) << ','
@@ -118,7 +125,19 @@ bool exportSiteAuditCsv(const std::filesystem::path &path,
             out << s.distanceKm;
         }
         out << ',' << s.qualityTier << ',' << s.rawCount << ',' << s.keptCount
-            << ',' << s.qcRejectedCount << ",,\n";
+            << ',' << s.qcRejectedCount << ",,,";
+        if (std::isfinite(s.learnedBias)) {
+            out << s.learnedBias;
+        }
+        out << ',';
+        if (std::isfinite(s.empiricalNoiseStd) && s.empiricalNoiseStd >= 0.0) {
+            out << s.empiricalNoiseStd;
+        }
+        out << ',';
+        if (std::isfinite(s.effectiveWeight) && s.effectiveWeight >= 0.0) {
+            out << s.effectiveWeight;
+        }
+        out << ',' << s.biasSampleCount << '\n';
     }
 
     for (const auto &r : rejections) {
@@ -126,7 +145,7 @@ bool exportSiteAuditCsv(const std::filesystem::path &path,
             << csvEscapeAudit(r.stationId) << ','
             << formatAuditUtcIso(r.timestampSec) << ',' << r.latDeg << ','
             << r.lonDeg << ',' << r.elevationM << ",,,,,," << r.residualValue
-            << ',' << csvEscapeAudit(r.reason) << '\n';
+            << ',' << csvEscapeAudit(r.reason) << ",,,,\n";
     }
 
     out.flush();
@@ -150,121 +169,74 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         req.cacheDir.empty() ? ".cache/data" : req.cacheDir;
 
     if (req.useGroundSensors && services.stationPool) {
-        reportProgress(progress, 0.05f, "Loading stations & history...");
-        services.stationPool->fetchAllLatest(
-            cacheDir, false, nullptr,
+        reportProgress(progress, 0.05f, "Loading regional stations & history...");
+        services.stationPool->fetchRegionLatest(
+            siteVp, cacheDir,
             progress ? progress->cancelRequested : nullptr);
         std::vector<DataPoint> tmpVpPts;
         if (req.includeSolar && !isCancelled(progress)) {
             services.stationPool->fetchViewportFor(
-                siteVp, cacheDir, WeatherVar::SolarGhi, tmpVpPts);
+                siteVp, cacheDir, WeatherVar::SolarGhi, tmpVpPts, 350.0, true);
         }
         if ((req.includeTemp || req.includeHumidity || req.includePressure) &&
             !isCancelled(progress)) {
             services.stationPool->fetchViewportFor(
-                siteVp, cacheDir, WeatherVar::Temperature, tmpVpPts);
+                siteVp, cacheDir, WeatherVar::Temperature, tmpVpPts, 350.0,
+                true);
         }
         if (req.includeWind && !isCancelled(progress)) {
             services.stationPool->fetchViewportFor(
-                siteVp, cacheDir, WeatherVar::WindSpeed, tmpVpPts);
+                siteVp, cacheDir, WeatherVar::WindSpeed, tmpVpPts, 350.0, true);
         }
         if (req.includePressure && !isCancelled(progress)) {
             services.stationPool->fetchViewportFor(
-                siteVp, cacheDir, WeatherVar::Pressure, tmpVpPts);
+                siteVp, cacheDir, WeatherVar::Pressure, tmpVpPts, 350.0, true);
         }
         if (req.includeHumidity && !isCancelled(progress)) {
             services.stationPool->fetchViewportFor(
-                siteVp, cacheDir, WeatherVar::Humidity, tmpVpPts);
+                siteVp, cacheDir, WeatherVar::Humidity, tmpVpPts, 350.0, true);
         }
         if (req.includePrecip && !isCancelled(progress)) {
             services.stationPool->fetchViewportFor(
-                siteVp, cacheDir, WeatherVar::Precip, tmpVpPts);
+                siteVp, cacheDir, WeatherVar::Precip, tmpVpPts, 350.0, true);
         }
     }
 
     std::vector<DynamicalSample> dynHistSeries;
     if ((req.includeTemp || req.includeWind || req.includePressure ||
-         req.includeHumidity) &&
+         req.includeHumidity || req.includePrecip) &&
         services.dynamical && req.startUtc <= req.endUtc &&
         !isCancelled(progress)) {
         services.dynamical->fetchHistoricalSeries(
             req.latDeg, req.lonDeg, req.startUtc, req.endUtc, dynHistSeries);
     }
+    const DynamicalSeriesMeans dynMeans =
+        DynamicalBaseline::computeSeriesMeans(dynHistSeries);
+    const DynamicalSource dynPrimarySource =
+        !dynHistSeries.empty() ? dynHistSeries.front().source
+                               : DynamicalSource::None;
 
-    auto makeDynL1Callback = [&](BaselineMode bMode) -> L1OffsetCallback {
-        if (dynHistSeries.empty()) return {};
-        if (bMode != BaselineMode::ChelsaTemp &&
-            bMode != BaselineMode::HumidityRh &&
-            bMode != BaselineMode::PressureMslp &&
-            bMode != BaselineMode::WindLogRatio) {
-            return {};
-        }
-        return [&dynHistSeries, &services, bMode, fallbackElev = req.elevM](
-                   double lat, double lon, int64_t ts,
-                   double &outL1) -> bool {
-            const DynamicalSample ds =
-                DynamicalBaseline::interpolateSeries(dynHistSeries, ts);
-            if (!ds.valid) return false;
-            const double elev =
-                services.elevation
-                    ? services.elevation->sampleGlobal(lat, lon)
-                    : fallbackElev;
-            switch (bMode) {
-            case BaselineMode::ChelsaTemp: {
-                if (!ds.hasTemp) return false;
-                const double baseT =
-                    services.chelsa
-                        ? services.chelsa->sampleAtTimestamp(lat, lon, ts, elev)
-                        : ChelsaBaseline::fallbackTempC(lat, elev);
-                outL1 = ds.tempC - baseT;
-                return std::isfinite(outL1);
-            }
-            case BaselineMode::HumidityRh: {
-                if (!ds.hasDewPoint) return false;
-                const double baseTd =
-                    services.humidity
-                        ? services.humidity->sampleDewPointCAtTimestamp(
-                              lat, lon, ts, elev)
-                        : HumidityBaseline::fallbackDewPointC(lat, elev);
-                outL1 = ds.dewPointC - baseTd;
-                return std::isfinite(outL1);
-            }
-            case BaselineMode::PressureMslp: {
-                if (!ds.hasPressure) return false;
-                const double baseP =
-                    PressureBaseline::baselineMslpHpa(lat, lon, ts);
-                outL1 = ds.pressureMslpHpa - baseP;
-                return std::isfinite(outL1);
-            }
-            case BaselineMode::WindLogRatio: {
-                if (!ds.hasWind) return false;
-                const double base10m =
-                    services.wind
-                        ? services.wind->sample10mAtTimestamp(lat, lon, ts,
-                                                               elev)
-                        : WindBaseline::fallbackWind10m(elev);
-                outL1 = std::log((ds.windMs + WindBaseline::kLogRatioEpsMs) /
-                                 (base10m + WindBaseline::kLogRatioEpsMs));
-                return std::isfinite(outL1);
-            }
-            default:
-                return false;
-            }
-        };
-    };
+    DemTerrainFeatures siteTerrain{};
+    if (services.elevation) {
+        siteTerrain =
+            services.elevation->sampleTerrainFeatures(req.latDeg, req.lonDeg);
+    }
+    double siteWindFromDeg = std::numeric_limits<double>::quiet_NaN();
 
-    auto prepareVar = [&](WeatherVar var, BaselineMode bMode,
-                          SpatioTemporalModel &outStm) {
-        const L1OffsetCallback l1Cb = makeDynL1Callback(bMode);
+    auto prepareVarWithHooks = [&](WeatherVar var, BaselineMode bMode,
+                                   const L1OffsetCallback &l1Cb,
+                                   const AdvectionVelocity &adv,
+                                   SpatioTemporalModel &outStm) {
+        BaselineRefs refs{services.chelsa,   services.wind,
+                          services.cloud,    services.pressure,
+                          services.humidity, services.precip,
+                          services.elevation, false,
+                          siteWindFromDeg};
         if (!req.useGroundSensors || !services.stationPool) {
             outStm = fitSpatioTemporalVar(
-                {}, var, bMode,
-                BaselineRefs{services.chelsa, services.wind, services.cloud,
-                             services.pressure, services.humidity,
-                             services.precip, services.elevation, false},
-                req.startUtc, &siteVp,
+                {}, var, bMode, refs, req.startUtc, &siteVp,
                 progress ? progress->cancelRequested : nullptr, req.latDeg,
-                req.lonDeg, l1Cb);
+                req.lonDeg, l1Cb, adv);
             return;
         }
         std::vector<DataPoint> varPts;
@@ -297,14 +269,18 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
                 stnIds, var, req.startUtc, req.endUtc, cacheDir, histPts,
                 nullptr, progress ? progress->cancelRequested : nullptr);
         }
-        BaselineRefs refs{services.chelsa,   services.wind,
-                          services.cloud,    services.pressure,
-                          services.humidity, services.precip,
-                          services.elevation, false};
         outStm = fitSpatioTemporalVar(
             histPts, var, bMode, refs, req.startUtc, &siteVp,
             progress ? progress->cancelRequested : nullptr, req.latDeg,
-            req.lonDeg, l1Cb);
+            req.lonDeg, l1Cb, adv);
+    };
+
+    auto prepareVar = [&](WeatherVar var, BaselineMode bMode,
+                          SpatioTemporalModel &outStm,
+                          const AdvectionVelocity &adv = {}) {
+        const L1OffsetCallback l1Cb =
+            makeDynamicalL1Callback(dynHistSeries, bMode);
+        prepareVarWithHooks(var, bMode, l1Cb, adv, outStm);
     };
 
     SpatioTemporalModel solarStm, tempStm, windStm, pressStm, humStm,
@@ -319,20 +295,59 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         prepareVar(WeatherVar::Temperature, BaselineMode::ChelsaTemp,
                    tempStm);
     }
-    if (req.includeWind && !isCancelled(progress)) {
-        prepareVar(WeatherVar::WindSpeed, BaselineMode::WindLogRatio,
-                   windStm);
-    }
+    // Order Pressure BEFORE WindSpeed & Precip so Kriged MSLP feeds
+    // geostrophic wind prior (fallback) and Lagrangian advection steering.
     if (req.includePressure && !isCancelled(progress)) {
         prepareVar(WeatherVar::Pressure, BaselineMode::PressureMslp,
                    pressStm);
+    }
+
+    AdvectionVelocity windAdv{};
+    AdvectionVelocity precipAdv{};
+    if (pressStm.hasSensors() && !isCancelled(progress)) {
+        const int64_t midTs = req.startUtc + (req.endUtc - req.startUtc) / 2;
+        const GeostrophicWindResult geoMid =
+            advection::evaluateGeostrophicWindFromKriging(
+                pressStm, req.latDeg, req.lonDeg, midTs);
+        if (geoMid.valid) {
+            siteWindFromDeg = geoMid.dirFromDeg;
+            const WindVec2 geoUv{geoMid.uMs, geoMid.vMs};
+            windAdv = advection::estimateAdvectionFromWindVec(
+                geoUv, req.latDeg, req.lonDeg, 0.7);
+            precipAdv = advection::estimateAdvectionFromWindVec(
+                geoUv, req.latDeg, req.lonDeg, 1.0);
+        }
+    }
+
+    bool usedGeoWindL1 = false;
+    L1OffsetCallback geoWindL1Cb;
+    if (req.includeWind && !isCancelled(progress)) {
+        prepareVar(WeatherVar::WindSpeed, BaselineMode::WindLogRatio,
+                   windStm, windAdv);
+        if (pressStm.hasSensors() &&
+            (dynHistSeries.empty() || windStm.l1Rho < 0.05) &&
+            !isCancelled(progress)) {
+            geoWindL1Cb = advection::makeGeostrophicWindL1Callback(
+                pressStm, services.wind, services.elevation, req.elevM);
+            SpatioTemporalModel windStmGeo;
+            prepareVarWithHooks(WeatherVar::WindSpeed,
+                                BaselineMode::WindLogRatio, geoWindL1Cb,
+                                windAdv, windStmGeo);
+            if (windStmGeo.l1Rho >= 0.05 &&
+                (!windStm.loocv.valid ||
+                 (windStmGeo.loocv.valid &&
+                  windStmGeo.loocv.rmse < windStm.loocv.rmse))) {
+                windStm = std::move(windStmGeo);
+                usedGeoWindL1 = true;
+            }
+        }
     }
     if (req.includeHumidity && !isCancelled(progress)) {
         prepareVar(WeatherVar::Humidity, BaselineMode::HumidityRh, humStm);
     }
     if (req.includePrecip && !isCancelled(progress)) {
         prepareVar(WeatherVar::Precip, BaselineMode::Precipitation,
-                   precipStm);
+                   precipStm, precipAdv);
     }
 
     const double tempTdCorr =
@@ -388,15 +403,12 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
 
     const int64_t totalSteps =
         std::max<int64_t>(1, (req.endUtc - req.startUtc) / req.stepSec + 1);
-    std::vector<UnifiedExportRow> uRows;
-    uRows.reserve(static_cast<size_t>(totalSteps));
+    std::vector<UnifiedExportRow> uRows(static_cast<size_t>(totalSteps));
 
     const int64_t solarWinSec = static_cast<int64_t>(
         std::max(2.5 * solarVp.timeRangeHours * 3600.0, 6.0 * 3600.0));
     const int64_t tempWinSec = static_cast<int64_t>(
         std::max(2.5 * tempVp.timeRangeHours * 3600.0, 6.0 * 3600.0));
-    std::vector<KrigingSample> winBuf;
-    winBuf.reserve(256);
 
     const bool hasSolarSensors = !solarSamples.empty() && solarModel.isBuilt();
     const bool hasTempSensors = !tempSamples.empty() && tempModel.isBuilt();
@@ -456,9 +468,25 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         (services.cloud && services.cloud->hasGlobalData() &&
          req.endUtc >= nowSec - 24 * 3600);
 
-    int64_t stepCount = 0;
-    for (int64_t t = req.startUtc; t <= req.endUtc; t += req.stepSec) {
-        if (isCancelled(progress)) break;
+    std::atomic<size_t> nextExportIdx{0};
+    std::atomic<int64_t> exportDoneCount{0};
+    std::mutex progressMutex;
+    const size_t nExportSteps = uRows.size();
+    const unsigned hwExp = std::thread::hardware_concurrency();
+    const unsigned nExportThreads = std::clamp(hwExp == 0 ? 4u : hwExp, 2u, 8u);
+
+    auto exportWorker = [&]() {
+        std::vector<KrigingSample> winBuf;
+        winBuf.reserve(256);
+        while (true) {
+            if (isCancelled(progress)) return;
+            const size_t chunkStart =
+                nextExportIdx.fetch_add(32, std::memory_order_relaxed);
+            if (chunkStart >= nExportSteps) return;
+            const size_t chunkEnd = std::min(nExportSteps, chunkStart + 32);
+            for (size_t idx = chunkStart; idx < chunkEnd; ++idx) {
+                const int64_t t =
+                    req.startUtc + static_cast<int64_t>(idx) * req.stepSec;
         UnifiedExportRow ur{};
         ur.timestampSec = t;
 
@@ -588,16 +616,28 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
             !dynHistSeries.empty()
                 ? DynamicalBaseline::interpolateSeries(dynHistSeries, t)
                 : DynamicalSample{};
+        const double siteTpiCov = siteTerrain.valid ? siteTerrain.tpiKm : 0.0;
+        const double siteWindExpCov =
+            siteTerrain.valid
+                ? directionalExposureRad(siteTerrain, siteWindFromDeg)
+                : 0.0;
+        const uint8_t siteNumCov = siteTerrain.valid ? 1 : 0;
 
         double curTempC = baseT;
         double curTempStdC = 0.0;
         if (req.includeTemp || req.includeHumidity || req.includePressure) {
-            const KrigingResult rawT = queryWindow(
-                tempSamples, tempModel, tempVp, tempWinSec, hasTempSensors, 0.0);
-            const double l1TempShift =
-                (tempStm.l1Rho > 0.0 && dynAtT.valid && dynAtT.hasTemp)
-                    ? tempStm.l1Rho * (dynAtT.tempC - baseT)
-                    : 0.0;
+            const KrigingResult rawT =
+                tempStm.queryAt(req.latDeg, req.lonDeg, exportElevM, t,
+                                tempWinSec, winBuf, 0.0, &siteTpiCov,
+                                siteNumCov);
+            double l1TempShift = 0.0;
+            if (tempStm.l1Rho > 0.0 && dynAtT.valid) {
+                double anom = 0.0;
+                if (DynamicalBaseline::extractSynopticAnomaly(
+                        dynAtT, dynMeans, DynamicalVar::Temperature, anom)) {
+                    l1TempShift = tempStm.l1Rho * anom;
+                }
+            }
             curTempC = rawT.mean + baseT + l1TempShift;
             curTempStdC = hasTempSensors ? rawT.stdDev : 0.0;
             if (req.includeTemp) {
@@ -617,17 +657,26 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
                     ? services.wind->sample10mAtTimestamp(req.latDeg, req.lonDeg,
                                                           t, exportElevM)
                     : WindBaseline::fallbackWind10m(exportElevM);
-            const KrigingResult rawW = queryWindow(
-                windSamples, windModel, windVp,
-                static_cast<int64_t>(
-                    std::max(2.5 * windVp.timeRangeHours * 3600.0, 6.0 * 3600.0)),
-                hasWindSensors, 0.0);
-            const double l1WindShift =
-                (windStm.l1Rho > 0.0 && dynAtT.valid && dynAtT.hasWind)
-                    ? windStm.l1Rho *
-                          std::log((dynAtT.windMs + WindBaseline::kLogRatioEpsMs) /
-                                   (base10m + WindBaseline::kLogRatioEpsMs))
-                    : 0.0;
+            const KrigingResult rawW = windStm.queryAt(
+                req.latDeg, req.lonDeg, exportElevM, t, 6 * 3600, winBuf, 0.0,
+                &siteWindExpCov, siteNumCov);
+            double l1WindShift = 0.0;
+            if (windStm.l1Rho > 0.0) {
+                if (usedGeoWindL1 && geoWindL1Cb) {
+                    double geoVal = 0.0;
+                    if (geoWindL1Cb(req.latDeg, req.lonDeg, t, geoVal) &&
+                        std::isfinite(geoVal)) {
+                        l1WindShift = windStm.l1Rho * geoVal;
+                    }
+                } else if (dynAtT.valid) {
+                    double anom = 0.0;
+                    if (DynamicalBaseline::extractSynopticAnomaly(
+                            dynAtT, dynMeans, DynamicalVar::WindLogSpeed,
+                            anom)) {
+                        l1WindShift = windStm.l1Rho * anom;
+                    }
+                }
+            }
             const WindReconstruction wRec = WindBaseline::fromLogRatio(
                 rawW.mean + l1WindShift, rawW.stdDev, base10m, base10m, false);
             ur.windBaselineMs = base10m;
@@ -640,17 +689,18 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         }
 
         if (req.includePressure) {
-            const KrigingResult rawP = queryWindow(
-                pressSamples, pressModel, pressVp,
-                static_cast<int64_t>(std::max(
-                    2.5 * pressVp.timeRangeHours * 3600.0, 12.0 * 3600.0)),
-                hasPressSensors, 0.0);
+            const KrigingResult rawP = pressStm.queryAt(
+                req.latDeg, req.lonDeg, exportElevM, t, 12 * 3600, winBuf, 0.0);
             const double baseP =
                 PressureBaseline::baselineMslpHpa(req.latDeg, req.lonDeg, t);
-            const double l1PressShift =
-                (pressStm.l1Rho > 0.0 && dynAtT.valid && dynAtT.hasPressure)
-                    ? pressStm.l1Rho * (dynAtT.pressureMslpHpa - baseP)
-                    : 0.0;
+            double l1PressShift = 0.0;
+            if (pressStm.l1Rho > 0.0 && dynAtT.valid) {
+                double anom = 0.0;
+                if (DynamicalBaseline::extractSynopticAnomaly(
+                        dynAtT, dynMeans, DynamicalVar::PressureMslp, anom)) {
+                    l1PressShift = pressStm.l1Rho * anom;
+                }
+            }
             const PressureReconstruction pRec = PressureBaseline::reconstruct(
                 rawP.mean + l1PressShift, rawP.stdDev, req.latDeg, req.lonDeg,
                 exportElevM, t, curTempC, 50.0);
@@ -679,15 +729,17 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
                           req.latDeg, req.lonDeg, t, exportElevM)
                     : HumidityBaseline::fallbackDewPointC(req.latDeg,
                                                           exportElevM);
-            const KrigingResult rawH = queryWindow(
-                humSamples, humModel, humVp,
-                static_cast<int64_t>(
-                    std::max(2.5 * humVp.timeRangeHours * 3600.0, 8.0 * 3600.0)),
-                hasHumSensors, 0.0);
-            const double l1TdShift =
-                (humStm.l1Rho > 0.0 && dynAtT.valid && dynAtT.hasDewPoint)
-                    ? humStm.l1Rho * (dynAtT.dewPointC - baseTd)
-                    : 0.0;
+            const KrigingResult rawH = humStm.queryAt(
+                req.latDeg, req.lonDeg, exportElevM, t, 8 * 3600, winBuf, 0.0,
+                &siteTpiCov, siteNumCov);
+            double l1TdShift = 0.0;
+            if (humStm.l1Rho > 0.0 && dynAtT.valid) {
+                double anom = 0.0;
+                if (DynamicalBaseline::extractSynopticAnomaly(
+                        dynAtT, dynMeans, DynamicalVar::DewPoint, anom)) {
+                    l1TdShift = humStm.l1Rho * anom;
+                }
+            }
             const HumidityReconstruction hRec =
                 HumidityBaseline::reconstructCorrelated(
                     curTempC, curTempStdC, baseTd + l1TdShift + rawH.mean,
@@ -753,14 +805,30 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
             }
         }
 
-        uRows.push_back(ur);
-        ++stepCount;
-        if ((stepCount & 15) == 0 || stepCount == totalSteps) {
-            reportProgress(progress,
-                           0.50f + 0.48f * (static_cast<float>(stepCount) /
-                                            static_cast<float>(totalSteps)),
-                           "Evaluating site time series...");
+        uRows[idx] = std::move(ur);
+            }
+            const int64_t done =
+                exportDoneCount.fetch_add(
+                    static_cast<int64_t>(chunkEnd - chunkStart),
+                    std::memory_order_relaxed) +
+                static_cast<int64_t>(chunkEnd - chunkStart);
+            if (progress && progress->onProgress) {
+                std::lock_guard<std::mutex> lock(progressMutex);
+                reportProgress(progress,
+                               0.50f + 0.48f * (static_cast<float>(done) /
+                                                static_cast<float>(totalSteps)),
+                               "Evaluating site time series...");
+            }
         }
+    };
+
+    std::vector<std::thread> exportPool;
+    exportPool.reserve(nExportThreads);
+    for (unsigned ti = 0; ti < nExportThreads; ++ti) {
+        exportPool.emplace_back(exportWorker);
+    }
+    for (auto &th : exportPool) {
+        th.join();
     }
 
     if (isCancelled(progress)) {
@@ -880,6 +948,73 @@ bool runUnifiedSiteExport(const SiteExportRequest &req,
         usedCloudBaseline ? "cloud_nwp" : "clear_sky", &extra);
 
     if (wrote) {
+        // Inject fitted L1 dynamical coupling & provenance metadata into the
+        // CSV '#' header block so build_export_report.py::parse_l1_rho_metrics
+        // and downstream forensic audits read them cleanly.
+        std::ifstream inCsv(csvOutPath);
+        if (inCsv) {
+            std::string existing((std::istreambuf_iterator<char>(inCsv)),
+                                 std::istreambuf_iterator<char>());
+            inCsv.close();
+            std::ostringstream metaAdd;
+            metaAdd << std::fixed << std::setprecision(4);
+            metaAdd << "# dynamical_source="
+                    << dynamicalSourceName(dynPrimarySource)
+                    << ", wind_l1_mode="
+                    << (usedGeoWindL1
+                            ? "geostrophic"
+                            : (windStm.l1Rho > 0.0 ? "dynamical" : "none"))
+                    << "\n";
+            metaAdd << "# ";
+            bool firstRho = true;
+            auto emitRho = [&](const char *k, double v) {
+                if (!firstRho) metaAdd << ", ";
+                metaAdd << k << "=" << v;
+                firstRho = false;
+            };
+            if (req.includeSolar) {
+                emitRho("solar_l1_rho", solarStm.l1Rho);
+                if (usedCloudBaseline) {
+                    emitRho("solar_cloud_rho", solarStm.cloudRho);
+                }
+            }
+            if (req.includeTemp || req.includeHumidity || req.includePressure) {
+                emitRho("temp_l1_rho", tempStm.l1Rho);
+            }
+            if (req.includeWind) emitRho("wind_l1_rho", windStm.l1Rho);
+            if (req.includePressure) emitRho("pressure_l1_rho", pressStm.l1Rho);
+            if (req.includeHumidity) emitRho("humidity_l1_rho", humStm.l1Rho);
+            if (req.includePrecip) emitRho("precip_l1_rho", precipStm.l1Rho);
+            metaAdd << "\n";
+
+            // Insert immediately before the first non-'#' CSV column header row.
+            size_t insertPos = 0;
+            while (insertPos < existing.size() && existing[insertPos] == '#') {
+                const size_t nl = existing.find('\n', insertPos);
+                if (nl == std::string::npos) {
+                    insertPos = existing.size();
+                    break;
+                }
+                insertPos = nl + 1;
+            }
+            const std::string metaBlock = metaAdd.str();
+            std::ofstream outCsv(csvOutPath, std::ios::out | std::ios::trunc);
+            if (outCsv) {
+                outCsv.write(existing.data(),
+                             static_cast<std::streamsize>(insertPos));
+                outCsv << metaBlock;
+                outCsv.write(existing.data() + insertPos,
+                             static_cast<std::streamsize>(existing.size() -
+                                                          insertPos));
+                outCsv.flush();
+            }
+            std::fprintf(stderr,
+                         "[site_export] L1 (%s): temp_rho=%.3f wind_rho=%.3f(%s) "
+                         "press_rho=%.3f hum_rho=%.3f precip_rho=%.3f\n",
+                         dynamicalSourceName(dynPrimarySource), tempStm.l1Rho,
+                         windStm.l1Rho, usedGeoWindL1 ? "geo" : "dyn",
+                         pressStm.l1Rho, humStm.l1Rho, precipStm.l1Rho);
+        }
         exportSiteAuditCsv(auditOutPath, allStations, allRejections);
     }
 

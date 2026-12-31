@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dem_covariates.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <list>
@@ -35,6 +37,11 @@ class ElevationService {
     // Terrarium tiles (default z=8 for sharp mountain relief), falling back to
     // sampleGlobal() if the detailed tile cannot be fetched or decoded.
     double sampleDetailed(double latDeg, double lonDeg, uint8_t zoom = 8);
+
+    // Cached DEM-derived microclimate terrain features (TPI at R ~ 2 km and
+    // 8-sector directional upwind sheltering) at default z=10 (~100 m/px).
+    DemTerrainFeatures sampleTerrainFeatures(double latDeg, double lonDeg,
+                                             uint8_t zoom = 10);
 
     static double metersPerPixelAtZoom(uint8_t zoom, double latDeg);
     static uint8_t zoomForResolutionMeters(double targetMeters, double latDeg,
@@ -84,4 +91,6 @@ class ElevationService {
     std::unordered_map<uint64_t, DetailCacheEntry> detailCache_;
     std::list<uint64_t> detailLru_;
     static constexpr size_t kMaxDetailTilesInRam = 1024;
+
+    DemCovariateCache terrainFeatureCache_{4096};
 };

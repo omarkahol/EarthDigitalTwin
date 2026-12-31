@@ -292,6 +292,53 @@ double MultiFidelityEstimator::fitEmpiricalRho(
     return std::clamp((lambda * 1.0 + sumXY) / (lambda + sumXX), 0.0, 1.1);
 }
 
+double MultiFidelityEstimator::fitSynopticAnomalyRho(
+    const std::vector<double> &l2Residuals,
+    const std::vector<double> &l1Anomalies,
+    const std::vector<double> &l1Weights) {
+    const size_t n =
+        std::min({l2Residuals.size(), l1Anomalies.size(), l1Weights.size()});
+    if (n < 8) return 0.0;
+
+    double wSum = 0.0;
+    double meanX = 0.0;
+    double meanY = 0.0;
+    size_t validCount = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double w = std::clamp(l1Weights[i], 0.0, 1.0);
+        if (w <= 0.05) continue;
+        const double x = l1Anomalies[i];
+        const double y = l2Residuals[i];
+        if (!std::isfinite(x) || !std::isfinite(y)) continue;
+        wSum += w;
+        meanX += w * x;
+        meanY += w * y;
+        ++validCount;
+    }
+    if (validCount < 8 || wSum <= 1e-12) return 0.0;
+    meanX /= wSum;
+    meanY /= wSum;
+
+    double sumXY = 0.0;
+    double sumXX = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double w = std::clamp(l1Weights[i], 0.0, 1.0);
+        if (w <= 0.05) continue;
+        const double x = l1Anomalies[i];
+        const double y = l2Residuals[i];
+        if (!std::isfinite(x) || !std::isfinite(y)) continue;
+        const double dx = w * (x - meanX);
+        const double dy = y - meanY;
+        sumXY += dx * dy;
+        sumXX += dx * dx;
+    }
+    if (sumXX <= 1e-12) return 0.0;
+    // Scale-invariant ridge regression shrunk toward 0.0 so uncorrelated
+    // synoptic series never receive an artificial positive coupling weight.
+    const double lambda = 4.0 * (sumXX / static_cast<double>(validCount));
+    return std::clamp(sumXY / (lambda + sumXX), 0.0, 1.0);
+}
+
 KrigingResult MultiFidelityEstimator::combine(
     double baseL0, const MidFidelitySample &l1Transformed, double rho,
     const KrigingResult &l2Residual) {

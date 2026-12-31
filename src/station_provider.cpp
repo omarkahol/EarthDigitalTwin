@@ -296,6 +296,84 @@ bool StationProviderPool::fetchAllLatest(
     return ok;
 }
 
+bool StationProviderPool::fetchRegionLatest(
+    const GeoBounds &vp, const std::string &cacheDir,
+    const std::atomic<bool> *cancelFlag) {
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    std::vector<std::pair<size_t, std::shared_ptr<IStationProvider>>> targets;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (hasFetched_ && !merged_.empty()) {
+            const auto ageSec =
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    now - lastFetchTime_)
+                    .count();
+            if (ageSec >= 0 && ageSec < kRamPoolTtlSeconds) {
+                return true;
+            }
+        }
+        for (size_t i = 0; i < providers_.size(); ++i) {
+            const auto &p = providers_[i];
+            if (!p || p->providerTier() != ProviderTier::StartupBackbone) {
+                continue;
+            }
+            if (!p->bounds().intersects(vp)) {
+                continue;
+            }
+            const bool stale =
+                !providerFetched_[i] ||
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    now - providerLastFetch_[i])
+                        .count() >= kRamPoolTtlSeconds;
+            if (stale) {
+                targets.emplace_back(i, p);
+            }
+        }
+        if (targets.empty()) {
+            return !merged_.empty();
+        }
+    }
+
+    std::atomic<size_t> totalChanged{0};
+    runBounded(targets.size(), kMaxHttpWorkers, [&](size_t k) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
+
+        std::vector<StationObs> batch;
+        targets[k].second->fetchLatest(cacheDir, batch);
+
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
+
+        const auto mergeNow = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
+        const size_t pi = targets[k].first;
+        const size_t changed = mergeBatch(pi, *targets[k].second, batch);
+        if (changed > 0) {
+            totalChanged.fetch_add(changed, std::memory_order_relaxed);
+        }
+        if (pi < providerLastFetch_.size()) {
+            providerLastFetch_[pi] = mergeNow;
+            providerFetched_[pi] = true;
+        }
+        hasFetched_ = !merged_.empty();
+    });
+
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ok = hasFetched_;
+    }
+    if (ok && totalChanged.load(std::memory_order_relaxed) > 0 &&
+        !cacheDir.empty()) {
+        saveSnapshot(cacheDir + "/station_pool.bin");
+    }
+    return ok;
+}
+
 size_t StationProviderPool::mergeBatch(size_t providerIdx,
                                        const IStationProvider &provider,
                                        std::vector<StationObs> &batch) {
@@ -1063,7 +1141,8 @@ bool StationProviderPool::fetchViewportFor(const GeoBounds &vp,
                                            const std::string &cacheDir,
                                            WeatherVar var,
                                            std::vector<DataPoint> &outPoints,
-                                           double krigingRangeKm) {
+                                           double krigingRangeKm,
+                                           bool historyCapableOnly) {
     outPoints.clear();
 
     const GeoBounds paddedVp = vp.paddedByKm(1.5 * std::max(0.0, krigingRangeKm));
@@ -1083,6 +1162,7 @@ bool StationProviderPool::fetchViewportFor(const GeoBounds &vp,
             const auto &p = providers_[i];
             if (!p) continue;
             if (!hasVar(p->supportedVars(), var)) continue;
+            if (historyCapableOnly && !p->supportsHistory(var)) continue;
             if (!p->bounds().intersects(paddedVp)) continue;
             if (vpSpan > p->maxViewportSpanDeg()) continue;
 
@@ -1354,14 +1434,14 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
                                        int maxAgeSec) {
     std::error_code ec;
     if (!fs::exists(path, ec)) return false;
-    if (maxAgeSec > 0) {
+    int64_t fileAgeSec = -1;
+    {
         const auto ftime = fs::last_write_time(path, ec);
         if (!ec) {
-            const auto ageSec =
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    fs::file_time_type::clock::now() - ftime)
-                    .count();
-            if (ageSec > maxAgeSec) return false;
+            fileAgeSec = std::chrono::duration_cast<std::chrono::seconds>(
+                             fs::file_time_type::clock::now() - ftime)
+                             .count();
+            if (maxAgeSec > 0 && fileAgeSec > maxAgeSec) return false;
         }
     }
 
@@ -1566,6 +1646,25 @@ bool StationProviderPool::loadSnapshot(const std::string &path,
         }
     }
     hasFetched_ = !merged_.empty();
+    if (hasFetched_ && fileAgeSec >= 0 && fileAgeSec < kRamPoolTtlSeconds) {
+        lastFetchTime_ = std::chrono::steady_clock::now() -
+                         std::chrono::seconds(fileAgeSec);
+        auto markOwn = [&](size_t own) {
+            if (own < providerFetched_.size()) {
+                providerFetched_[own] = true;
+                providerLastFetch_[own] = lastFetchTime_;
+            }
+        };
+        for (const auto &e : merged_) {
+            markOwn(e.primaryOwner);
+            markOwn(e.tempOwner);
+            markOwn(e.solarOwner);
+            markOwn(e.windOwner);
+            markOwn(e.pressureOwner);
+            markOwn(e.humidityOwner);
+            markOwn(e.precipOwner);
+        }
+    }
     for (size_t vi = 0; vi < kWeatherVarCount; ++vi) {
         varVersions_[vi].fetch_add(1, std::memory_order_acq_rel);
     }
@@ -1657,19 +1756,32 @@ bool StationProviderPool::fetchHistory(
 
     if (totalRouted == 0) return false;
 
-    size_t completed = 0;
+    std::vector<size_t> activeProvs;
+    activeProvs.reserve(providersCopy.size());
     for (size_t pi = 0; pi < providersCopy.size(); ++pi) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
-            break;
+        if (!routed[pi].empty() && providersCopy[pi]) {
+            activeProvs.push_back(pi);
         }
-        if (routed[pi].empty() || !providersCopy[pi]) continue;
-        std::vector<DataPoint> sub;
+    }
+
+    std::vector<std::vector<DataPoint>> perProvOut(activeProvs.size());
+    std::atomic<size_t> completed{0};
+    std::mutex cbMutex;
+    runBounded(activeProvs.size(), 4, [&](size_t idx) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+            return;
+        }
+        const size_t pi = activeProvs[idx];
         const size_t groupSz = routed[pi].size();
+        auto &sub = perProvOut[idx];
         providersCopy[pi]->fetchHistory(
             routed[pi], var, startUtc, endUtc, cacheDir, sub, [&](float p) {
                 if (progressCb) {
+                    std::lock_guard<std::mutex> lock(cbMutex);
+                    const size_t comp =
+                        completed.load(std::memory_order_relaxed);
                     const float overall =
-                        (static_cast<float>(completed) +
+                        (static_cast<float>(comp) +
                          p * static_cast<float>(groupSz)) /
                         static_cast<float>(totalRouted);
                     progressCb(std::clamp(overall, 0.0f, 1.0f));
@@ -1685,9 +1797,13 @@ bool StationProviderPool::fetchHistory(
                 dp.noiseVar = defNoiseVar;
             }
         }
-        outHistory.insert(outHistory.end(), std::make_move_iterator(sub.begin()),
+        completed.fetch_add(groupSz, std::memory_order_relaxed);
+    });
+
+    for (auto &sub : perProvOut) {
+        outHistory.insert(outHistory.end(),
+                          std::make_move_iterator(sub.begin()),
                           std::make_move_iterator(sub.end()));
-        completed += groupSz;
     }
 
     if (progressCb) progressCb(1.0f);
